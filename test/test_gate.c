@@ -344,6 +344,47 @@ static void test_advance_reports_supersession(void)
     ok(gate_advance(0x3045, 11) == true, "something queued: superseded");
 }
 
+/* What data_confirm_cb asks about a lost frame: is a newer one of its kind on
+ * its way? One that is keeps the old one from being sent again. */
+static void test_a_lost_frame_is_replaced_only_by_its_own_kind(void)
+{
+    const zbc_cmd_t grad = { .kind = ZBC_CMD_GRADIENT, .a = 1 };
+
+    reset();
+    issue(0x3045, 11, level(200), ZBC_CH_LEVEL);
+    gate_advance(0x3045, 11);
+    ok(!gate_newer(0x3045, 11, ZBC_CH_LEVEL) && !gate_newer(0x3045, 11, ZBC_CH_COLOR), "nothing behind it");
+    ok(!gate_newer(0x9999, 1, ZBC_CH_LEVEL), "an endpoint the gate does not know");
+
+    reset();
+    issue(0x3045, 11, level(200), ZBC_CH_LEVEL);
+    issue(0x3045, 11, grad, ZBC_CH_COLOR);
+    gate_advance(0x3045, 11);
+    ok(!gate_newer(0x3045, 11, ZBC_CH_LEVEL), "a gradient does not replace a lost level");
+    ok(gate_newer(0x3045, 11, ZBC_CH_COLOR), "and is itself a colour on its way");
+
+    reset();
+    issue(0x3045, 11, grad, ZBC_CH_COLOR);
+    issue(0x3045, 11, level(50), ZBC_CH_LEVEL);
+    gate_advance(0x3045, 11);
+    ok(!gate_newer(0x3045, 11, ZBC_CH_COLOR), "nor a level a lost gradient");
+
+    reset();
+    issue(0x3045, 11, ct(370), ZBC_CH_COLOR);
+    issue(0x3045, 11, level(50), ZBC_CH_LEVEL);
+    issue(0x3045, 11, grad, ZBC_CH_COLOR);
+    gate_advance(0x3045, 11);
+    ok(gate_newer(0x3045, 11, ZBC_CH_COLOR), "a gradient waiting behind a level replaces a lost colour");
+
+    reset();
+    issue(0x3045, 11, level(200), ZBC_CH_LEVEL);
+    issue(0x3045, 11, level(50), ZBC_CH_LEVEL);
+    s_refuse = true;
+    gate_advance(0x3045, 11);
+    s_refuse = false;
+    ok(!gate_newer(0x3045, 11, ZBC_CH_LEVEL), "a frame the stack refused replaces nothing");
+}
+
 /* A stray confirmation for an idle endpoint must do nothing at all. */
 static void test_stray_confirmation_is_harmless(void)
 {
@@ -451,6 +492,7 @@ int main(void)
     test_refused_send_does_not_wedge();
     test_queued_behind_a_refusal_is_flushed();
     test_advance_reports_supersession();
+    test_a_lost_frame_is_replaced_only_by_its_own_kind();
     test_stray_confirmation_is_harmless();
     test_slots_are_recycled();
     test_a_held_frame_says_when_it_goes_out();
