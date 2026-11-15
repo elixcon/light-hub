@@ -298,6 +298,21 @@ static al_reason_t group_al_reason(uint16_t id, al_group_t *copy)
     return al_reason(snap.running, al_clock_ok(), settings_location(NULL, NULL));
 }
 
+/* The shift a group's lights are showing: the one its mode last sent them, or
+ * none when the mode is not running or has sent nothing. Asked before al_end,
+ * which forgets it, by the off that ends the mode. */
+static al_shift_t al_shift_shown(uint16_t id)
+{
+    al_group_t snap;
+    group_al_reason(id, &snap);
+    if (!snap.running || snap.last_offset_k == AL_NO_OFFSET) {
+        return AL_NO_SHIFT;
+    }
+    zbc_al_profile_t prof;
+    al_db_day(id, &prof);
+    return (al_shift_t){ .offset_k = snap.last_offset_k, .base_k = prof.k_base };
+}
+
 static void al_note_sent(uint16_t id, int pct, int offset_k)
 {
     portENTER_CRITICAL(&s_al_mux);
@@ -1262,9 +1277,15 @@ static esp_err_t glide_on(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zb
 
 /* Off, gliding down from the brightness last asked for; without one to start
  * from, the plain fade out. The colour it ends in - the path's bottom - is
- * recorded as sent, since that is what the light now holds. */
+ * recorded as sent, since that is what the light now holds.
+ *
+ * `al` is the shift the light is showing, when its room ran Adaptive Lighting
+ * until this off. The way down keeps it: without, the colour spent the first
+ * third of the fade crossing from the shifted curve to the unshifted one while
+ * the light had hardly dimmed - at night, when the shift is to the warm side, a
+ * light that turned cooler, and with "full" mixing brighter, before it went out. */
 static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zbc_endpoint_t *e,
-                           uint16_t transition_ds)
+                           uint16_t transition_ds, al_shift_t al)
 {
     const int from = curve_db_input_pct(ieee, ep);
     if (from <= 0) {
@@ -1272,7 +1293,7 @@ static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const z
     }
     uint8_t  lv[GLIDE_STEPS];
     uint16_t mr[GLIDE_STEPS];
-    const bool      warmth = glide_points(ieee, ep, e, from, 0, AL_NO_SHIFT, lv, mr);
+    const bool      warmth = glide_points(ieee, ep, e, from, 0, al, lv, mr);
     const esp_err_t err    = out_glide(ieee, ep, lv, warmth ? mr : NULL, transition_ds, true);
     if (err == ESP_OK && warmth) {
         const zbc_lamp_target_t end = { .out = ZBC_OUT_CT, .kelvin = 1000000 / mr[GLIDE_STEPS - 1] };
@@ -1294,7 +1315,7 @@ static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const z
  * gate drains ZBC_CH_LEVEL before ZBC_CH_COLOR, so an off queued beside a colour
  * goes out first and the colour arrives too late. */
 static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
-                              const zbc_endpoint_t *e, uint16_t transition_ds)
+                              const zbc_endpoint_t *e, uint16_t transition_ds, al_shift_t al)
 {
     /* Asked before anything below records this off, which would make every lamp
      * read as dark. */
@@ -1304,7 +1325,7 @@ static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
     const bool     glide  = fade && e && glides(ieee, ep, e);
 
     if (mireds == 0) {
-        return glide  ? glide_off(ieee, ep, e, transition_ds)
+        return glide  ? glide_off(ieee, ep, e, transition_ds, al)
              : fade   ? out_fade_off(ieee, ep, transition_ds)
                       : switch_endpoint(ieee, ep, ZB_ONOFF_OFF);
     }
@@ -1321,7 +1342,7 @@ static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
      * page or its local fallback, with no hub to remember the level for it. */
     esp_err_t err;
     if (zbc_light_id_from_ieee(ieee) != 0 || device_db_is_node(ieee)) {
-        err = glide  ? glide_off(ieee, ep, e, transition_ds)
+        err = glide  ? glide_off(ieee, ep, e, transition_ds, al)
             : fade   ? out_fade_off(ieee, ep, transition_ds)
                      : switch_endpoint(ieee, ep, ZB_ONOFF_OFF);
         out_set_ct(ieee, ep, mireds, transition_ds);
@@ -1611,7 +1632,7 @@ static esp_err_t set_brightness_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
              * path below. The last non-zero request already recorded itself. */
             remember_reported_level(ieee, ep, e);
             /* Fade out rather than cut, for the same reason as above. */
-            err = off_endpoint(ieee, ep, e, transition_ds);
+            err = off_endpoint(ieee, ep, e, transition_ds, al);
         }
         /* Only latched once it went out, as in set_switch_point: latched for a
          * lamp that was not answering, the next request below its threshold
@@ -1685,8 +1706,9 @@ esp_err_t lighting_set_brightness(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
  * is OffWithEffect (zb_fade_off), which fades and switches off in one command.
  *
  * Without the hand on a stream, for a stream switching the lights of its room
- * that cannot take part; lighting_set_onoff is this and the hand. */
-static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
+ * that cannot take part; lighting_set_onoff is this and the hand. `al` is the
+ * shift an off glides down with - see glide_off; an on takes none. */
+static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd, al_shift_t al)
 {
     const uint16_t ds = settings_transition_ds();
 
@@ -1719,7 +1741,7 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
          * the lamp's decision, and this must not run on a lamp coming on. It
          * leaves no belief behind either, for the same reason: only the lamp
          * knows which way it went, and its report is the way to hear of it. */
-        err = cmd == ZB_ONOFF_OFF ? off_endpoint(ieee, ep, e, 0)
+        err = cmd == ZB_ONOFF_OFF ? off_endpoint(ieee, ep, e, 0, al)
                                   : switch_endpoint(ieee, ep, cmd);
         /* An On comes back at the lamp's own level, which is what the colour
          * curve is to be read at - as the fade below does. Unresolved after a
@@ -1742,7 +1764,7 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
          * already recorded it. The lamp's report is only a fallback for a level
          * nobody set through here, as after a restart. */
         remember_reported_level(ieee, ep, e);
-        err = off_endpoint(ieee, ep, e, ds);
+        err = off_endpoint(ieee, ep, e, ds, al);
     } else {
         int pct = recall_level(ieee, ep);
         if (pct < 0) {
@@ -1793,11 +1815,12 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
 }
 
 /* One light as a member of its room: the room's own call, which leaves its
- * Adaptive Lighting to the room. */
-static esp_err_t member_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
+ * Adaptive Lighting to the room. `al` is as for set_onoff_ex. */
+static esp_err_t member_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd,
+                                  al_shift_t al)
 {
     stream_hand_endpoint(ieee, ep);
-    return set_onoff_ex(ieee, ep, cmd);
+    return set_onoff_ex(ieee, ep, cmd, al);
 }
 
 /* One light on its own is a hand on it, as a brightness or a colour is: its
@@ -1806,7 +1829,7 @@ static esp_err_t member_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, 
 esp_err_t lighting_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
 {
     al_note_manual_endpoint(ieee, ep, "switched");
-    return member_set_onoff(ieee, ep, cmd);
+    return member_set_onoff(ieee, ep, cmd, AL_NO_SHIFT);
 }
 
 bool lighting_group_any_on(const zbc_group_t *g)
@@ -1844,7 +1867,7 @@ static esp_err_t group_brightness(uint16_t group_id, int input_pct, uint16_t tra
              * and "the rest keep following its on/off" is precisely this call:
              * skipping it here would leave it dark every time the group came
              * back on, while the off path switches it off. */
-            err = member_set_onoff(g.members[m].ieee, g.members[m].ep, ZB_ONOFF_ON);
+            err = member_set_onoff(g.members[m].ieee, g.members[m].ep, ZB_ONOFF_ON, AL_NO_SHIFT);
         }
         if (err == ESP_ERR_NOT_SUPPORTED || err == ESP_ERR_NOT_FOUND) {
             continue;
@@ -1908,6 +1931,7 @@ esp_err_t lighting_group_set_onoff(uint16_t group_id, zb_onoff_cmd_t cmd, uint16
      * starts it nor uses the sun's values: that is what the mode's own button is
      * for, and a switch that sometimes came on at the sun's brightness would be a
      * switch nobody could predict. */
+    const al_shift_t shown = cmd == ZB_ONOFF_OFF ? al_shift_shown(group_id) : AL_NO_SHIFT;
     if (cmd == ZB_ONOFF_OFF && al_end(group_id)) {
         ESP_LOGI(TAG, "Adaptive Lighting ended for group %u: switched off", group_id);
     }
@@ -1923,7 +1947,7 @@ esp_err_t lighting_group_set_onoff(uint16_t group_id, zb_onoff_cmd_t cmd, uint16
     for (int m = 0; m < g.member_count; m++) {
         /* Through the per-light path so members fade the same way they would
          * on their own; it also keeps the curve bookkeeping in one place. */
-        if (member_set_onoff(g.members[m].ieee, g.members[m].ep, cmd) == ESP_OK) {
+        if (member_set_onoff(g.members[m].ieee, g.members[m].ep, cmd, shown) == ESP_OK) {
             sent++;
         }
     }
@@ -2375,7 +2399,7 @@ static void stream_restore_lamp(const stream_lamp_t *l, int al_pct, al_shift_t a
     }
     const uint16_t ds = settings_transition_ds();
     if (l->was_on != 1) {
-        off_endpoint(l->ieee, l->ep, e, ds);
+        off_endpoint(l->ieee, l->ep, e, ds, AL_NO_SHIFT);
         return;
     }
     zbc_curveset_t cs;
@@ -2425,7 +2449,7 @@ static __attribute__((noinline)) uint8_t stream_darken(uint16_t group_id, const 
             continue;
         }
         const int lit = endpoint_lit(ieee, ep, e);
-        if (lit == 0 || set_onoff_ex(ieee, ep, ZB_ONOFF_OFF) != ESP_OK) {
+        if (lit == 0 || set_onoff_ex(ieee, ep, ZB_ONOFF_OFF, AL_NO_SHIFT) != ESP_OK) {
             continue;
         }
         memcpy(out[k].ieee, ieee, ZBC_IEEE_LEN);
@@ -2455,7 +2479,7 @@ static void stream_relight(const stream_dark_t *l, int al_pct, al_shift_t al)
     /* A switch-only light with no curve has no brightness to follow, as in
      * group_brightness. */
     if (err == ESP_ERR_NOT_SUPPORTED) {
-        set_onoff_ex(l->ieee, l->ep, ZB_ONOFF_ON);
+        set_onoff_ex(l->ieee, l->ep, ZB_ONOFF_ON, AL_NO_SHIFT);
     }
 }
 
