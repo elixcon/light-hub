@@ -24,8 +24,17 @@
 #define CONFIG_ZBC_BUTTON_RULES 12
 #define CONFIG_ZBC_BUTTON_POOL  20
 
+#define ESP_LOGW(tag, ...) ((void)(tag))
+static const char *TAG = "button_db";
+
 #include "bdb-types.inc"
 #include "bdb-table.inc"
+
+/* The real one checks a record's ranges; every record here is well formed. */
+static bool valid_button(const zbc_button_t *in)
+{
+    return in->src < ZBC_BTN_SRC_COUNT;
+}
 
 static int s_checks;
 static void ok(bool cond, const char *what)

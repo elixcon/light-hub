@@ -216,6 +216,9 @@ static void load_locked(void)
     for (int i = 0; i < hdr.count && loaded < CONFIG_ZBC_MAX_AUTH_KEYS; i++) {
         s_keys[loaded]        = in[i];
         s_keys[loaded].in_use = 1;
+        /* The hash follows the name: an unterminated one from a restored file
+         * would be copied out, hash and all. */
+        s_keys[loaded].name[sizeof(s_keys[loaded].name) - 1] = '\0';
         loaded++;
     }
     free(blob);

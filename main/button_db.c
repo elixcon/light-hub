@@ -482,6 +482,8 @@ static void decode_record(uint32_t version, const uint8_t *recs, int i, const ui
     }
 }
 
+static bool valid_button(const zbc_button_t *in);
+
 /* A blob that button_db_blob_ok passed, into the empty table, one current
  * button at a time through `b`, whatever its version. A table from a build
  * with more room keeps the buttons that fit here; returns how many did not. */
@@ -494,6 +496,15 @@ static int table_load(const uint8_t *blob, zbc_button_t *b)
     int dropped = 0;
     for (int i = 0; i < hdr.count; i++) {
         decode_record(hdr.version, recs, i, &pool, b);
+        b->name[sizeof(b->name) - 1] = '\0';
+        /* A current record need not have come from button_db_set(): a restore
+         * writes whatever the file held, and buttons.c indexes its tables by
+         * src, cond and action. Older versions are what their builds stored,
+         * and converting them must not lose a button to a rule added since. */
+        if (hdr.version == BUTTON_BLOB_VERSION && !valid_button(b)) {
+            ESP_LOGW(TAG, "Discarding stored button %u: out of range", b->id);
+            continue;
+        }
         if (!append_locked(b)) {
             dropped++;
         }

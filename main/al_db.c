@@ -363,7 +363,7 @@ uint8_t al_db_expose(uint16_t group_id)
     const int     i = index_of(group_id);
     const uint8_t e = i >= 0 ? s_blob.e[i].expose : ZBC_AL_EXPOSE_OFF;
     xSemaphoreGive(s_lock);
-    return e;
+    return e < ZBC_AL_EXPOSE_COUNT ? e : ZBC_AL_EXPOSE_OFF;   /* a restored blob is not checked row by row */
 }
 
 esp_err_t al_db_set(uint16_t group_id, uint8_t expose)

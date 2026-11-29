@@ -145,9 +145,16 @@ static void gdb_load(void)
     const zbc_group_t *in = (const zbc_group_t *)(blob + sizeof(hdr));
     int loaded = 0;
     for (int i = 0; i < hdr.count && loaded < CONFIG_ZBC_MAX_GROUPS; i++) {
+        /* A restored file is not known to have come from this code: everything
+         * indexes members[] by member_count, and prints name as a string. */
+        if (in[i].member_count > CONFIG_ZBC_MAX_GROUP_MEMBERS) {
+            ESP_LOGW(TAG, "Discarding stored group %u: %u members", in[i].id, in[i].member_count);
+            continue;
+        }
         s_groups[loaded]          = in[i];
         s_groups[loaded].in_use   = true;
         s_groups[loaded].last_pct = ZBC_UNKNOWN;
+        s_groups[loaded].name[sizeof(s_groups[loaded].name) - 1] = '\0';
         loaded++;
     }
     free(blob);

@@ -138,6 +138,10 @@ static void load(void)
     for (int i = 0; i < hdr.count && loaded < CONFIG_ZBC_MAX_MATTER_LIGHTS; i++) {
         s_rows[loaded]        = in[i];
         s_rows[loaded].in_use = true;
+        /* Printed as strings; a restored file need not have terminated them. */
+        s_rows[loaded].name[sizeof(s_rows[loaded].name) - 1]       = '\0';
+        s_rows[loaded].vendor[sizeof(s_rows[loaded].vendor) - 1]   = '\0';
+        s_rows[loaded].product[sizeof(s_rows[loaded].product) - 1] = '\0';
         loaded++;
     }
     free(blob);
