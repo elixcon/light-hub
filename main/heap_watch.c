@@ -603,7 +603,10 @@ void heap_watch_stream_json(const heap_watch_sink_t *sink)
         cJSON *o = cJSON_CreateObject();
         cJSON_AddNumberToObject(o, "min_free", l.min_free);
         cJSON_AddNumberToObject(o, "free_then", l.free_then);
-        cJSON_AddNumberToObject(o, "noticed_s_ago", (double)((now_m - l.at_ms) / 1000));
+        /* A row the sampler wrote after now_m was read is from now, not from
+         * 49 days ago. */
+        const uint32_t ago_ms = (int32_t)(now_m - l.at_ms) > 0 ? now_m - l.at_ms : 0;
+        cJSON_AddNumberToObject(o, "noticed_s_ago", (double)(ago_ms / 1000));
         static const char *const BY[] = { "sampler", "request", "in_request" };
         cJSON_AddStringToObject(o, "by", BY[l.by <= LOW_IN_REQUEST ? l.by : 0]);
         if (l.by == LOW_IN_REQUEST) {
