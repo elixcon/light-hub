@@ -23,6 +23,11 @@ bool zbc_ntc_celsius(uint32_t mv, uint32_t vref_mv, const zbc_ntc_cfg_t *cfg, in
         return false;
     }
     const double c = 1.0 / inv_t - ZERO_C_K;
+    /* Before lround, which is undefined past a long: a tiny inv_t puts c out
+     * at millions of degrees. */
+    if (c * 10.0 < ZBC_NTC_MIN_DECI_C - 1 || c * 10.0 > ZBC_NTC_MAX_DECI_C + 1) {
+        return false;
+    }
     const long   d = lround(c * 10.0);
     if (d < ZBC_NTC_MIN_DECI_C || d > ZBC_NTC_MAX_DECI_C) {
         return false;
