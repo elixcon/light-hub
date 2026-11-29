@@ -2564,7 +2564,11 @@ static void stream_task(void *arg)
 }
 
 /* With s_stream_lock held. */
-static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
+/* `timeout_us` is the first packet's; the clocks start when the stream does,
+ * not when that packet came: the snapshot, zb_ent_begin() and the darkening
+ * all take the stack lock, and a stream_task that compared with the packet's
+ * time could end the stream before it had sent anything. */
+static esp_err_t stream_begin_locked(uint16_t group_id, int64_t timeout_us)
 {
     zb_ent_lamp_t lamps[ZB_ENT_MAX_LAMPS];
     const size_t  n = lighting_stream_lamps(group_id, lamps, ZB_ENT_MAX_LAMPS);
@@ -2579,7 +2583,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
     esp_err_t err = zb_ent_begin(lamps, (uint8_t)n);
     if (err != ESP_OK) {
         portENTER_CRITICAL(&s_stream_mux);
-        s_stream.retry_after_us = now_us + 5000000LL;
+        s_stream.retry_after_us = esp_timer_get_time() + 5000000LL;
         s_stream.st.last_end    = LIGHTING_STREAM_END_FAILED;
         portEXIT_CRITICAL(&s_stream_mux);
         ESP_LOGW(TAG, "Stream to group %u could not start (%s)", group_id, esp_err_to_name(err));
@@ -2592,6 +2596,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
      * s_stream_lock, held here. */
     const uint8_t n_dark = settings_wled_others_off() ? stream_darken(group_id, lamps, n, s_stream.dark) : 0;
 
+    const int64_t now_us = esp_timer_get_time();
     portENTER_CRITICAL(&s_stream_mux);
     s_stream.active     = true;
     s_stream.gen++;
@@ -2601,6 +2606,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
     s_stream.n_dark     = n_dark;
     memset(s_stream.rgb, 0, sizeof(s_stream.rgb));
     s_stream.last_rx_us = now_us;
+    s_stream.timeout_us = timeout_us;
     s_stream.st.active     = true;
     s_stream.st.group_id   = group_id;
     s_stream.st.lamps      = (uint8_t)n;
@@ -2622,7 +2628,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
 esp_err_t lighting_stream_put(uint16_t group_id, const uint8_t *rgb, size_t n, uint8_t master,
                               int64_t timeout_us)
 {
-    const int64_t now = esp_timer_get_time();
+    int64_t       now = esp_timer_get_time();
     const int64_t t   = stream_timeout_us(timeout_us);
 
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -2653,14 +2659,25 @@ esp_err_t lighting_stream_put(uint16_t group_id, const uint8_t *rgb, size_t n, u
         }
 
         stream_lock();
+        /* Asked again under the lock: a hand that ended the stream while this
+         * packet waited for it has set the override since stream_take passed. */
+        portENTER_CRITICAL(&s_stream_mux);
+        const bool held = s_stream.override;
+        if (held) {
+            s_stream.st.dropped++;
+        }
+        portEXIT_CRITICAL(&s_stream_mux);
         esp_err_t err = ESP_OK;
-        if (!s_stream.active) {
-            err = stream_begin_locked(group_id, now);
+        if (held) {
+            err = ESP_ERR_INVALID_STATE;
+        } else if (!s_stream.active) {
+            err = stream_begin_locked(group_id, t);
         }
         stream_unlock();
         if (err != ESP_OK) {
             return err;
         }
+        now = esp_timer_get_time();
         /* Round again to store this packet's pixels. */
     }
     return ESP_ERR_INVALID_STATE;
