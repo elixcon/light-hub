@@ -3555,8 +3555,14 @@ static bool query_list(httpd_req_t *req, const char *key, char *out, size_t size
 {
     char query[96];
     out[0] = '\0';
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
+    /* Absent is no query; one too long to read is not, or an omit=wifi,auth
+     * at its end would be dropped and the download carry the secrets. */
+    const esp_err_t q = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (q == ESP_ERR_NOT_FOUND) {
         return true;
+    }
+    if (q != ESP_OK) {
+        return false;
     }
     const esp_err_t err = httpd_query_key_value(query, key, out, size);
     if (err == ESP_ERR_HTTPD_RESULT_TRUNC) {
