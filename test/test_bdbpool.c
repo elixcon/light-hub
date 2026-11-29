@@ -30,10 +30,15 @@ static const char *TAG = "button_db";
 #include "bdb-types.inc"
 #include "bdb-table.inc"
 
-/* The real one checks a record's ranges; every record here is well formed. */
+/* The real ones check a record's ranges; every record here is well formed. */
 static bool valid_button(const zbc_button_t *in)
 {
     return in->src < ZBC_BTN_SRC_COUNT;
+}
+
+static bool button_ranges_ok(const zbc_button_t *b)
+{
+    return b->src < ZBC_BTN_SRC_COUNT;
 }
 
 static int s_checks;
