@@ -648,7 +648,11 @@ void buttons_reload(void)
 
     uint64_t wanted = 0;
     for (size_t i = 0; i < n; i++) {
-        btn_pin_take(&wanted, w[i].gpio, w[i].pull);
+        /* A pin the driver refused is not an input, and sampled anyway it
+         * would read as presses nobody made. */
+        if (!btn_pin_take(&wanted, w[i].gpio, w[i].pull)) {
+            w[i].gpio = -1;
+        }
     }
     const bool    unlock_self = btn_pins_settle(wanted);
     const int64_t now         = esp_timer_get_time();
@@ -1039,6 +1043,11 @@ static void run_hold(int slot, const zbc_btn_rule_t *rules, int n, bool first, i
     btn_sweep_t sw[ZBC_BTN_MAX_SWEEPS];
 
     portENTER_CRITICAL(&s_live_mux);
+    /* Whose slot it is: the lighting calls below are slow, and a reload in
+     * between may give it to another button, whose state is not this one's to
+     * write (still_is). */
+    const uint16_t owner     = s_live[slot].id;
+    const uint8_t  owner_src = s_live[slot].src;
     if (first) {
         bool cycles = false;
         int  k      = 0;
@@ -1127,6 +1136,10 @@ static void run_hold(int slot, const zbc_btn_rule_t *rules, int n, bool first, i
             }
         }
         portENTER_CRITICAL(&s_live_mux);
+        if (!still_is(slot, owner, owner_src)) {
+            portEXIT_CRITICAL(&s_live_mux);
+            return;
+        }
         memcpy(s_live[slot].sweep, sw, sizeof(sw));
         s_live[slot].dim_dir = (int8_t)-cyc;
         /* The sweep resumes at the next tick, not now. This tick sends no command,
@@ -1142,7 +1155,9 @@ static void run_hold(int slot, const zbc_btn_rule_t *rules, int n, bool first, i
     }
     if (read) {
         portENTER_CRITICAL(&s_live_mux);
-        memcpy(s_live[slot].sweep, sw, sizeof(sw));
+        if (still_is(slot, owner, owner_src)) {
+            memcpy(s_live[slot].sweep, sw, sizeof(sw));
+        }
         portEXIT_CRITICAL(&s_live_mux);
     }
 
@@ -1258,6 +1273,8 @@ static void run_nudges(int slot, const zbc_btn_rule_t *rules, int n, int64_t now
     const uint16_t tds      = nudge_ds(gap);
 
     portENTER_CRITICAL(&s_live_mux);
+    const uint16_t owner     = s_live[slot].id;   /* see run_hold */
+    const uint8_t  owner_src = s_live[slot].src;
     const int8_t cyc = cycles ? nudge_dir(&s_live[slot].dim_dir, ZBC_ACT_DIM_CYCLE, !sweeping) : 1;
     s_live[slot].last_nudge_us = now;
     portEXIT_CRITICAL(&s_live_mux);
@@ -1278,7 +1295,9 @@ static void run_nudges(int slot, const zbc_btn_rule_t *rules, int n, int64_t now
         if (rule->action == ZBC_ACT_DIM_CYCLE && !turned && landed >= 0) {
             turned = true;
             portENTER_CRITICAL(&s_live_mux);
-            nudge_note_landing(&s_live[slot].dim_dir, rule->action, dir, landed);
+            if (still_is(slot, owner, owner_src)) {
+                nudge_note_landing(&s_live[slot].dim_dir, rule->action, dir, landed);
+            }
             portEXIT_CRITICAL(&s_live_mux);
         }
     }

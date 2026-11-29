@@ -43,6 +43,8 @@ typedef struct {
 
 /* Only the fields the sweep model touches. */
 typedef struct {
+    uint16_t    id;
+    uint8_t     src;
     int8_t      dim_dir;
     int64_t     ramp_since;
     btn_sweep_t sweep[ZBC_BTN_MAX_SWEEPS];
@@ -50,6 +52,12 @@ typedef struct {
 } btn_live_t;
 
 static btn_live_t s_live[CONFIG_ZBC_MAX_BUTTONS];
+
+/* No reload runs here: the slot is always the button's. */
+static bool still_is(int slot, uint16_t id, uint8_t src)
+{
+    return s_live[slot].id == id && s_live[slot].src == src;
+}
 
 typedef int portMUX_TYPE;
 #define portMUX_INITIALIZER_UNLOCKED 0
