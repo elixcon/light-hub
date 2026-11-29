@@ -341,6 +341,14 @@ cJSON *read_json_body(httpd_req_t *req)
         send_error(req, "400 Bad Request", "body is not valid JSON");
         return NULL;
     }
+    /* Every route takes an object. Anything else - null, a number, a list -
+     * would otherwise read as an object with every member left out, which is
+     * a factory reset's "everything". */
+    if (!cJSON_IsObject(json)) {
+        cJSON_Delete(json);
+        send_error(req, "400 Bad Request", "body must be a JSON object");
+        return NULL;
+    }
     return json;
 }
 
