@@ -100,7 +100,11 @@ static double level_light(int64_t level_milli)
         return 0.0;
     }
     const double l = (double)level_milli / 2540.0;
-    return l <= 8.0 ? l / 903.2963 : pow((l + 16.0) / 116.0, 3.0);
+    if (l <= 8.0) {
+        return l / 903.2963;
+    }
+    const double t = (l + 16.0) / 116.0;
+    return t * t * t;   /* pow(t, 3.0) pulled the whole of libm's pow into both images for a cube */
 }
 
 uint32_t zbc_level_to_duty(uint32_t level_milli, uint32_t max)
