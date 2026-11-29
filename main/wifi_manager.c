@@ -79,8 +79,10 @@ static void sta_config(wifi_config_t *cfg, const char *ssid, const char *pass)
             .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
         },
     };
-    strlcpy((char *)cfg->sta.ssid, ssid, sizeof(cfg->sta.ssid));
-    strlcpy((char *)cfg->sta.password, pass, sizeof(cfg->sta.password));
+    /* Fixed-width fields, NUL-terminated only when shorter: a 32-byte name and
+     * a 64-digit hex key fill them, and strlcpy would drop their last byte. */
+    memcpy(cfg->sta.ssid, ssid, strnlen(ssid, sizeof(cfg->sta.ssid)));
+    memcpy(cfg->sta.password, pass, strnlen(pass, sizeof(cfg->sta.password)));
 }
 
 /* --------------------------------------- checking a network from the hotspot */
