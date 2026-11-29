@@ -115,7 +115,9 @@ static bool cv_overlap(cv_range_t a, cv_range_t b)
 }
 
 /* The entries of a binary partition table, or -1 when the bytes are not one. The
- * MD5 entry is skipped; the table ends at the first erased entry. */
+ * MD5 entry is skipped (the bootloader checked it before starting anything from
+ * this table); the table ends at the first erased entry. An entry whose end does
+ * not fit in 32 bits makes it no table: every range below is addr + size. */
 static int cv_parse_table(const uint8_t *bin, size_t len, cv_part_t *out, int max)
 {
     int n = 0;
@@ -136,6 +138,9 @@ static int cv_parse_table(const uint8_t *bin, size_t len, cv_part_t *out, int ma
         p->subtype   = e[3];
         p->addr      = cv_rd32(e + 4);
         p->size      = cv_rd32(e + 8);
+        if (p->addr > UINT32_MAX - CV_SECTOR || p->size > UINT32_MAX - CV_SECTOR - p->addr) {
+            return -1;
+        }
         memcpy(p->label, e + 12, 16);
         p->label[16] = '\0';
     }
@@ -709,8 +714,14 @@ static void convert_task(void *arg)
         }
     }
     for (int i = 0; i < s_plan.n_after; i++) {
-        esp_flash_erase_region(esp_flash_default_chip, s_plan.erase_after[i].start,
-                               s_plan.erase_after[i].end - s_plan.erase_after[i].start);
+        /* Too late to stop for: the table is written. A partition left
+         * unerased only fails to mount, and the updater formats an NVS that
+         * will not mount on a flash with no coordinator. */
+        if (esp_flash_erase_region(esp_flash_default_chip, s_plan.erase_after[i].start,
+                                   s_plan.erase_after[i].end - s_plan.erase_after[i].start) != ESP_OK) {
+            ESP_LOGE(TAG, "Could not erase 0x%06" PRIx32 "-0x%06" PRIx32, s_plan.erase_after[i].start,
+                     s_plan.erase_after[i].end);
+        }
     }
     if (nvs_flash_init() == ESP_OK && s_ssid[0]) {
         if (wifi_manager_set_credentials(s_ssid, s_pass) == ESP_OK) {
