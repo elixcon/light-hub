@@ -305,7 +305,7 @@ static void log_visible_networks(void *arg)
     uint16_t          count   = 0;
     if (wifi_manager_scan(&records, &count) != ESP_OK) {
         ESP_LOGW(TAG, "Diagnostic scan failed");
-        return;
+        vTaskDelete(NULL); /* a FreeRTOS task must never return */
     }
     ESP_LOGW(TAG, "%d network(s) visible on 2.4 GHz:", count);
     for (uint16_t i = 0; i < count; i++) {
