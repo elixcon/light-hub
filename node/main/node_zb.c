@@ -351,6 +351,11 @@ static void node_task(void *arg)
         if (got) {
             switch (ev.type) {
             case EV_COMMISSION:
+                /* Queued by a retry from before the stack went down for Wi-Fi:
+                 * there is no stack to commission. */
+                if (!s_started) {
+                    break;
+                }
                 esp_zigbee_lock_acquire(portMAX_DELAY);
                 if (s_commission_mode == EZB_BDB_MODE_NETWORK_STEERING) {
                     /* Set before each attempt: it goes to the parent in the association.
