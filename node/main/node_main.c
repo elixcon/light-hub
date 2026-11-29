@@ -9,6 +9,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_coexist.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -207,6 +208,12 @@ void app_main(void)
      * antenna against hotspot clients. Unpaired, it does listen, only while it looks. */
     if (s_mode == NODE_MODE_HOTSPOT) {
         ESP_LOGW(TAG, "Setup hotspot is up: Zigbee stays off");
+        /* node_zb_start() makes this call otherwise, and Wi-Fi needs it with no
+         * 802.15.4 at all: after a cold reset it scans zero networks without it. */
+        const esp_err_t coex = esp_coex_wifi_i154_enable();
+        if (coex != ESP_OK) {
+            ESP_LOGE(TAG, "Could not enable Wi-Fi coexistence (%s)", esp_err_to_name(coex));
+        }
         return;
     }
     ESP_ERROR_CHECK(node_zb_start());

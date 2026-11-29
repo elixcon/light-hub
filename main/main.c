@@ -1,5 +1,6 @@
 #include <string.h>
 
+#include "esp_coexist.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -133,6 +134,14 @@ void app_main(void)
     wifi_manager_get_status(&wifi);
     if (wifi.mode == WIFI_MGR_MODE_AP) {
         ESP_LOGW(TAG, "No Wi-Fi credentials yet - running the setup portal, Zigbee stays off");
+        /* Made in zb_coordinator.c otherwise, and needed with no 802.15.4 at
+         * all: after a cold reset, Wi-Fi without it scans zero networks, and
+         * the setup page has none to offer. See updater.c. */
+        const esp_err_t coex = esp_coex_wifi_i154_enable();
+        if (coex != ESP_OK) {
+            ESP_LOGE(TAG, "Could not enable Wi-Fi coexistence (%s); the network scan may find nothing",
+                     esp_err_to_name(coex));
+        }
         return;
     }
 
