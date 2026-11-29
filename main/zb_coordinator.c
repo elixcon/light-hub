@@ -7456,7 +7456,7 @@ static esp_err_t create_gateway_endpoint(void)
 
 static void zb_main_task(void *arg)
 {
-    (void)arg;
+    SemaphoreHandle_t ready = arg;
     esp_zigbee_config_t config = {
         .device_config = {
             .device_type         = EZB_NWK_DEVICE_TYPE_COORDINATOR,
@@ -7490,6 +7490,11 @@ static void zb_main_task(void *arg)
     ESP_ERROR_CHECK(esp_zigbee_start(false));
     /* The radio is up from here to the deinit - see radio_coex.h. */
     radio_coex_start();
+    /* The stack lock and the SDK exist from here. Set here rather than by the
+     * caller, which runs at a lower priority: the mainloop's first signals
+     * would otherwise be handled before it had. */
+    s_stack_started = true;
+    xSemaphoreGive(ready);
     esp_zigbee_launch_mainloop();
 
     radio_coex_stop();
@@ -7582,9 +7587,15 @@ esp_err_t zb_coordinator_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    if (xTaskCreate(zb_main_task, "zigbee_main", 6144, NULL, 5, NULL) != pdPASS) {
+    /* s_stack_started is what every zb_* call checks before taking the stack
+     * lock, so it is set only once esp_zigbee_init() has made one (in
+     * zb_main_task): the task runs at a higher priority, but nothing promises
+     * it gets that far before it first blocks. */
+    static StaticSemaphore_t ready_buf;
+    SemaphoreHandle_t        ready = xSemaphoreCreateBinaryStatic(&ready_buf);
+    if (xTaskCreate(zb_main_task, "zigbee_main", 6144, ready, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    s_stack_started = true;
+    xSemaphoreTake(ready, portMAX_DELAY);
     return ESP_OK;
 }
