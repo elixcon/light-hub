@@ -337,7 +337,11 @@ cJSON *read_json_body(httpd_req_t *req)
     return json;
 }
 
-/* Copies path segment `index` of the URI (0 = first) into out. */
+/* Copies path segment `index` of the URI (0 = first) into out. False when the
+ * path has no such segment; the query string is not part of the path. A segment
+ * too long for out is there, and comes back empty: no route has an empty
+ * segment, so it matches none, where "absent" could pick a shorter route - a
+ * DELETE of the room itself for one of its sub-routes. */
 bool uri_segment(const char *uri, int index, char *out, size_t out_size)
 {
     const char *p = uri;
@@ -345,26 +349,32 @@ bool uri_segment(const char *uri, int index, char *out, size_t out_size)
         while (*p == '/') {
             p++;
         }
-        if (*p == '\0') {
+        if (*p == '\0' || *p == '?') {
             return false;
         }
+        size_t n = 0;
+        while (p[n] && p[n] != '/' && p[n] != '?') {
+            n++;
+        }
         if (i == index) {
-            size_t n = 0;
-            while (p[n] && p[n] != '/' && p[n] != '?') {
-                n++;
-            }
             if (n >= out_size) {
-                return false;
+                n = 0;
             }
-            memcpy(out, p, n);
-            out[n] = '\0';
+            if (out_size) {
+                memcpy(out, p, n);
+                out[n] = '\0';
+            }
             return true;
         }
-        while (*p && *p != '/') {
-            p++;
-        }
+        p += n;
     }
     return false;
+}
+
+bool uri_has_segment(const char *uri, int index)
+{
+    char none[1];
+    return uri_segment(uri, index, none, sizeof(none));
 }
 
 /* --------------------------------------------------------------- access */

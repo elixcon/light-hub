@@ -1220,7 +1220,15 @@ static esp_err_t device_dispatch(httpd_req_t *req)
     char tail[16];
     bool has_tail = uri_segment(req->uri, 5, tail, sizeof(tail));
 
-    /* Every route with a tail is /api/devices/{ieee}/ep/{ep}/{tail}. */
+    /* Every route with a tail is /api/devices/{ieee}/ep/{ep}/{tail}, and every
+     * one without is /api/devices/{ieee} itself: a path that is neither is not
+     * a shorter route, least of all a DELETE that unpairs the device. */
+    char ep_word[4];
+    if (has_tail ? !uri_segment(req->uri, 3, ep_word, sizeof(ep_word)) || strcmp(ep_word, "ep") != 0 ||
+                       uri_has_segment(req->uri, 6)
+                 : uri_has_segment(req->uri, 3)) {
+        return send_error(req, "404 Not Found", "no such device route");
+    }
     int ep = 0;
     if (has_tail) {
         char ep_str[8];
@@ -2013,6 +2021,9 @@ static esp_err_t button_dispatch(httpd_req_t *req)
 
     char tail[16];
     bool has_tail = uri_segment(req->uri, 3, tail, sizeof(tail));
+    if (uri_has_segment(req->uri, 4)) {
+        return send_error(req, "404 Not Found", "no such button route");
+    }
 
     if (req->method == HTTP_POST && has_tail && strcmp(tail, "test") == 0) {
         return button_test_post(req, (uint16_t)id);
@@ -2825,6 +2836,9 @@ static esp_err_t group_dispatch(httpd_req_t *req)
 
     char tail[16];
     bool has_tail = uri_segment(req->uri, 3, tail, sizeof(tail));
+    if (uri_has_segment(req->uri, has_tail && strcmp(tail, "members") == 0 ? 6 : 4)) {
+        return send_error(req, "404 Not Found", "no such group route");
+    }
 
     if (req->method == HTTP_POST && has_tail) {
         if (strcmp(tail, "level") == 0) {

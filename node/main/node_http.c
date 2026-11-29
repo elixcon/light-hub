@@ -216,8 +216,17 @@ static esp_err_t device_dispatch(httpd_req_t *req)
     if (!id || !light_db_get(id, NULL)) {
         return send_error(req, "404 Not Found", "unknown light");
     }
-    char tail[16];
-    if (!uri_segment(req->uri, 5, tail, sizeof(tail))) {
+    char       tail[16];
+    const bool has_tail = uri_segment(req->uri, 5, tail, sizeof(tail));
+    /* /api/devices/{ieee} or /api/devices/{ieee}/ep/{ep}/{tail}, and nothing in
+     * between: a mistyped sub-route must not delete the light. */
+    char ep_word[4];
+    if (has_tail ? !uri_segment(req->uri, 3, ep_word, sizeof(ep_word)) || strcmp(ep_word, "ep") != 0 ||
+                       uri_has_segment(req->uri, 6)
+                 : uri_has_segment(req->uri, 3)) {
+        return send_error(req, "404 Not Found", "no such route");
+    }
+    if (!has_tail) {
         if (req->method == HTTP_DELETE) {
             light_db_remove(id);
             local_lights_reload();

@@ -61,8 +61,11 @@ esp_err_t json_stream_end(json_stream_t *js);
 /* Reads the request body and parses it as JSON. Returns NULL on any problem,
  * having already answered the request. */
 cJSON *read_json_body(httpd_req_t *req);
-/* Copies path segment `index` of the URI (0 = first) into out. */
+/* Copies path segment `index` of the URI (0 = first) into out; false when there
+ * is none. One too long for out comes back empty, which matches no route. */
 bool   uri_segment(const char *uri, int index, char *out, size_t out_size);
+/* Whether the path has a segment `index`, whatever its length. */
+bool   uri_has_segment(const char *uri, int index);
 /* The "name" of a body, when it is a string with something in it. */
 const char *name_from_json(const cJSON *json);
 /* Where a string is in a table of names, or -1. */
