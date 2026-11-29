@@ -6228,15 +6228,23 @@ static void reread_colours(void)
 
 static void refresh_all_states(bool only_unknown)
 {
-    zbc_device_t *devices = calloc(CONFIG_ZBC_MAX_DEVICES, sizeof(zbc_device_t));
-    if (!devices) {
+    /* One row at a time, as reread_colours does, rather than an 8 KB snapshot
+     * held across the pacing delays. */
+    uint8_t (*ieees)[ZBC_IEEE_LEN] = calloc(CONFIG_ZBC_MAX_DEVICES, ZBC_IEEE_LEN);
+    if (!ieees) {
         return;
     }
-    size_t n = device_db_snapshot(devices, CONFIG_ZBC_MAX_DEVICES);
-    int    asked = 0;
-    for (size_t i = 0; i < n; i++) {
-        for (int e = 0; e < devices[i].ep_count; e++) {
-            const zbc_endpoint_t *ep = &devices[i].eps[e];
+    const size_t n     = device_db_list_ieee(ieees, CONFIG_ZBC_MAX_DEVICES);
+    int          asked = 0;
+    for (size_t i = 0; i < n && s_stack_started; i++) {
+        zbc_device_t dev;
+        /* A row restored from another network has no address here yet, and
+         * its placeholder is the broadcast address. */
+        if (!device_db_get(ieees[i], &dev) || !zbc_short_known(dev.short_addr)) {
+            continue;
+        }
+        for (int e = 0; e < dev.ep_count; e++) {
+            const zbc_endpoint_t *ep = &dev.eps[e];
             if (!(ep->features & ZBC_FEAT_ONOFF)) {
                 continue;                  /* a remote: nothing to read */
             }
@@ -6256,7 +6264,7 @@ static void refresh_all_states(bool only_unknown)
                 break;                     /* stopped for the AP while we slept */
             }
             esp_zigbee_lock_acquire(portMAX_DELAY);
-            read_light_state(devices[i].short_addr, ep->ep, ep->features);
+            read_light_state(dev.short_addr, ep->ep, ep->features);
             esp_zigbee_lock_release();
         }
     }
@@ -6264,7 +6272,7 @@ static void refresh_all_states(bool only_unknown)
         ESP_LOGI(TAG, "Asked %d endpoint%s for %s state", asked, asked == 1 ? "" : "s",
                  only_unknown ? "their still unknown" : "their");
     }
-    free(devices);
+    free(ieees);
 }
 
 esp_err_t zb_ota_server_attach(void)
@@ -7301,23 +7309,25 @@ esp_err_t zb_apply_onoff_transition(uint16_t ds)
     if (!s_stack_started) {
         return ESP_ERR_INVALID_STATE;
     }
-    zbc_device_t *devices = calloc(CONFIG_ZBC_MAX_DEVICES, sizeof(zbc_device_t));
-    if (!devices) {
+    uint8_t (*ieees)[ZBC_IEEE_LEN] = calloc(CONFIG_ZBC_MAX_DEVICES, ZBC_IEEE_LEN);
+    if (!ieees) {
         return ESP_ERR_NO_MEM;
     }
-    size_t n = device_db_snapshot(devices, CONFIG_ZBC_MAX_DEVICES);
-
-    esp_zigbee_lock_acquire(portMAX_DELAY);
+    const size_t n = device_db_list_ieee(ieees, CONFIG_ZBC_MAX_DEVICES);
     for (size_t i = 0; i < n; i++) {
-        for (int e = 0; e < devices[i].ep_count; e++) {
-            if (devices[i].eps[e].features & ZBC_FEAT_LEVEL) {
-                write_onoff_transition(devices[i].short_addr, devices[i].eps[e].ep, ds, true);
+        zbc_device_t dev;
+        if (!device_db_get(ieees[i], &dev) || !zbc_short_known(dev.short_addr)) {
+            continue;   /* restored from another network: 0xFFFF is broadcast */
+        }
+        esp_zigbee_lock_acquire(portMAX_DELAY);
+        for (int e = 0; e < dev.ep_count; e++) {
+            if (dev.eps[e].features & ZBC_FEAT_LEVEL) {
+                write_onoff_transition(dev.short_addr, dev.eps[e].ep, ds, true);
             }
         }
+        esp_zigbee_lock_release();
     }
-    esp_zigbee_lock_release();
-
-    free(devices);
+    free(ieees);
     return ESP_OK;
 }
 
