@@ -13,6 +13,7 @@
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "auth.h"
 #include "auth_http.h"
@@ -55,10 +56,13 @@ static bool read_body(httpd_req_t *req, char *buf, size_t cap)
     if (req->content_len <= 0 || (size_t)req->content_len >= cap) {
         return false;
     }
-    int got = 0;
+    /* By the clock as well: one byte short of each receive timeout would hold
+     * the only server task for as long as the client likes. */
+    const int64_t deadline = esp_timer_get_time() + 10 * 1000000LL;
+    int           got      = 0;
     while (got < req->content_len) {
         int n = httpd_req_recv(req, buf + got, req->content_len - got);
-        if (n <= 0) {
+        if (n <= 0 || esp_timer_get_time() >= deadline) {
             return false;
         }
         got += n;

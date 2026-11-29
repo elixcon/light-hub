@@ -310,14 +310,21 @@ cJSON *read_json_body(httpd_req_t *req)
      * same. */
     int received = 0;
     int timeouts = 0;
+    /* And by the clock: a byte every 19 s never times out a receive, and 4 KB
+     * of them would hold the server for most of a day. A real body of this
+     * size arrives in well under a second. */
+    const int64_t deadline = esp_timer_get_time() + 30 * 1000000LL;
     while (received < req->content_len) {
         int n = httpd_req_recv(req, buf + received, req->content_len - received);
         /* Bounded, as ota.c bounds it: esp_http_server serves one request at a
          * time, and a client that announces a body and never sends it would
          * otherwise hold the only server task for ever - from the unguarded
          * sign-in route, without a key. */
-        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) {
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3 && esp_timer_get_time() < deadline) {
             continue;
+        }
+        if (n > 0 && esp_timer_get_time() >= deadline) {
+            n = HTTPD_SOCK_ERR_TIMEOUT;
         }
         if (n <= 0) {
             free(buf);
