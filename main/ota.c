@@ -624,7 +624,12 @@ static bool boot_is_good(void)
 }
 
 /* confirm_task and the restart hook can both get here; the exchange lets only
- * the first of them write otadata. */
+ * the first of them write otadata. s_pending_verify stays set until the write
+ * is done: a restart that preempted the writer after the claim would otherwise
+ * find nothing pending and restart before otadata says so - a rollback of a
+ * good image. Such a restart waits for the write instead. */
+static bool s_confirm_claimed;
+
 static void confirm_running_image(void)
 {
     /* esp_ota_mark_app_valid_cancel_rollback() acts on the partition selected
@@ -634,10 +639,17 @@ static void confirm_running_image(void)
     if (esp_ota_get_running_partition() != esp_ota_get_boot_partition()) {
         return;
     }
-    if (!__atomic_exchange_n(&s_pending_verify, false, __ATOMIC_ACQ_REL)) {
+    if (!__atomic_load_n(&s_pending_verify, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (__atomic_exchange_n(&s_confirm_claimed, true, __ATOMIC_ACQ_REL)) {
+        for (int i = 0; i < 200 && __atomic_load_n(&s_pending_verify, __ATOMIC_ACQUIRE); i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
         return;
     }
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    __atomic_store_n(&s_pending_verify, false, __ATOMIC_RELEASE);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "New image confirmed; rollback cancelled");
     } else {
