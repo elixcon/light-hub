@@ -955,6 +955,12 @@ static esp_err_t device_patch(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN]
     if (err == ESP_ERR_NOT_FOUND) {
         return send_error(req, "404 Not Found", "unknown device");
     }
+    if (err == ESP_ERR_INVALID_ARG) {
+        return send_error(req, "400 Bad Request", "that name is not accepted");
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "could not store the name");
+    }
     return send_ok(req, "200 OK");
 }
 
@@ -2032,8 +2038,12 @@ static esp_err_t button_dispatch(httpd_req_t *req)
         return button_patch(req, (uint16_t)id);
     }
     if (req->method == HTTP_DELETE && !has_tail) {
-        if (button_db_remove((uint16_t)id) == ESP_ERR_NOT_FOUND) {
+        const esp_err_t err = button_db_remove((uint16_t)id);
+        if (err == ESP_ERR_NOT_FOUND) {
             return send_error(req, "404 Not Found", "unknown button");
+        }
+        if (err != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "could not store the change");
         }
         buttons_reload();                  /* hands the pin back, drops what it had waiting */
         return send_ok(req, "200 OK");
@@ -2867,8 +2877,12 @@ static esp_err_t group_dispatch(httpd_req_t *req)
         return group_patch(req, (uint16_t)id);
     }
     if (req->method == HTTP_DELETE && !has_tail) {
-        if (group_db_remove((uint16_t)id) == ESP_ERR_NOT_FOUND) {
+        const esp_err_t err = group_db_remove((uint16_t)id);
+        if (err == ESP_ERR_NOT_FOUND) {
             return send_error(req, "404 Not Found", "unknown room");
+        }
+        if (err != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "could not store the change");
         }
         /* The rules that named it stay, but unassigned: a button keeps its
          * shape and the UI says "pick a room" rather than silently losing the
@@ -2896,8 +2910,12 @@ static esp_err_t group_dispatch(httpd_req_t *req)
         if (ep <= 0 || ep > 240) {
             return send_error(req, "400 Bad Request", "endpoint out of range");
         }
-        if (group_db_remove_member((uint16_t)id, ieee, (uint8_t)ep) == ESP_ERR_NOT_FOUND) {
+        const esp_err_t err = group_db_remove_member((uint16_t)id, ieee, (uint8_t)ep);
+        if (err == ESP_ERR_NOT_FOUND) {
             return send_error(req, "404 Not Found", "unknown room or light");
+        }
+        if (err != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "could not store the change");
         }
         return send_ok(req, "200 OK");
     }
@@ -4236,8 +4254,12 @@ static esp_err_t auth_keys_post(httpd_req_t *req)
 static esp_err_t auth_key_delete(httpd_req_t *req, uint16_t id)
 {
     const uint16_t mine = auth_http_presented_key(req, NULL, NULL);
-    if (auth_revoke(id) == ESP_ERR_NOT_FOUND) {
+    const esp_err_t err = auth_revoke(id);
+    if (err == ESP_ERR_NOT_FOUND) {
         return send_error(req, "404 Not Found", "unknown key");
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "could not store the change; the key still works");
     }
     char cookie[96];
     if (id == mine) {

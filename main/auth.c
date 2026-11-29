@@ -422,9 +422,21 @@ esp_err_t auth_revoke(uint16_t id)
     AUTH_LOCK();
     for (int i = 0; i < CONFIG_ZBC_MAX_AUTH_KEYS; i++) {
         if (s_keys[i].in_use && s_keys[i].id == id) {
+            /* Put back if it cannot be stored: revoked in RAM alone, the key
+             * would work again after the next restart while the page said it
+             * was gone. */
+            const auth_record_t was      = s_keys[i];
+            const int64_t       was_used = s_last_used[i];
             memset(&s_keys[i], 0, sizeof(s_keys[i]));
             s_last_used[i] = 0;
             esp_err_t err = save_locked();
+            if (err != ESP_OK) {
+                s_keys[i]      = was;
+                s_last_used[i] = was_used;
+                ESP_LOGE(TAG, "Could not revoke key %u: %s", id, esp_err_to_name(err));
+                AUTH_UNLOCK();
+                return err;
+            }
             ESP_LOGW(TAG, "Revoked key %u%s", id,
                      auth_key_count() ? "" : " - no keys left, the web UI is open to everyone");
             AUTH_UNLOCK();
