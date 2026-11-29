@@ -287,3 +287,10 @@ CONFIG_ESP_PHY_RF_CAL_FULL=y
 # the address is taken and declines a perfectly good lease - the router shows a
 # lease while the device never configures an address.
 CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
+
+# As the Light Node and the updater have them. wifi_manager.c keeps the
+# credentials in its own namespace and sets WIFI_STORAGE_RAM, joins no 802.1X
+# network, and opens its setup hotspot open or with WPA2.
+CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
+CONFIG_ESP_WIFI_SOFTAP_SAE_SUPPORT=n
+CONFIG_ESP_WIFI_NVS_ENABLED=n
