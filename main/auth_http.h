@@ -32,6 +32,11 @@ uint16_t auth_http_presented_key(httpd_req_t *req, bool *from_cookie, char *cano
  * Secure cookie would simply never be sent back. */
 void auth_http_set_cookie(httpd_req_t *req, char *buf, size_t cap, const char *canon);
 
+/* False for a browser's request sent by a page of another origin, true for one
+ * with no Origin at all (curl, scripts). A state-changing request must pass it
+ * whatever the access mode: see auth_http.c. */
+bool http_same_origin(httpd_req_t *req);
+
 #ifdef __cplusplus
 }
 #endif

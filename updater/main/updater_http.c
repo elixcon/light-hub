@@ -32,8 +32,14 @@ static bool setup_or_open(void)
     return wifi_manager_mode() == WIFI_MGR_MODE_AP || auth_key_count() == 0;
 }
 
+/* Every caller changes something, so a page of another site is refused first:
+ * with no key stored this would otherwise be open to a cross-site form
+ * (http_same_origin) - one that starts a conversion rewrites the bootloader. */
 static bool authorized(httpd_req_t *req)
 {
+    if (!http_same_origin(req)) {
+        return false;
+    }
     const uint16_t id = auth_http_presented_key(req, NULL, NULL);
     if (id) {
         auth_touch(id);

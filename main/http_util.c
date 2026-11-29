@@ -414,6 +414,9 @@ access_mode_t access_mode(void)
  * top of each handler could. */
 esp_err_t guarded(httpd_req_t *req)
 {
+    if (req->method != HTTP_GET && req->method != HTTP_HEAD && !http_same_origin(req)) {
+        return send_error(req, "403 Forbidden", "a request from another site");
+    }
     const uint16_t id = auth_http_presented_key(req, NULL, NULL);
     if (id) {
         auth_touch(id);
@@ -434,6 +437,9 @@ esp_err_t guarded(httpd_req_t *req)
 /* The three routes a locked caller reaches, measured like the guarded ones. */
 esp_err_t watched(httpd_req_t *req)
 {
+    if (req->method != HTTP_GET && req->method != HTTP_HEAD && !http_same_origin(req)) {
+        return send_error(req, "403 Forbidden", "a request from another site");
+    }
     heap_watch_request_begin();
     const esp_err_t err = ((route_fn_t)req->user_ctx)(req);
     heap_watch_request_end(req);

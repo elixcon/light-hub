@@ -4385,10 +4385,12 @@ static esp_err_t wled_ws_send_state(httpd_req_t *req)
     return err;
 }
 
-/* Right after the handshake (the handler is not called for it). */
+/* Right after the handshake (the handler is not called for it). A page of
+ * another site must not hold the stream's control channel open from a
+ * visitor's browser (http_same_origin); failing here closes the socket. */
 static esp_err_t wled_ws_opened(httpd_req_t *req)
 {
-    if (!settings_wled_on()) {
+    if (!settings_wled_on() || !http_same_origin(req)) {
         return ESP_FAIL;                   /* closes the socket */
     }
     return wled_ws_send_state(req);

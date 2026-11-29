@@ -44,3 +44,22 @@ void auth_http_set_cookie(httpd_req_t *req, char *buf, size_t cap, const char *c
     }
     httpd_resp_set_hdr(req, "Set-Cookie", buf);
 }
+
+/* Whether a request may come from where it says it does. A browser names the
+ * page behind every cross-origin POST, PATCH, DELETE and WebSocket in Origin,
+ * and a page elsewhere - any web site somebody on this network happens to
+ * open - can send a form whose text/plain body is valid JSON. With no key
+ * stored (open, setup, failsafe) nothing else would stop it from resetting the
+ * box. curl and scripts send no Origin and are not a browser's to protect. */
+bool http_same_origin(httpd_req_t *req)
+{
+    char origin[96], host[64];
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_ERR_NOT_FOUND) {
+        return true;
+    }
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
+        return false;
+    }
+    const char *o = strstr(origin, "://");   /* "null", too long or malformed: not ours */
+    return o && strcasecmp(o + 3, host) == 0;
+}

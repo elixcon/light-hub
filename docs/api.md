@@ -6,6 +6,10 @@ Once the coordinator has a key, every route except the first three below needs `
 Bearer <key>` (or the browser's cookie) and answers `401 {"error":"locked"}` without it. See
 [Access](access.md).
 
+Whatever the access mode, a `POST`, `PATCH` or `DELETE` whose `Origin` header names another site
+answers `403`: a browser sends one with every cross-site request, so another web page cannot change
+anything here from a visitor's browser. Scripts and `curl` send no `Origin` and are not affected.
+
 ## Examples
 
 ```sh
