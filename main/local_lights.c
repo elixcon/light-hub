@@ -1886,7 +1886,9 @@ esp_err_t local_light_off(uint16_t id, uint16_t transition_ds)
     if (err != ESP_OK) {
         return err;
     }
-    const bool dims = is_pwm(l->kind);
+    /* As local_light_on: no transition is Instant. local_light_fade_off is the
+     * one that reads 0 as OffWithEffect's own fade. */
+    const bool dims = is_pwm(l->kind) && transition_ds;
     xSemaphoreGive(s_lock);
     return dims ? local_light_fade_off(id, transition_ds) : local_light_set(id, ZB_ONOFF_OFF);
 }
@@ -1957,9 +1959,11 @@ esp_err_t local_light_glide(uint16_t id, const uint8_t *level, const uint16_t *m
     for (int i = 0; i < n; i++) {
         pts[i] = level[i];
     }
-    /* A lit light carries on from where it is; a dark one starts at black,
-     * whatever level it was switched off at. */
-    ramp_glide(&l->level, lit ? ramp_now(&l->level, now) : 0, pts, n, 1000, transition_ds, now);
+    /* A light still glowing carries on from where it is - fading out included,
+     * which is lit to the eye and would otherwise drop to black first; a dark
+     * one starts at black, whatever level it was switched off at. */
+    const bool glowing = l->on;
+    ramp_glide(&l->level, glowing ? ramp_now(&l->level, now) : 0, pts, n, 1000, transition_ds, now);
     if (mireds && zbc_light_tunable(l->kind)) {
         for (int i = 0; i < n; i++) {
             const uint32_t m = mireds[i];
@@ -1968,7 +1972,7 @@ esp_err_t local_light_glide(uint16_t id, const uint8_t *level, const uint16_t *m
         /* From dark the colour starts where the path does, at once: nothing is
          * lit to show the jump, and from wherever it was left - the middle of the
          * range after a restart - the dimmest moments would be in that colour. */
-        ramp_glide(&l->mireds, lit ? ramp_now(&l->mireds, now) : pts[0], pts, n, 1, transition_ds, now);
+        ramp_glide(&l->mireds, glowing ? ramp_now(&l->mireds, now) : pts[0], pts, n, 1, transition_ds, now);
     }
     if (off) {
         l->off_at_end = true;         /* keeps the level to come back to */

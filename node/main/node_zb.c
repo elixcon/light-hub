@@ -211,8 +211,9 @@ static esp_err_t run_command(const node_ev_t *ev)
     case NODE_ZCL_ON:
         return local_light_on(id, ds);
     case NODE_ZCL_OFF:
-    case NODE_ZCL_OFF_EFFECT:
         return local_light_off(id, ds);
+    case NODE_ZCL_OFF_EFFECT:
+        return local_light_fade_off(id, ds);   /* its own fade when the time is 0 */
     case NODE_ZCL_TOGGLE:
         return local_light_set(id, ZB_ONOFF_TOGGLE);
     case NODE_ZCL_LEVEL: {
