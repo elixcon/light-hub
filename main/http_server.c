@@ -4284,6 +4284,11 @@ static esp_err_t auth_dispatch(httpd_req_t *req)
     if (!uri_segment(req->uri, 2, what, sizeof(what))) {
         return send_error(req, "404 Not Found", "no such auth route");
     }
+    /* /api/auth/lock and /api/auth/keys[/{id}], nothing longer: a mistyped
+     * sub-route of a key must not revoke it. */
+    if (uri_has_segment(req->uri, strcmp(what, "keys") == 0 ? 4 : 3)) {
+        return send_error(req, "404 Not Found", "no such auth route");
+    }
     if (strcmp(what, "lock") == 0 && req->method == HTTP_POST) {
         /* Ends the failsafe early, for somebody who is already in. */
         auth_failsafe_close();

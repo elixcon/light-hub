@@ -406,6 +406,11 @@ static esp_err_t button_dispatch(httpd_req_t *req)
         return send_json(req, root, "201 Created");
     }
 
+    /* /api/buttons/{id} and nothing under it: a longer path is not this button's,
+     * least of all for a DELETE. */
+    if (uri_has_segment(req->uri, 3)) {
+        return send_error(req, "404 Not Found", "no such route");
+    }
     const uint16_t id = (uint16_t)atoi(id_str);
     zbc_button_t  *b  = malloc(sizeof(*b));
     if (!b) {
@@ -590,10 +595,13 @@ static esp_err_t restart_post(httpd_req_t *req)
 
 /* Every route counts as somebody using the page, which keeps Wi-Fi open. So the page
  * stops polling while its tab is hidden (stopPollingWhileHidden). Only somebody the
- * lock lets in: a caller it turns away must not be able to hold Wi-Fi open. */
+ * lock lets in: a caller it turns away must not be able to hold Wi-Fi open - nor a
+ * page of another site, which guarded() refuses too, and whose request would also
+ * confirm a trial image (ota_extra_boot_good). */
 static esp_err_t touched(httpd_req_t *req)
 {
-    if (access_mode() != ACCESS_LOCKED || auth_http_presented_key(req, NULL, NULL)) {
+    const bool same_site = req->method == HTTP_GET || req->method == HTTP_HEAD || http_same_origin(req);
+    if (same_site && (access_mode() != ACCESS_LOCKED || auth_http_presented_key(req, NULL, NULL))) {
         node_touch();
     }
     return guarded(req);
