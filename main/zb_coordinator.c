@@ -3886,6 +3886,7 @@ static void hue_bind_work(void)
             .src_ep     = ZBC_GATEWAY_EP_ID,
             .cluster_id = EZB_ZCL_CLUSTER_ID_BASIC,
             .manuf_code = HUE_MANUF_CODE,
+            .fc         = { .manuf_specific = 1 },   /* the code is sent only with this */
         },
         .payload = { .attr_number = 1, .attr_field = &attr },
     };
