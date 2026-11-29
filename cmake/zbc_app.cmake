@@ -25,17 +25,27 @@ endfunction()
 # and this page is plain HTTP. More iterations than the default 15 gain under
 # 50 bytes. zopfli puts no name or timestamp in the header, so the image is
 # reproducible.
+#
+# zbc_embed_page([source]): www/index.html by default; another page (the
+# updater's) is embedded as <its file name>.gz, its symbols named from that.
 function(zbc_embed_page)
     find_program(ZOPFLI zopfli REQUIRED)
-    set(index_gz "${CMAKE_CURRENT_BINARY_DIR}/index.html.gz")
+    if(ARGC GREATER 0)
+        set(src "${CMAKE_CURRENT_SOURCE_DIR}/${ARGV0}")
+    else()
+        set(src "${CMAKE_CURRENT_SOURCE_DIR}/www/index.html")
+    endif()
+    get_filename_component(name "${src}" NAME)
+    string(MAKE_C_IDENTIFIER "${name}_gz" target)
+    set(page_gz "${CMAKE_CURRENT_BINARY_DIR}/${name}.gz")
     add_custom_command(
-        OUTPUT "${index_gz}"
-        COMMAND sh -c "\"$0\" -c \"$1\" > \"$2\"" "${ZOPFLI}" "${CMAKE_CURRENT_SOURCE_DIR}/www/index.html" "${index_gz}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/www/index.html"
+        OUTPUT "${page_gz}"
+        COMMAND sh -c "\"$0\" -c \"$1\" > \"$2\"" "${ZOPFLI}" "${src}" "${page_gz}"
+        DEPENDS "${src}"
         VERBATIM)
-    add_custom_target(index_html_gz DEPENDS "${index_gz}")
-    add_dependencies(${COMPONENT_LIB} index_html_gz)
-    target_add_binary_data(${COMPONENT_LIB} "${index_gz}" BINARY)
+    add_custom_target(${target} DEPENDS "${page_gz}")
+    add_dependencies(${COMPONENT_LIB} ${target})
+    target_add_binary_data(${COMPONENT_LIB} "${page_gz}" BINARY)
 endfunction()
 
 # This build's full partition table (cmake/zbc_updater.cmake generates it for the

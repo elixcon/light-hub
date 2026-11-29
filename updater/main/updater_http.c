@@ -24,8 +24,8 @@
 
 static const char *TAG = "updater_http";
 
-extern const char page_start[] asm("_binary_page_html_start");
-extern const char page_end[] asm("_binary_page_html_end");
+extern const char page_start[] asm("_binary_page_html_gz_start");
+extern const char page_end[] asm("_binary_page_html_gz_end");
 
 static bool setup_or_open(void)
 {
@@ -146,8 +146,10 @@ static esp_err_t page_get(httpd_req_t *req)
     updater_touch();
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    /* A text embed carries a trailing NUL that is not part of the page. */
-    return httpd_resp_send(req, page_start, page_end - page_start - 1);
+    /* Embedded gzipped (zbc_embed_page), whole: a binary embed has no NUL to
+     * drop, and losing a byte would cut the stream short. */
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    return httpd_resp_send(req, page_start, page_end - page_start);
 }
 
 /* GET /api/status - unguarded, like the coordinator's /api/auth: the
