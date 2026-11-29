@@ -883,6 +883,53 @@ static void forget_runtime_keys(nvs_handle_t live)
     }
 }
 
+/* The NVS entries a stored value takes, roughly and on the high side: a string
+ * or blob is an index, a header per page it spans and its data in 32-byte
+ * entries; a scalar is one. 0 when there is none. */
+static size_t stored_entries(nvs_handle_t h, const cb_entry_t *e)
+{
+    if (nvs_find_key(h, e->key, NULL) != ESP_OK) {
+        return 0;
+    }
+    if (e->type != CB_STR && e->type != CB_BLOB) {
+        return 1;
+    }
+    size_t          len = 0;
+    const esp_err_t err = e->type == CB_STR ? nvs_get_str(h, e->key, NULL, &len) : nvs_get_blob(h, e->key, NULL, &len);
+    return err == ESP_OK ? 2 + (len + 31) / 32 + len / 4000 : 0;
+}
+
+/* Whether the staged values fit beside what is stored, one key at a time as
+ * they are copied: each new value is written before the old one is let go, and
+ * the staged copies stay until the end. A restore that runs out of room part
+ * way leaves rooms from the file naming devices from before, and is not
+ * retried - so it is not started. */
+static bool restore_fits(nvs_handle_t stage, nvs_handle_t live, uint8_t replaced)
+{
+    nvs_stats_t st;
+    if (nvs_get_stats(NVS_DEFAULT_PART_NAME, &st) != ESP_OK) {
+        return true;   /* nothing to go on: try, as before */
+    }
+    long held = 0, worst = 0;
+    for (size_t i = 0; i < CB_ENTRY_COUNT; i++) {
+        const cb_entry_t *e = &CB_ENTRIES[i];
+        if (cb_action(e, replaced, nvs_find_key(stage, e->key, NULL) == ESP_OK) != CB_COPY) {
+            continue;
+        }
+        const long add = (long)stored_entries(stage, e);
+        if (held + add > worst) {
+            worst = held + add;
+        }
+        held += add - (long)stored_entries(live, e);
+    }
+    if ((size_t)worst <= st.available_entries) {
+        return true;
+    }
+    ESP_LOGE(TAG, "Restore: needs about %ld NVS entries and %u are free; keeping this box's configuration",
+             worst, (unsigned)st.available_entries);
+    return false;
+}
+
 void config_backup_apply(void)
 {
     nvs_handle_t stage;
@@ -907,6 +954,13 @@ void config_backup_apply(void)
 
     nvs_handle_t live;
     if (nvs_open(CB_NS, NVS_READWRITE, &live) != ESP_OK) {
+        nvs_close(stage);
+        return;
+    }
+    if (!restore_fits(stage, live, replaced)) {
+        nvs_close(live);
+        nvs_erase_all(stage);
+        nvs_commit(stage);
         nvs_close(stage);
         return;
     }
