@@ -53,9 +53,15 @@ void auth_http_set_cookie(httpd_req_t *req, char *buf, size_t cap, const char *c
  * box. curl and scripts send no Origin and are not a browser's to protect. */
 bool http_same_origin(httpd_req_t *req)
 {
-    char origin[96], host[64];
-    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_ERR_NOT_FOUND) {
+    char            origin[96], host[64];
+    const esp_err_t oe = httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
+    if (oe == ESP_ERR_NOT_FOUND) {
         return true;
+    }
+    /* Anything else but a whole value is refused, and before origin is read:
+     * the argument and request errors return without writing it at all. */
+    if (oe != ESP_OK) {
+        return false;
     }
     if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
         return false;
