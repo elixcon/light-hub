@@ -749,11 +749,15 @@ void ota_set_own_table(const uint8_t *table, size_t len)
 /* Whether `needle` occurs in the first `limit` bytes of a partition. Read in
  * pieces with an overlap, since mapping a whole app partition costs MMU pages
  * the Zigbee image may need. */
-static bool partition_contains(const esp_partition_t *part, size_t limit, const uint8_t *needle, size_t nlen)
+static bool partition_contains(const esp_partition_t *part, size_t limit, const uint8_t *needle, size_t nlen,
+                               bool *no_mem)
 {
     enum { CHUNK = 4096 };
     uint8_t *buf = malloc(CHUNK + nlen);
     if (!buf || nlen == 0) {
+        if (!buf && no_mem) {
+            *no_mem = true;
+        }
         free(buf);
         return false;
     }
@@ -826,11 +830,18 @@ const char *ota_updater_problem(void)
     if (!why) {
         enum { TABLE_OFFSET = 0x8000, TABLE_LEN = 0xC00 };
         uint8_t   *on_flash = malloc(TABLE_LEN);
+        bool       no_mem   = on_flash == NULL;
         const bool read     = on_flash && esp_flash_read(esp_flash_default_chip, on_flash, TABLE_OFFSET, TABLE_LEN) == ESP_OK;
-        const bool knows_flash = read && partition_contains(upd, meta.image_len, on_flash, TABLE_LEN);
+        const bool knows_flash = read && partition_contains(upd, meta.image_len, on_flash, TABLE_LEN, &no_mem);
         const bool knows_build = !knows_flash && s_own_table && s_own_table_len == TABLE_LEN &&
-                                 partition_contains(upd, meta.image_len, s_own_table, s_own_table_len);
+                                 partition_contains(upd, meta.image_len, s_own_table, s_own_table_len, &no_mem);
         free(on_flash);
+        /* Short of heap for a moment is not a verdict on the updater, and a
+         * cached one would refuse every handover until the next restart. */
+        if (no_mem && !knows_flash && !knows_build) {
+            ESP_LOGW(TAG, "Updater: not enough memory to check it now");
+            return "there was not enough memory to check the updater; try again";
+        }
         if (!read) {
             why = "the partition table could not be read";
         } else if (!knows_flash && !knows_build) {
