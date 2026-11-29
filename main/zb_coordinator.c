@@ -373,6 +373,7 @@ static int64_t   reach_probe_free_at(uint16_t short_addr);
 static void      settle_undelivered_locked(uint16_t short_addr, uint8_t ep, bool color);
 static bool      level_off_target(uint8_t want_level, uint8_t got);
 static bool      gate_inflight_is_color(uint16_t short_addr, uint8_t ep);
+static int       gate_inflight_channel(uint16_t short_addr, uint8_t ep);
 static void      gate_send_locked(uint16_t short_addr, uint8_t ep, const zbc_cmd_t *cmd, int ch);
 static bool      gate_advance(uint16_t short_addr, uint8_t ep);
 static bool      gate_confirms_preset(uint16_t short_addr, uint8_t ep);
@@ -4267,8 +4268,11 @@ static void data_confirm_cb(ezb_af_user_cnf_t *cnf, void *user_ctx)
      * re-stating the old one would undo it - and it would have to queue behind
      * the new command to do so, which is the reordering this whole mechanism
      * exists to prevent. A colour that went out after a lost level, or the
-     * other way round, replaces nothing: the lost one is still to be said. */
-    if (advanced && gate_inflight_is_color(addr, ep) == was_color) {
+     * other way round, replaces nothing: the lost one is still to be said -
+     * nor does a frame the stack refused, which leaves nothing in flight.
+     * Asked under the stack lock this callback holds, which every sender
+     * takes, so nothing else can have been sent since. */
+    if (advanced && gate_inflight_channel(addr, ep) == (was_color ? ZBC_CH_COLOR : ZBC_CH_LEVEL)) {
         return;
     }
 
@@ -5340,20 +5344,27 @@ static int64_t gate_inflight_age_us(uint16_t short_addr, uint8_t ep)
     return age;
 }
 
-/* Whether the frame in flight to this endpoint is a colour command, as opposed
- * to on/off or level. False for one sent unsequenced, which the gate knows
- * nothing of. */
-static bool gate_inflight_is_color(uint16_t short_addr, uint8_t ep)
+/* The channel of the frame in flight to this endpoint (ZBC_CH_LEVEL or
+ * ZBC_CH_COLOR), or -1 when none is: nothing sent, one the stack refused
+ * (gate_abandon), or one sent unsequenced, which the gate knows nothing of. */
+static int gate_inflight_channel(uint16_t short_addr, uint8_t ep)
 {
-    bool color = false;
+    int ch = -1;
     portENTER_CRITICAL(&s_gate_mux);
     const int i = gate_find(short_addr, ep);
     if (i >= 0 && s_gate[i].busy) {
         const uint8_t k = s_gate[i].inflight.kind;
-        color = k == ZBC_CMD_CT || k == ZBC_CMD_HS || k == ZBC_CMD_XY;
+        ch = k == ZBC_CMD_CT || k == ZBC_CMD_HS || k == ZBC_CMD_XY ? ZBC_CH_COLOR : ZBC_CH_LEVEL;
     }
     portEXIT_CRITICAL(&s_gate_mux);
-    return color;
+    return ch;
+}
+
+/* Whether the frame in flight to this endpoint is a colour command, as opposed
+ * to on/off or level; false when none is. */
+static bool gate_inflight_is_color(uint16_t short_addr, uint8_t ep)
+{
+    return gate_inflight_channel(short_addr, ep) == ZBC_CH_COLOR;
 }
 
 /* Says again what the settle slot last asked for, after a lamp reported
