@@ -126,6 +126,11 @@ static void test_phase_over_a_day(double lat, double lon, int64_t start)
     ok(zbc_sun_phase(d.set + 3600, &d) < 0.0, "an hour after sunset is night");
     ok(zbc_sun_phase(d.rise - 3600, &d) < 0.0, "an hour before sunrise is night");
 
+    /* At the edge of polar night a day can round to no length at all. */
+    zbc_sun_day_t edge = d;
+    edge.rise = edge.set = edge.noon;
+    ok(zbc_sun_phase(edge.noon, &edge) == 0.0, "a day of no length is at its sunrise, not NaN");
+
     /* Seeded from the day `start` belongs to, not the one walked above. */
     zbc_sun_day_t first;
     zbc_sun_day(start, lat, lon, &first);

@@ -148,6 +148,15 @@ static double ease(double u)
     return (1.0 - cos(M_PI * u)) / 2.0;
 }
 
+/* How far through a stretch `num` is. A stretch of no length - a day that
+ * rounds to rise == noon == set, at the very edge of polar night, or the night
+ * of one that rounds to 24 hours - is at its start: 0/0 would be a NaN, which
+ * no clamp after this catches. */
+static double frac(int64_t num, int64_t den)
+{
+    return den > 0 ? (double)num / (double)den : 0.0;
+}
+
 double zbc_sun_phase(int64_t t, const zbc_sun_day_t *d)
 {
     if (d->polar) {
@@ -155,16 +164,16 @@ double zbc_sun_phase(int64_t t, const zbc_sun_day_t *d)
     }
     if (t >= d->rise && t <= d->set) {
         if (t <= d->noon) {
-            return ease((double)(t - d->rise) / (double)(d->noon - d->rise));
+            return ease(frac(t - d->rise, d->noon - d->rise));
         }
-        return ease((double)(d->set - t) / (double)(d->set - d->noon));
+        return ease(frac(d->set - t, d->set - d->noon));
     }
     if (t > d->set) {
         const int64_t midnight = d->noon + HALF_S;
-        return -ease((double)(t - d->set) / (double)(midnight - d->set));
+        return -ease(frac(t - d->set, midnight - d->set));
     }
     const int64_t midnight = d->noon - HALF_S;
-    return -ease((double)(d->rise - t) / (double)(d->rise - midnight));
+    return -ease(frac(d->rise - t, d->rise - midnight));
 }
 
 int zbc_al_mix(double phase, int at_midnight, int at_noon)
