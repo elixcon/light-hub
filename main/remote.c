@@ -326,6 +326,10 @@ bool remote_is_echo(uint16_t cluster_id, uint8_t cmd_id, int64_t since_action_us
  * arrive (about 100 ms). */
 #define WHEEL_GLITCH_US   (50LL * 1000)
 #define WHEEL_RESTORE_US  (250LL * 1000)
+/* How soon the next frame of the same turn follows a zero, so that the zero was
+ * the wheel's: 310-330 ms while it turns and about a second against a stop.
+ * Later than this, the zero ended an old turn. */
+#define WHEEL_NEXT_US     (1500LL * 1000)
 
 bool remote_wheel_frame(uint16_t cluster_id, uint8_t cmd_id, const uint8_t *payload, uint16_t len,
                         uint8_t *level)
@@ -368,7 +372,7 @@ zb_remote_ev_t remote_wheel_level(zb_wheel_t *st, uint8_t level, int64_t now_us,
     bool acted = false;
     if (st->zero_pending) {
         st->zero_pending = 0;
-        if (now_us - st->zero_at <= WHEEL_RESTORE_US) {
+        if (now_us - st->zero_at <= WHEEL_NEXT_US) {
             wheel_apply(st, 0);     /* no click came: that zero was the wheel's */
             acted = true;
         } else {
