@@ -196,7 +196,13 @@ static esp_err_t update_post(httpd_req_t *req)
         httpd_resp_set_type(req, "text/plain");
         return httpd_resp_sendstr(req, "Update Failed!");
     }
-    updater_upload_started();
+    if (!updater_upload_started()) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_set_hdr(req, "X-Ota-Error", "the updater is restarting into the coordinator - try again in a minute");
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "text/plain");
+        return httpd_resp_sendstr(req, "Update Failed!");
+    }
     esp_err_t err = ota_handle_update(req);
     updater_upload_finished();
     return err;

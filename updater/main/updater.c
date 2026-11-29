@@ -83,7 +83,11 @@ static upd_decision_t updater_decide(bool requested, upd_app_state_t state, bool
 
 static const esp_partition_t *s_app;
 static upd_decision_t         s_decision;
-static bool                   s_uploading;
+/* An upload and the return to the coordinator exclude each other: the return
+ * verifies the app for tens of milliseconds before restarting into it, and an
+ * upload that began erasing it meanwhile would be restarted into half-erased. */
+enum { BUSY_NONE, BUSY_UPLOADING, BUSY_RETURNING };
+static uint8_t                s_busy;
 static int64_t                s_return_at_us;
 static char                   s_app_version[33];
 
@@ -193,16 +197,21 @@ static void return_task(void *arg)
     (void)arg;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(5000));
-        if (s_uploading || esp_timer_get_time() < s_return_at_us) {
+        uint8_t idle = BUSY_NONE;
+        if (esp_timer_get_time() < s_return_at_us ||
+            !__atomic_compare_exchange_n(&s_busy, &idle, BUSY_RETURNING, false, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_ACQUIRE)) {
             continue;
         }
         refresh_decision(false);
         if (s_decision != UPD_BOOT_APP) {
             ESP_LOGW(TAG, "No bootable coordinator image to go back to; staying here");
+            __atomic_store_n(&s_busy, BUSY_NONE, __ATOMIC_RELEASE);
             break;
         }
         ESP_LOGW(TAG, "No firmware was uploaded; going back to the coordinator");
         start_app();
+        __atomic_store_n(&s_busy, BUSY_NONE, __ATOMIC_RELEASE);   /* start_app() returned: still here */
         break;
     }
     vTaskDelete(NULL);
@@ -251,9 +260,11 @@ void updater_touch(void)
     }
 }
 
-void updater_upload_started(void)
+bool updater_upload_started(void)
 {
-    s_uploading = true;
+    uint8_t idle = BUSY_NONE;
+    return __atomic_compare_exchange_n(&s_busy, &idle, BUSY_UPLOADING, false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE);
 }
 
 void updater_upload_finished(void)
@@ -264,7 +275,7 @@ void updater_upload_finished(void)
         refresh_decision(s_decision == UPD_WAIT_REQUESTED);
     }
     updater_touch();
-    s_uploading = false;
+    __atomic_store_n(&s_busy, BUSY_NONE, __ATOMIC_RELEASE);
 }
 
 void app_main(void)
