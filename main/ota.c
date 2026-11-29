@@ -987,7 +987,21 @@ static esp_err_t json_reply(httpd_req_t *req, const char *status, const char *wh
     char body[200];
     if (why) {
         ESP_LOGE(TAG, "Updater: %s", why);
-        snprintf(body, sizeof(body), "{\"error\":\"%s\"}", why);
+        /* Escaped: a reason can quote the uploaded image's own IDF version, and
+         * a quote or backslash there would end the string. Bounded so the
+         * object below is never cut short. */
+        char   esc[160];
+        size_t n = 0;
+        for (const char *c = why; *c && n + 3 < sizeof(esc); c++) {
+            if (*c == '"' || *c == '\\') {
+                esc[n++] = '\\';
+                esc[n++] = *c;
+            } else {
+                esc[n++] = (*c >= 0x20 && *c < 0x7f) ? *c : '?';
+            }
+        }
+        esc[n] = '\0';
+        snprintf(body, sizeof(body), "{\"error\":\"%s\"}", esc);
     } else {
         snprintf(body, sizeof(body), "{\"ok\":true}");
     }
