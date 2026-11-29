@@ -4101,7 +4101,10 @@ static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
         }
         const void *ptr;
         uint32_t    len;
-        if (named && !zb_ota_image(&ptr, &len)) {
+        /* Clearing the target needs no image; naming one, or asking every
+         * device to come and ask, does - a broadcast with nothing to offer
+         * only wakes the network for refusals. */
+        if ((named || notify) && !zb_ota_image(&ptr, &len)) {
             return send_error(req, "409 Conflict", "no image is stored");
         }
         if (!notify) {
