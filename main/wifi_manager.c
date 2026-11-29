@@ -679,6 +679,7 @@ esp_err_t wifi_manager_scan(wifi_ap_record_t **records, uint16_t *count)
     }
     wifi_ap_record_t *buf = calloc(found, sizeof(wifi_ap_record_t));
     if (!buf) {
+        esp_wifi_clear_ap_list();   /* the driver holds its list until it is read or cleared */
         return ESP_ERR_NO_MEM;
     }
     err = esp_wifi_scan_get_ap_records(&found, buf);
