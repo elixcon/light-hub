@@ -87,14 +87,23 @@ static bool                   s_uploading;
 static int64_t                s_return_at_us;
 static char                   s_app_version[33];
 
+/* An image in the app partition that would start. Not the partition this runs
+ * from, and not a copy of the updater: a conversion from a layout that ran it
+ * where `app` now begins leaves one there, and starting it would restart into
+ * itself for ever. */
 static bool image_valid(const esp_partition_t *part)
 {
-    if (!part) {
+    if (!part || part == esp_ota_get_running_partition()) {
         return false;
     }
     const esp_partition_pos_t pos = { .offset = part->address, .size = part->size };
     esp_image_metadata_t      meta;
-    return esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) == ESP_OK;
+    if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) != ESP_OK) {
+        return false;
+    }
+    esp_app_desc_t desc;
+    return esp_ota_get_partition_description(part, &desc) != ESP_OK ||
+           strncmp(desc.project_name, esp_app_get_description()->project_name, sizeof(desc.project_name)) != 0;
 }
 
 /* An NVS that will not mount, on a flash with no coordinator installed.
@@ -161,6 +170,10 @@ static void refresh_decision(bool requested)
 /* Returns only when the app could not be selected. */
 static void start_app(void)
 {
+    if (convert_table_lost()) {
+        ESP_LOGE(TAG, "The partition table could not be written; staying here rather than restarting");
+        return;
+    }
     esp_err_t err = esp_ota_set_boot_partition(s_app);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Could not select the coordinator image (%s); staying here", esp_err_to_name(err));
