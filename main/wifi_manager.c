@@ -156,10 +156,14 @@ static void test_restart_task(void *arg)
     esp_restart();
 }
 
+/* Neither this nor test_note_joined() counts anything while the check is still
+ * ending the fallback's attempt (`starting`): that one is on the old network, and
+ * taken for the check's, its address would store the new network untried and
+ * restart onto it. */
 static void test_note_associated(void)
 {
     portENTER_CRITICAL(&s_test_mux);
-    if (s_test.st.state == WIFI_TEST_RUNNING) {
+    if (s_test.st.state == WIFI_TEST_RUNNING && !s_test.starting) {
         s_test.associated = true;
     }
     portEXIT_CRITICAL(&s_test_mux);
@@ -212,6 +216,10 @@ static bool test_note_joined(const esp_ip4_addr_t *ip)
 {
     char ssid[33], pass[65];
     portENTER_CRITICAL(&s_test_mux);
+    if (s_test.st.state == WIFI_TEST_RUNNING && s_test.starting) {
+        portEXIT_CRITICAL(&s_test_mux);
+        return true;   /* the fallback's, on its way out: nothing to store or restart for */
+    }
     const bool running = s_test.st.state == WIFI_TEST_RUNNING;
     if (running) {
         memcpy(ssid, s_test.st.ssid, sizeof(ssid));
@@ -360,6 +368,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
         case WIFI_EVENT_STA_DISCONNECTED: {
             wifi_event_sta_disconnected_t *ev = data;
+            /* The deadline was this association's; left running it would end
+             * whichever attempt comes next. */
+            esp_timer_stop(s_dhcp_timer);
             s_status.connected = false;
             s_status.ip[0]     = '\0';
             s_weak_logged      = -1;
@@ -461,6 +472,7 @@ static void start_ap_mode(bool fallback)
     }
 
     esp_timer_stop(s_retry_timer);
+    esp_timer_stop(s_dhcp_timer);
     /* The 802.15.4 receiver never idles, and clients cannot associate with the
      * SoftAP while it holds the shared antenna. */
     zb_coordinator_stop();
