@@ -413,15 +413,24 @@ void zb_ota_end_write(void)
     zbc_state_bump();
 }
 
+/* The image is going: so is the transfer of it and the device it was meant
+ * for. A transfer still marked sending is a stalled one, as zb_ota_begin_write
+ * refuses while one moves, and left as it was its device's next block request
+ * would be served from whatever image is uploaded next. The target too was
+ * chosen for this image, not for the next. */
+static void forget_transfer_locked(void)
+{
+    s_xfer.phase = XFER_NONE;
+    s_has_target = false;
+}
+
 void zb_ota_forget(void)
 {
     erase_keys();
     drop_image();
     portENTER_CRITICAL(&s_mux);
     s_error[0] = '\0';
-    if (s_xfer.phase != XFER_SENDING) {
-        s_xfer.phase = XFER_NONE;
-    }
+    forget_transfer_locked();
     portEXIT_CRITICAL(&s_mux);
     ESP_LOGI(TAG, "Zigbee device image removed");
     zbc_state_bump();
@@ -487,9 +496,7 @@ esp_err_t zb_ota_handle_upload(httpd_req_t *req)
     drop_image();
     portENTER_CRITICAL(&s_mux);
     s_error[0] = '\0';
-    if (s_xfer.phase != XFER_SENDING) {
-        s_xfer.phase = XFER_NONE;
-    }
+    forget_transfer_locked();
     portEXIT_CRITICAL(&s_mux);
     zbc_state_bump();
 
