@@ -50,7 +50,7 @@ static const char *zb_err_name(esp_err_t err)
 #define ZBC_STORAGE_PARTITION    "nvs"
 
 #define ZBC_MANUFACTURER_NAME "\x09""ESPRESSIF"
-#define ZBC_MODEL_IDENTIFIER  "\x0a""ZBCoordC6"
+#define ZBC_MODEL_IDENTIFIER  "\x09""ZBCoordC6"   /* the length byte counts 9 characters, no NUL */
 
 /* Reporting intervals. An unchanged value is repeated every 5 min so live can be
  * told from stale; the minimum interval sets how closely a change is followed.
