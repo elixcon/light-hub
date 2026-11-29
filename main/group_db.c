@@ -195,6 +195,13 @@ esp_err_t group_db_create(const char *name, uint16_t *out_id)
             next = s_groups[i].id + 1;
         }
     }
+    if (next == 0) {
+        /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
+        next = 1;
+        while (find_by_id(next)) {
+            next++;
+        }
+    }
     if (!slot) {
         GDB_UNLOCK();
         ESP_LOGE(TAG, "Group table full (%d)", CONFIG_ZBC_MAX_GROUPS);

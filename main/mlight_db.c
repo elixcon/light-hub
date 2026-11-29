@@ -191,6 +191,13 @@ esp_err_t mlight_db_put(const zbc_mlight_t *in, uint16_t *out_id)
                 next = s_rows[i].id + 1;
             }
         }
+        if (next == 0) {
+            /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
+            next = 1;
+            while (find_by_id(next)) {
+                next++;
+            }
+        }
         if (!row) {
             MDB_UNLOCK();
             ESP_LOGE(TAG, "Matter lamp table full (%d)", CONFIG_ZBC_MAX_MATTER_LIGHTS);

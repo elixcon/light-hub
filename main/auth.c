@@ -297,6 +297,16 @@ size_t auth_key_count(void)
     return n;
 }
 
+static bool key_taken(uint16_t id)
+{
+    for (int i = 0; i < CONFIG_ZBC_MAX_AUTH_KEYS; i++) {
+        if (s_keys[i].in_use && s_keys[i].id == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 esp_err_t auth_create(zbc_key_kind_t kind, const char *name, char *shown_out, uint16_t *id_out)
 {
     AUTH_LOCK();
@@ -309,6 +319,13 @@ esp_err_t auth_create(zbc_key_kind_t kind, const char *name, char *shown_out, ui
             }
         } else if (s_keys[i].id >= next) {
             next = s_keys[i].id + 1;
+        }
+    }
+    if (next == 0) {
+        /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
+        next = 1;
+        while (key_taken(next)) {
+            next++;
         }
     }
     if (slot < 0) {

@@ -668,6 +668,13 @@ esp_err_t button_db_create(const char *name, uint16_t *out_id)
             next = s_table.head[i].id + 1;
         }
     }
+    if (next == 0) {
+        /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
+        next = 1;
+        while (find_index(next) >= 0) {
+            next++;
+        }
+    }
 
     /* No rules yet, so nothing in the pool moves. */
     bdb_head_t *h = &s_table.head[s_table.hdr.count++];
