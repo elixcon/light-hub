@@ -3164,6 +3164,24 @@ static void note_occupancy(uint16_t short_addr, uint8_t ep, bool occupied)
     }
 }
 
+/* An attribute's value as a number, read at the width its type has: a one-byte
+ * attribute is one byte in the frame, and the value need not be aligned. */
+static uint16_t attr_num(uint8_t attr_type, const void *value)
+{
+    switch (attr_type) {
+    case EZB_ZCL_ATTR_TYPE_UINT16:
+    case EZB_ZCL_ATTR_TYPE_INT16:
+    case EZB_ZCL_ATTR_TYPE_MAP16:
+    case EZB_ZCL_ATTR_TYPE_ENUM16: {
+        uint16_t v;
+        memcpy(&v, value, sizeof(v));
+        return v;
+    }
+    default:
+        return *(const uint8_t *)value;
+    }
+}
+
 static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster_id,
                              uint16_t attr_id, uint8_t attr_type, const void *value)
 {
@@ -3205,13 +3223,7 @@ static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster
                                cluster_id == EZB_ZCL_CLUSTER_ID_LEVEL ||
                                cluster_id == EZB_ZCL_CLUSTER_ID_MULTISTATE_INPUT;
     if (press_cluster && endpoint_is_switch(src_addr, src_ep)) {
-        uint32_t v = 0;
-        switch (attr_type) {
-        case EZB_ZCL_ATTR_TYPE_UINT16:
-        case EZB_ZCL_ATTR_TYPE_MAP16:
-        case EZB_ZCL_ATTR_TYPE_ENUM16:   v = *(const uint16_t *)value; break;
-        default:                         v = *(const uint8_t *)value;  break;
-        }
+        const uint32_t v = attr_num(attr_type, value);
         uint8_t        key = 0;
         zb_remote_ev_t ev  = remote_decode_attr(remote_model_by_short(src_addr), cluster_id, attr_id,
                                                 v, &key);
@@ -3284,7 +3296,7 @@ static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster
         (attr_id == EZB_ZCL_ATTR_LEVEL_ON_OFF_TRANSITION_TIME_ID ||
          attr_id == EZB_ZCL_ATTR_LEVEL_ON_TRANSITION_TIME_ID ||
          attr_id == EZB_ZCL_ATTR_LEVEL_OFF_TRANSITION_TIME_ID)) {
-        uint16_t v = *(const uint16_t *)value;
+        uint16_t v = attr_num(attr_type, value);
         const char *name = attr_id == EZB_ZCL_ATTR_LEVEL_ON_OFF_TRANSITION_TIME_ID ? "OnOff"
                          : (attr_id == EZB_ZCL_ATTR_LEVEL_ON_TRANSITION_TIME_ID ? "On" : "Off");
         if (v == 0xffff) {
@@ -3334,8 +3346,8 @@ static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster
     }
 
     if (cluster_id == EZB_ZCL_CLUSTER_ID_COLOR_CONTROL) {
-        uint16_t u16 = *(const uint16_t *)value;
-        uint8_t  u8  = *(const uint8_t *)value;
+        const uint16_t u16 = attr_num(attr_type, value);
+        const uint8_t  u8  = *(const uint8_t *)value;
         note_answered(src_addr, src_ep);
         switch (attr_id) {
         case EZB_ZCL_ATTR_COLOR_CONTROL_COLOR_CAPABILITIES_ID: {
