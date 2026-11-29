@@ -551,7 +551,10 @@ bool wifi_manager_has_credentials(void)
 
 esp_err_t wifi_manager_set_credentials(const char *ssid, const char *password)
 {
-    if (!ssid || !ssid[0]) {
+    /* What Wi-Fi itself allows: stored longer, the name would not fit the buffer
+     * the boot reads it into, and the box would open its hotspot every time. */
+    const size_t pass_len = password ? strlen(password) : 0;
+    if (!ssid || !ssid[0] || strlen(ssid) > 32 || pass_len > 64 || (pass_len > 0 && pass_len < 8)) {
         return ESP_ERR_INVALID_ARG;
     }
     nvs_handle_t nvs;

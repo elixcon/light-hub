@@ -705,6 +705,10 @@ esp_err_t wifi_post(httpd_req_t *req)
     esp_err_t err = wifi_manager_set_credentials(ssid->valuestring,
                                                  cJSON_IsString(pass) ? pass->valuestring : "");
     cJSON_Delete(json);
+    if (err == ESP_ERR_INVALID_ARG) {
+        return send_error(req, "400 Bad Request",
+                          "the network name is 1-32 bytes, and a password 8-64 characters or none");
+    }
     if (err != ESP_OK) {
         return send_error(req, "500 Internal Server Error", "could not store credentials");
     }
