@@ -453,7 +453,7 @@ static const char *upload_check(void *ctx, const uint8_t *head, size_t len)
     }
     if (u->hdr.total > s_part->size) {
         snprintf(u->reason, sizeof(u->reason), "the image is %u KB, and the coordinator holds up to %u KB",
-                 (unsigned)((u->hdr.total + 1023) / 1024), (unsigned)(s_part->size / 1024));
+                 (unsigned)(u->hdr.total / 1024 + (u->hdr.total % 1024 != 0)), (unsigned)(s_part->size / 1024));
         return u->reason;
     }
     /* From here on the header decides the length: a longer file is refused
@@ -877,7 +877,10 @@ bool zb_ota_note_block(uint16_t short_addr, uint32_t offset)
     if (ours) {
         s_xfer.offset      = offset;
         s_xfer.progress_us = esp_timer_get_time();
-        const uint32_t now_pct = s_xfer.size ? (uint32_t)((uint64_t)offset * 100 / s_xfer.size) : 0;
+        /* Clamped: a request past the end would otherwise count past 255 and
+         * wrap next_log_pct, logging every block from then on. */
+        const uint32_t at      = offset < s_xfer.size ? offset : s_xfer.size;
+        const uint32_t now_pct = s_xfer.size ? (uint32_t)((uint64_t)at * 100 / s_xfer.size) : 0;
         if (now_pct >= s_xfer.next_log_pct) {
             pct                 = (uint8_t)now_pct;
             s_xfer.next_log_pct = (uint8_t)((now_pct / 10 + 1) * 10);
