@@ -1721,6 +1721,19 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
          * knows which way it went, and its report is the way to hear of it. */
         err = cmd == ZB_ONOFF_OFF ? off_endpoint(ieee, ep, e, 0)
                                   : switch_endpoint(ieee, ep, cmd);
+        /* An On comes back at the lamp's own level, which is what the colour
+         * curve is to be read at - as the fade below does. Unresolved after a
+         * restart, the colour would never be restored, and a lamp warmed while
+         * off would stay warm. */
+        if (cmd == ZB_ONOFF_ON && input_pct <= 0 && e) {
+            int pct = recall_level(ieee, ep);
+            if (pct < 0 && e->level != ZBC_UNKNOWN && e->level > PARKED_LEVEL) {
+                pct = zbc_level_to_pct(e->level);
+            }
+            if (pct > 0) {
+                input_pct = curve_db_input_for(ieee, ep, pct);
+            }
+        }
     } else if (cmd == ZB_ONOFF_OFF) {
         /* What the lamp reports is a sample of the end of a ramp, and losing the
          * last report leaves the figure a few percent low; used as the restore
@@ -1779,10 +1792,21 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
     return err;
 }
 
-esp_err_t lighting_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
+/* One light as a member of its room: the room's own call, which leaves its
+ * Adaptive Lighting to the room. */
+static esp_err_t member_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
 {
     stream_hand_endpoint(ieee, ep);
     return set_onoff_ex(ieee, ep, cmd);
+}
+
+/* One light on its own is a hand on it, as a brightness or a colour is: its
+ * rooms' Adaptive Lighting sends to every member while any is lit, and would
+ * switch a light somebody had just switched off back on at its next step. */
+esp_err_t lighting_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
+{
+    al_note_manual_endpoint(ieee, ep, "switched");
+    return member_set_onoff(ieee, ep, cmd);
 }
 
 bool lighting_group_any_on(const zbc_group_t *g)
@@ -1820,7 +1844,7 @@ static esp_err_t group_brightness(uint16_t group_id, int input_pct, uint16_t tra
              * and "the rest keep following its on/off" is precisely this call:
              * skipping it here would leave it dark every time the group came
              * back on, while the off path switches it off. */
-            err = lighting_set_onoff(g.members[m].ieee, g.members[m].ep, ZB_ONOFF_ON);
+            err = member_set_onoff(g.members[m].ieee, g.members[m].ep, ZB_ONOFF_ON);
         }
         if (err == ESP_ERR_NOT_SUPPORTED || err == ESP_ERR_NOT_FOUND) {
             continue;
@@ -1899,7 +1923,7 @@ esp_err_t lighting_group_set_onoff(uint16_t group_id, zb_onoff_cmd_t cmd, uint16
     for (int m = 0; m < g.member_count; m++) {
         /* Through the per-light path so members fade the same way they would
          * on their own; it also keeps the curve bookkeeping in one place. */
-        if (lighting_set_onoff(g.members[m].ieee, g.members[m].ep, cmd) == ESP_OK) {
+        if (member_set_onoff(g.members[m].ieee, g.members[m].ep, cmd) == ESP_OK) {
             sent++;
         }
     }
