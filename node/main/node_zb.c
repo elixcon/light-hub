@@ -274,13 +274,18 @@ static bool raw_frame(const ezb_zcl_raw_frame_t *raw)
     const ezb_zcl_cmd_hdr_t *h = raw->header;
     const uint16_t src = h->src_addr.addr_mode == EZB_ADDR_MODE_SHORT ? h->src_addr.u.short_addr : 0xFFFF;
 
-    /* The hub, and only the hub: anything on the network can address this cluster. */
+    /* The hub, and only the hub: anything on the network can address this cluster.
+     * Only the hub's own command, as zb_node_enter_wifi() sends it: a global
+     * command such as Read Attributes (0x00) has the same id, and must not
+     * restart the node into Wi-Fi. */
     if (h->cluster_id == NODE_PROTO_CLUSTER) {
         if (src == 0x0000 && h->dst_ep == NODE_CONTROL_EP && h->cmd_id == NODE_CMD_ENTER_WIFI &&
+            EZB_ZCL_CMD_FC_GET_FRAME_TYPE(h->fc) == EZB_ZCL_FRAME_TYPE_CLUSTER_SPECIFIC &&
+            EZB_ZCL_CMD_FC_IS_MANUF_SPEC(h->fc) && h->manuf_code == NODE_PROTO_MANUF &&
             !EZB_ZCL_CMD_FC_IS_TO_CLI_DIRECTION(h->fc)) {
             const node_ev_t ev = {
                 .type = EV_ENTER_WIFI,
-                .cmd  = { .level = raw->payload_length >= 1 ? raw->payload[0] : 0 },
+                .cmd  = { .level = raw->payload && raw->payload_length >= 1 ? raw->payload[0] : 0 },
             };
             xQueueSend(s_queue, &ev, 0);
         }
