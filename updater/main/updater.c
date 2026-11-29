@@ -105,8 +105,10 @@ static bool image_valid(const esp_partition_t *part)
     if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) != ESP_OK) {
         return false;
     }
+    /* Every image carries a description, so one that cannot be read is not
+     * an app to start. */
     esp_app_desc_t desc;
-    return esp_ota_get_partition_description(part, &desc) != ESP_OK ||
+    return esp_ota_get_partition_description(part, &desc) == ESP_OK &&
            strncmp(desc.project_name, esp_app_get_description()->project_name, sizeof(desc.project_name)) != 0;
 }
 
@@ -168,6 +170,13 @@ static void refresh_decision(bool requested)
     s_app_version[0] = '\0';
     if (valid && esp_ota_get_partition_description(s_app, &desc) == ESP_OK) {
         strlcpy(s_app_version, desc.version, sizeof(s_app_version));
+        /* The image's own string, printed into /api/status's JSON as it is: any
+         * image can be uploaded here, and a quote in its version would end it. */
+        for (char *c = s_app_version; *c; c++) {
+            if (*c == '"' || *c == '\\' || *c < 0x20 || *c >= 0x7f) {
+                *c = '?';
+            }
+        }
     }
 }
 
