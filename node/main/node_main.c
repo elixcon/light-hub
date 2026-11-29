@@ -41,6 +41,7 @@ static const char *TAG = "node";
 static node_mode_t      s_mode;
 static uint8_t          s_minutes;
 static volatile int64_t s_last_use;
+static volatile bool    s_page_served;   /* somebody has used the page since boot */
 
 node_mode_t node_mode(void)
 {
@@ -49,7 +50,8 @@ node_mode_t node_mode(void)
 
 void node_touch(void)
 {
-    s_last_use = esp_timer_get_time();
+    s_last_use    = esp_timer_get_time();
+    s_page_served = true;
 }
 
 static int64_t window_end(void)
@@ -127,10 +129,14 @@ static void window_task(void *arg)
     }
 }
 
-/* On Zigbee is this firmware's proof that a new image works: it usually has no Wi-Fi. */
+/* On Zigbee is this firmware's proof that a new image works: it usually has no Wi-Fi.
+ * So is its page answering somebody: a paired node with no network to join comes back
+ * from a Wi-Fi upload in its hotspot, where Zigbee stays off and no station joins,
+ * and "Back to Zigbee" there restarts an image still on trial - a rollback of an
+ * update that worked. */
 bool ota_extra_boot_good(void)
 {
-    return node_zb_joined_at() != 0;
+    return node_zb_joined_at() != 0 || s_page_served;
 }
 
 /* A firmware upload comes back on Wi-Fi, so the page it came from sees it finish. */
