@@ -67,14 +67,36 @@ static bool read_body(httpd_req_t *req, char *buf, size_t cap)
     return true;
 }
 
+/* Where `"key"` stands as a key of a small flat object: after the opening brace
+ * or a comma, so a value that happens to contain the name is not taken for it. */
+static const char *json_key(const char *json, const char *pat)
+{
+    for (const char *p = strstr(json, pat); p; p = strstr(p + 1, pat)) {
+        const char *b = p;
+        while (b > json && (b[-1] == ' ' || b[-1] == '\n' || b[-1] == '\r' || b[-1] == '\t')) {
+            b--;
+        }
+        if (b > json && (b[-1] == '{' || b[-1] == ',')) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
 /* The string value of `key` in a small flat JSON object, with \" \\ and \/
  * unescaped - enough for a Wi-Fi password, which may contain either. Not a JSON
- * parser: the page is the only client. */
-static bool json_string(const char *json, const char *key, char *out, size_t cap)
+ * parser: the page is the only client. `out` is empty unless this returns true;
+ * *present says whether the key was there at all, so a value too long or
+ * malformed is told from one left out. */
+static bool json_string(const char *json, const char *key, char *out, size_t cap, bool *present)
 {
     char pat[24];
     snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
+    out[0]        = '\0';
+    const char *p = json_key(json, pat);
+    if (present) {
+        *present = p != NULL;
+    }
     if (!p) {
         return false;
     }
@@ -91,15 +113,18 @@ static bool json_string(const char *json, const char *key, char *out, size_t cap
         if (c == '\\') {
             c = *p++;
             if (c != '"' && c != '\\' && c != '/') {
+                out[0] = '\0';
                 return false;
             }
         }
         if (n + 1 >= cap) {
+            out[0] = '\0';
             return false;
         }
         out[n++] = c;
     }
     if (*p != '"') {
+        out[0] = '\0';
         return false;
     }
     out[n] = '\0';
@@ -144,7 +169,7 @@ static esp_err_t session_post(httpd_req_t *req)
     char     typed[64];
     char     canon[ZBC_AUTH_KEY_CANON_LEN];
     uint16_t id = 0;
-    if (!json_string(body, "key", typed, sizeof(typed)) || !(id = auth_check(typed))) {
+    if (!json_string(body, "key", typed, sizeof(typed), NULL) || !(id = auth_check(typed))) {
         ESP_LOGW(TAG, "Sign-in with a key that is not known here");
         return send_json(req, "401 Unauthorized", "{\"error\":\"That key is not known here\"}");
     }
@@ -197,12 +222,18 @@ static esp_err_t convert_post(httpd_req_t *req)
     char ssid[33]    = "";
     char pass[65]    = "";
     char confirm[16] = "";
-    if (!read_body(req, body, sizeof(body)) || !json_string(body, "confirm", confirm, sizeof(confirm)) ||
+    if (!read_body(req, body, sizeof(body)) || !json_string(body, "confirm", confirm, sizeof(confirm), NULL) ||
         strcmp(confirm, "CONVERT") != 0) {
         return send_json(req, "400 Bad Request", "{\"error\":\"expected {\\\"confirm\\\": \\\"CONVERT\\\"}\"}");
     }
-    json_string(body, "ssid", ssid, sizeof(ssid));
-    json_string(body, "password", pass, sizeof(pass));
+    /* Both optional, but one given and unreadable is refused: stored cut short,
+     * the converted device would never join and open its hotspot instead. */
+    bool has_ssid, has_pass;
+    if ((!json_string(body, "ssid", ssid, sizeof(ssid), &has_ssid) && has_ssid) ||
+        (!json_string(body, "password", pass, sizeof(pass), &has_pass) && has_pass)) {
+        return send_json(req, "400 Bad Request",
+                         "{\"error\":\"the network name is up to 32 bytes and the password up to 64\"}");
+    }
     if (pass[0] && strlen(pass) < 8) {
         return send_json(req, "400 Bad Request", "{\"error\":\"a Wi-Fi password has at least 8 characters\"}");
     }
