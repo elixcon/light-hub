@@ -4257,16 +4257,18 @@ static void data_confirm_cb(ezb_af_user_cnf_t *cnf, void *user_ctx)
 
     /* The stack has finished with this frame either way, so nothing of it can
      * still arrive: whatever was held back for this endpoint can go now. */
-    const bool superseded = gate_advance(addr, ep);
+    const bool advanced = gate_advance(addr, ep);
 
     if (cnf->status == 0) {
         return;
     }
 
-    /* A newer intent has just gone out in its place, so re-stating the old one
-     * would undo it - and it would have to queue behind the new command to do
-     * so, which is the reordering this whole mechanism exists to prevent. */
-    if (superseded) {
+    /* A newer intent of the same kind has just gone out in its place, so
+     * re-stating the old one would undo it - and it would have to queue behind
+     * the new command to do so, which is the reordering this whole mechanism
+     * exists to prevent. A colour that went out after a lost level, or the
+     * other way round, replaces nothing: the lost one is still to be said. */
+    if (advanced && gate_inflight_is_color(addr, ep) == was_color) {
         return;
     }
 
