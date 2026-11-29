@@ -517,7 +517,16 @@ static esp_err_t respond(httpd_req_t *req, const char *status, const char *why)
     httpd_resp_set_hdr(req, "Connection", "close");
     if (why) {
         ESP_LOGE(TAG, "Update failed: %s", why);
-        httpd_resp_set_hdr(req, "X-Ota-Error", why);
+        /* A reason can quote the uploaded image's own project name or IDF
+         * version, and a CR or LF in those would end the header there and
+         * start others. Static: httpd keeps the pointer until it sends. */
+        static char hdr[192];
+        size_t      i = 0;
+        for (; why[i] && i + 1 < sizeof(hdr); i++) {
+            hdr[i] = (why[i] >= 0x20 && why[i] < 0x7f) ? why[i] : '?';
+        }
+        hdr[i] = '\0';
+        httpd_resp_set_hdr(req, "X-Ota-Error", hdr);
         return httpd_resp_sendstr(req, BODY_FAIL);
     }
     return httpd_resp_sendstr(req, BODY_OK);
