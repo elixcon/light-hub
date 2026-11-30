@@ -174,6 +174,8 @@ bool btn_pin_take(uint64_t *wanted, int pin, uint8_t pull)
         ESP_LOGW(TAG, "GPIO %d refused by the driver (0x%x)", pin, err);
         return false;
     }
+    /* Shelly OS leaves pad hold enabled on its pins across soft resets. */
+    gpio_hold_dis((gpio_num_t)pin);
     *wanted |= 1ULL << pin;
     s_owned |= 1ULL << pin;
     return true;
@@ -203,7 +205,11 @@ bool btn_pins_settle(uint64_t wanted)
             .pull_down_en = GPIO_PULLDOWN_DISABLE,
             .intr_type    = GPIO_INTR_DISABLE,
         };
-        return gpio_config(&io) == ESP_OK;
+        if (gpio_config(&io) != ESP_OK) {
+            return false;
+        }
+        gpio_hold_dis((gpio_num_t)up);
+        return true;
     }
 #endif
     return false;

@@ -1,60 +1,48 @@
 #!/usr/bin/env python3
-"""Package this project for a stock Shelly Gen4's own firmware update page.
+"""Package this project for a stock Shelly Gen4's own OTA installer.
 
-A Gen4 takes a zip: a manifest naming four parts - boot, pt, app and fs - and
-it refuses a package that is missing any of them. `pt` carries a partition table
-and an address to write it at; `app` goes into whichever app slot the unit is
-not running from, which on this layout is `app_0` at 0x20000.
+A stock Gen4 takes a zip whose manifest names boot, pt, otadata, nvs, app and
+fs. Its installer will not accept our partition table directly ("pt check
+failed : Cannot relocate nvs"), and a pt part kept at Shelly's own address
+(0x10000) is only written to Shelly's PT1 journal, which an ESP-IDF bootloader
+does not read.
 
-Two things the stock installer (firmware 2.0.0) will not do:
+What works (matching oxynatOr/free-shelly-ota's verified Gen4 findings):
 
-  - it will not take a table that moves `nvs` ("pt check failed : Cannot
-    relocate nvs"), so it never takes ours;
-  - it writes the pt wherever `addr` says, and our bootloader reads 0x8000.
+  - start from the official Shelly firmware zip for that model (`--stock-zip`),
+    keeping its manifest structure, `nvs` and `fs` intact;
+  - replace `boot` with our ESP-IDF bootloader (header flash size patched to
+    match the 8 MB chip, verified against Shelly's bootloader header) and raise
+    `boot.min_version` to 1.0.9 so the installer writes it over Shelly OS
+    loader 1.0.3 (`Boot: cur 010003ff, ..., min 010009ff, update? 1`);
+  - keep Shelly's own `partition-table.bin` byte-for-byte, but set `pt.addr`
+    to 0x8000 (where our bootloader reads it); the installer logs
+    `PT is being moved from 0x10000 to 0x8000` and writes it there while
+    leaving Shelly's table at 0x10000 untouched;
+  - replace `otadata` with 0xFF (clean erased state) and `app` with our
+    updater image, which lands in `app_0` at 0x20000.
 
-So the package hands it **the unit's own table, written at 0x8000**, and the
-updater as the app. Afterwards our bootloader finds a table it can boot from at
-0x8000, the boot state the installer wrote points at `app_0`, and that is the
-updater - which sees a layout that is not ours and offers the ordinary
-conversion (updater/main/convert.c). The updater is already at the address our
-factory partition starts at, so that conversion copies nothing: it writes the
-real table and the bootloader and erases what is left of the old firmware.
+After the reboot, our bootloader reads the stock table at 0x8000 and starts
+`app_0` (our updater). Because 0x20000 is already where our factory partition
+starts, the ordinary conversion (updater/main/convert.c) copies nothing: it
+writes our real partition table and 4 MB bootloader, erases what is left of
+the Shelly firmware, and comes back ready for the coordinator.
 
-The stock table has to be the one that unit is running. Get it from the package
-Shelly would install itself:
+Get the stock package Shelly would install on the unit first:
 
     curl -sk https://updates.shelly.cloud/update/<app code>   # e.g. Mini1G4
     # take .stable.url from the answer, download that zip, pass it as --stock-zip
 
     idf.py build
-    python3 tools/make-shelly-zip.py --hardware shelly-1-mini-gen4
+    python3 tools/make-shelly-zip.py --stock-zip Mini1G4.zip
 
-Read the unit's code and slot from its stock firmware first:
-
-    curl http://<ip>/rpc/Shelly.GetDeviceInfo
-
-`app` is the hardware code (pass it as --app-code if it is not in the table
-below) and `slot` must be 1: the stock installer writes the slot it is not
-running from and will not target slot 1, so a factory unit on slot 0 needs any
-stock update applied before this one. See docs/converting.md.
-
-The manifest format is the one the two working third-party Gen4 projects use,
-automatous-io/shelly-gen4-esphome and automatous-io/shelly-1-gen4-matter-thread
-(both Apache-2.0); this is our own implementation of it. Both keep the stock
-table at 0x10000; this package gives the `pt` part an address of its own.
+Check the unit's hardware code and update target slot before flashing: the
+installer writes the slot the unit is not running from, and our bootloader
+starts `app_0` (slot 0). Verify `Storing core dumps to app_0` in the unit's
+UDP debug log; if it targets slot 1, flash the official stock zip once first
+and wait ~2 minutes for it to commit. See docs/converting.md.
 """
-import argparse, datetime, hashlib, json, math, os, struct, sys, zipfile
-
-# The stock Gen4 layout (8 MB, table at 0x10000), shared across the line. Only
-# the names matter to the installer, but the addresses are what decides where
-# the parts placed by name land in our own table - see the map this prints.
-STOCK = {
-    "otadata": (0x11000, 0x2000),
-    "nvs":     (0x14000, 0xC000),
-    "app_0":   (0x20000, 0x300000),
-    "fs_0":    (0x320000, 0xE0000),
-    "app_1":   (0x400000, 0x300000),
-}
+import argparse, datetime, hashlib, json, math, os, re, struct, sys, zipfile
 
 # Shelly's hardware codes. Only codes confirmed against real hardware belong
 # here; read an unknown unit's from its stock web UI or Shelly.GetDeviceInfo.
@@ -65,19 +53,16 @@ HARDWARE = {
     "shelly-1-mini-gen4":   "Mini1G4",
     "shelly-1pm-mini-gen4": "Mini1PMG4",
 }
+CODE_TO_HARDWARE = {v: k for k, v in HARDWARE.items()}
 
 PLATFORM = "esp32c6"
-# Kept above any stock version, so the unit never reads the package as a
-# downgrade. The real version is in the app descriptor and the filename.
+CHIP_ID_C6 = 0x000D
+# Stock Gen4 devices ship Shelly OS loader 1.0.3 (cur 010003ff). The installer
+# only writes the package's bootloader when cur < min_version, so 1.0.9 forces
+# `update? 1` and installs our ESP-IDF bootloader.
+BOOT_MIN = "1.0.9"
+# Used only by the --stock-pt fallback (without --stock-zip).
 MANIFEST_VER = "99.0.0"
-# The whole package is plaintext. A unit with flash encryption on could not use
-# it anyway - our bootloader carries no keys - and Gen4 units have none.
-ENCRYPT = False
-
-# The boot part's min_version. It does not stop the installer writing the
-# bootloader (even at 0.0.0 it logs "update? 1"), so the one shipped has to boot
-# the unit - see set_flash_size.
-BOOT_MIN = "0.0.0"
 
 IMAGE_MAGIC = 0xE9
 APP_DESC_MAGIC = 0xABCD5432
@@ -96,6 +81,35 @@ def read(path, what):
         return f.read()
 
 
+def verify_esp_image(image, what):
+    """Verify length, XOR segment checksum and appended SHA-256 of an ESP image."""
+    if len(image) < 24 or image[0] != IMAGE_MAGIC:
+        die(f"{what} does not start with an ESP32 image header (0xE9)")
+    segs = image[1]
+    if not 1 <= segs <= 16:
+        die(f"{what} has implausible segment count {segs}")
+    pos = 24
+    chk = 0xEF
+    for _ in range(segs):
+        if pos + 8 > len(image):
+            die(f"{what} is truncated in segment header")
+        seg_len, = struct.unpack_from("<I", image, pos + 4)
+        seg_end = pos + 8 + seg_len
+        if seg_end > len(image):
+            die(f"{what} is truncated in segment data")
+        for b in image[pos + 8:seg_end]:
+            chk ^= b
+        pos = seg_end
+    body_end = ((pos + 1 + 15) // 16) * 16
+    total = body_end + (32 if image[23] == 1 else 0)
+    if total != len(image):
+        die(f"{what} length is {len(image)}, expected {total}")
+    if image[body_end - 1] != chk:
+        die(f"{what} XOR checksum does not match")
+    if image[23] == 1 and hashlib.sha256(image[:body_end]).digest() != image[body_end:]:
+        die(f"{what} appended SHA-256 does not match")
+
+
 def app_desc(image, path):
     """(project_name, version) from the esp_app_desc_t at offset 32."""
     if len(image) < 32 + 256 or image[0] != IMAGE_MAGIC:
@@ -103,6 +117,9 @@ def app_desc(image, path):
     magic, = struct.unpack_from("<I", image, 32)
     if magic != APP_DESC_MAGIC:
         die(f"{path} has no app descriptor - this looks like a bootloader or a merged image")
+    chip_id, = struct.unpack_from("<H", image, 12)
+    if chip_id != CHIP_ID_C6:
+        die(f"{path} has chip id 0x{chip_id:04x}, expected 0x{CHIP_ID_C6:04x} ({PLATFORM})")
     version = image[48:80].split(b"\0")[0].decode("ascii", "replace")
     project = image[80:112].split(b"\0")[0].decode("ascii", "replace")
     return project, version
@@ -133,6 +150,21 @@ def set_flash_size(image, mb, path):
     return bytes(out)
 
 
+def check_boot_header_matches(ours, official):
+    """Refuse to ship a bootloader whose flash/chip header differs from Shelly's."""
+    checks = (
+        ("flash mode", slice(2, 3)),
+        ("flash size/frequency", slice(3, 4)),
+        ("chip id", slice(12, 14)),
+        ("minimum chip revision", slice(14, 15)),
+    )
+    for label, sl in checks:
+        if ours[sl] != official[sl]:
+            die(f"our bootloader differs from the stock bootloader in {label}: "
+                f"ours=0x{ours[sl].hex()}, stock=0x{official[sl].hex()}; "
+                f"refusing to build a package that might not boot")
+
+
 def parse_table(blob, path):
     """[(label, type, subtype, addr, size)] from a binary partition table."""
     parts = []
@@ -153,6 +185,40 @@ def parse_table(blob, path):
     return parts
 
 
+def read_stock_zip(path):
+    """Read and verify the official Shelly ZIP: (manifest, member_order, files)."""
+    if not os.path.isfile(path):
+        die(f"no stock zip at {path}")
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        if "manifest.json" not in names:
+            die(f"{path} has no manifest.json - is it a Shelly firmware package?")
+        manifest = json.loads(z.read("manifest.json"))
+        for key in ("name", "version", "parts"):
+            if key not in manifest:
+                die(f"{path}: manifest lacks '{key}'")
+        if manifest.get("platform") and manifest["platform"] != PLATFORM:
+            die(f"{path}: platform is '{manifest['platform']}', expected '{PLATFORM}'")
+        files = {}
+        for name in names:
+            files[name] = z.read(name)
+        for key, part in manifest["parts"].items():
+            src = part.get("src")
+            if src is None:
+                continue
+            if src not in files:
+                die(f"{path}: part '{key}' references missing file '{src}'")
+            data = files[src]
+            if len(data) != part.get("size"):
+                die(f"{path}: part '{key}' size {len(data)} != manifest {part.get('size')}")
+            if hashlib.sha256(data).hexdigest() != part.get("cs_sha256"):
+                die(f"{path}: part '{key}' SHA-256 does not match manifest (corrupt ZIP?)")
+        for req in ("boot", "pt", "app", "fs"):
+            if req not in manifest["parts"] or "src" not in manifest["parts"][req]:
+                die(f"{path}: manifest is missing required part '{req}'")
+    return manifest, names, files
+
+
 def rows_under(table, start, end, pt_addr):
     """Which rows of our table a written range lands in."""
     if end <= pt_addr:
@@ -169,31 +235,29 @@ def rows_under(table, start, end, pt_addr):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--hardware", choices=sorted(HARDWARE), help="Shelly model to stamp the package for")
+    ap.add_argument("--hardware", choices=sorted(HARDWARE), help="Shelly model (inferred from --stock-zip if omitted)")
     ap.add_argument("--app-code", help="Shelly hardware code, for a unit not in the table")
-    ap.add_argument("--compatible", help="manifest 'compatible' (default: <app-code>*)")
+    ap.add_argument("--compatible", help="override manifest 'compatible' (default: kept from stock zip, or <app-code>*)")
     ap.add_argument("--version", help="version for the filename (default: the updater's own)")
     ap.add_argument("--build-dir", default="build", help="build directory (default: build)")
-    ap.add_argument("--bootloader", help="override the bootloader carried but not written")
+    ap.add_argument("--bootloader", help="override the bootloader image")
     ap.add_argument("--boot-min", default=BOOT_MIN,
-                    help=f"boot part min_version (default: {BOOT_MIN}, below any stock version, so the "
-                         f"installer carries our bootloader without writing it)")
+                    help=f"boot part min_version (default: {BOOT_MIN}, above Shelly OS loader 1.0.3 so the "
+                         f"installer writes our bootloader)")
     ap.add_argument("--table", help="override our own table (checked, not shipped)")
-    ap.add_argument("--stock-zip", help="the Shelly firmware package this unit would install")
-    ap.add_argument("--stock-pt", help="that package's partition-table.bin, if it is already unpacked")
+    ap.add_argument("--stock-zip", help="the official Shelly firmware package this unit would install (recommended)")
+    ap.add_argument("--stock-pt", help="that package's partition-table.bin, if it is already unpacked (fallback)")
     ap.add_argument("--app", help="override the updater image")
     ap.add_argument("--pt-addr", default=None, help="where the table is written (default: the build's own offset)")
     ap.add_argument("-o", "--out", help="output path (default: <build-dir>/<stem>.zip)")
     args = ap.parse_args()
 
-    app_code = args.app_code or (args.hardware and HARDWARE[args.hardware])
-    if not app_code:
-        die("pass --hardware <model> or --app-code <code from the unit's stock firmware>")
-    compatible = args.compatible or app_code + "*"
-    hardware = args.hardware or app_code.lower()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", args.boot_min):
+        die(f"--boot-min must look like 1.0.9, got {args.boot_min!r}")
 
     bd = args.build_dir
-    boot = read(args.bootloader or os.path.join(bd, "bootloader", "bootloader.bin"), "bootloader")
+    boot_path = args.bootloader or os.path.join(bd, "bootloader", "bootloader.bin")
+    boot = read(boot_path, "bootloader")
     # Not shipped: what the conversion will install once the updater runs. It is
     # read to check that the address the package depends on is still ours.
     table_path = args.table or os.path.join(bd, "partition_table", "partition-table-full.bin")
@@ -201,19 +265,35 @@ def main():
     app_path = args.app or os.path.join(bd, "updater", "elixcon_light_hub_updater.bin")
     app = read(app_path, "updater image")
 
-    # The unit's own table, which is what the pt part carries.
-    if args.stock_pt:
+    stock_manifest = None
+    stock_order = None
+    stock_files = None
+    stock_boot = None
+    if args.stock_zip:
+        stock_manifest, stock_order, stock_files = read_stock_zip(args.stock_zip)
+        stock_bin = stock_files[stock_manifest["parts"]["pt"]["src"]]
+        stock_boot = stock_files[stock_manifest["parts"]["boot"]["src"]]
+        stock_source = args.stock_zip
+    elif args.stock_pt:
         stock_bin = read(args.stock_pt, "stock partition table")
-    elif args.stock_zip:
-        with zipfile.ZipFile(args.stock_zip) as z:
-            names = [n for n in z.namelist() if n.endswith("partition-table.bin")]
-            if not names:
-                die(f"{args.stock_zip} has no partition-table.bin - is it a Shelly firmware package?")
-            stock_bin = z.read(names[0])
+        stock_source = args.stock_pt
+        print("make-shelly-zip: warning: --stock-pt synthesizes a manifest and skips the stock bootloader "
+              "header check; prefer --stock-zip", file=sys.stderr)
     else:
         die("pass --stock-zip <the firmware package Shelly would install on this unit> "
-            "(curl -sk https://updates.shelly.cloud/update/<app code>, then download .stable.url), "
-            "or --stock-pt <its partition-table.bin>")
+            "(curl -sk https://updates.shelly.cloud/update/<app code>, then download .stable.url)")
+
+    requested_code = args.app_code or (args.hardware and HARDWARE[args.hardware])
+    if stock_manifest is not None:
+        zip_code = stock_manifest["name"]
+        if requested_code and requested_code != zip_code:
+            die(f"{args.stock_zip} is for '{zip_code}', but arguments asked for '{requested_code}'")
+        app_code = requested_code or zip_code
+    else:
+        app_code = requested_code
+        if not app_code:
+            die("pass --hardware <model> or --app-code <code from the unit's stock firmware>")
+    hardware = args.hardware or CODE_TO_HARDWARE.get(app_code, app_code.lower())
 
     # Where our table belongs. Taken from the build, because the bootloader in
     # this package reads it from wherever that build put it.
@@ -229,21 +309,28 @@ def main():
 
     # The checks. There is no second chance on the device: an installed package
     # that does not boot needs the UART pads.
+    verify_esp_image(app, app_path)
     project, version = app_desc(app, app_path)
     if project != UPDATER_PROJECT:
         die(f"{app_path} is '{project}', not the updater - use "
             f"{os.path.join(bd, 'updater', UPDATER_PROJECT + '.bin')}")
     version = args.version or version
 
-    stock = parse_table(stock_bin, args.stock_pt or args.stock_zip)
-    stock_app = [p for p in stock if p[0] == "app_0"]
-    if len(stock_app) != 1:
-        die("the stock table has no app_0 row; the installer places the app by that name")
-    stock_app_addr, stock_app_size = stock_app[0][3], stock_app[0][4]
-    if not [p for p in stock if p[0] == "app_1"]:
-        die("the stock table has no app_1 row, so the unit has no slot to be running from")
-    if not [p for p in stock if p[0] == "fs_0"]:
-        die("the stock table has no fs_0 row, and the package must carry an fs part")
+    stock = parse_table(stock_bin, stock_source)
+    stock_by_name = {p[0]: p for p in stock}
+    for req in ("otadata", "nvs", "app_0", "app_1", "fs_0"):
+        if req not in stock_by_name:
+            die(f"the stock table has no '{req}' row")
+    stock_app_addr, stock_app_size = stock_by_name["app_0"][3], stock_by_name["app_0"][4]
+    stock_ota_addr, stock_ota_size = stock_by_name["otadata"][3], stock_by_name["otadata"][4]
+    stock_nvs_addr, stock_nvs_size = stock_by_name["nvs"][3], stock_by_name["nvs"][4]
+    stock_fs_addr, stock_fs_size = stock_by_name["fs_0"][3], stock_by_name["fs_0"][4]
+
+    # The relocated table must not overlap any partition in the stock layout.
+    for label, _t, _s, addr, size in stock:
+        if addr < pt_addr + 0x1000 and pt_addr < addr + size:
+            die(f"partition table at 0x{pt_addr:x} would overlap stock partition '{label}' "
+                f"(0x{addr:x}-0x{addr + size:x})")
 
     table = parse_table(table_bin, table_path)
     factory = [p for p in table if p[1] == 0x00 and p[2] == 0x00]
@@ -264,78 +351,113 @@ def main():
     if len(boot) > pt_addr:
         die(f"the bootloader is {len(boot)} bytes and the table at 0x{pt_addr:x} would cut it")
 
-    # The stock table describes the whole 8 MB chip, and the bootloader that
-    # reads it must know that much flash, or it rejects every row past its own
-    # idea of the chip and the unit does not boot.
+    # The stock table describes the whole 8 MB (or 16 MB) chip, and the
+    # bootloader that reads it must know that much flash, or it rejects every
+    # row past its own idea of the chip and the unit does not boot.
     stock_end = max(a + sz for _l, _t, _s, a, sz in stock)
     need_mb = 1 << max(0, math.ceil(math.log2(max(stock_end, end) / (1024 * 1024))))
-    boot = set_flash_size(boot, need_mb, args.bootloader or "the bootloader")
+    boot = set_flash_size(boot, need_mb, boot_path)
+    verify_esp_image(boot, f"{boot_path} (patched to {need_mb} MB)")
+    if stock_boot is not None:
+        verify_esp_image(stock_boot, f"{args.stock_zip} bootloader")
+        check_boot_header_matches(boot, stock_boot)
 
-    # Its manifest parser reads {boot:{src,min_version},pt:{src,addr},app:{src},
-    # fs:{src}} and nothing else, and a file in the zip that no part claims is a
-    # file it can abort over. So the package carries those and no more; the
-    # boot state is the installer's own business, which is why there is no
-    # otadata part here.
-    fs = b"\xff" * STOCK["fs_0"][1]
+    clean_otadata = b"\xff" * stock_ota_size
 
-    # part name -> (member, bytes, address it is written at, extra manifest keys)
-    #
-    # The installer writes `boot` and `pt` at the raw addresses given and nothing
-    # after them, so the parts placed by name go first, while the table on the
-    # flash is still the stock one they are resolved against. The table switch
-    # and the bootloader come last, in that order: until the bootloader is
-    # replaced, the stock one still reads the stock table at 0x10000, which this
-    # package never writes over.
-    #
-    # `app` and `fs` carry an address as well as a name because both readings
-    # give the same answer - the stock `app_0` and our `updater` are both at
-    # 0x20000 - so whichever the installer prefers, they land in the same place.
-    parts = [
-        # The backend refuses a package that is missing any of boot/pt/app/fs
-        # ("Missing a part"). It compares `min_version` with the bootloader it
-        # is running and logs "Boot: cur .., new .., min .., update? N", and it
-        # writes this bootloader whatever min_version says - hence the patched
-        # flash size above.
-        ("boot", "bootloader.bin", boot, 0x0,
-         {"type": "boot", "addr": 0x0, "min_version": args.boot_min, "encrypt": ENCRYPT}),
-        # The unit's own table, at the offset our bootloader reads. Its content
-        # is unchanged, so the installer's relocation checks have nothing to
-        # object to; the copy is what our updater boots from afterwards, and the
-        # conversion replaces it with the real one.
-        ("pt", "partition-table.bin", stock_bin, pt_addr,
-         {"type": "pt", "addr": pt_addr, "encrypt": ENCRYPT}),
-        # The updater, into the slot the unit is not running from. The backend
-        # chooses that itself - its manifest schema has no address for an app -
-        # so the unit must be on slot 1 for this to land at app_0.
-        ("app", "app.bin", app, stock_app_addr,
-         {"type": "app", "encrypt": ENCRYPT}),
-        # The installer wants an fs part. 0xFF over a partition we do not keep.
-        ("fs", "fs.img", fs, STOCK["fs_0"][0],
-         {"type": "fs", "fs_size": STOCK["fs_0"][1], "encrypt": ENCRYPT}),
-    ]
+    v_clean = version.lstrip("v")
+    stem = f"elixcon-light-hub-{hardware}-v{v_clean}-shelly-gen4-ota"
+    summary_parts = []
 
-    manifest_parts = {}
-    for name, member, data, _addr, extra in parts:
-        manifest_parts[name] = {"src": member, "size": len(data),
-                                "cs_sha256": hashlib.sha256(data).hexdigest(), **extra}
+    if stock_manifest is not None:
+        # Patch the official manifest in place so every key Shelly's installer
+        # expects (ptn, encrypt, nvs, fs, version, build_id, compatible) stays
+        # identical to an official release package.
+        manifest = json.loads(json.dumps(stock_manifest))
+        parts = manifest["parts"]
+        if args.compatible:
+            manifest["compatible"] = args.compatible
+        old_pt_addr = parts["pt"].get("addr", 0x10000)
+        if old_pt_addr == pt_addr:
+            die(f"the stock table is already at 0x{pt_addr:x}; Shelly's installer would write it to its "
+                f"PT1 journal instead of flash")
 
-    stem = f"elixcon-light-hub-{hardware}-v{version}-shelly-gen4-ota"
-    now = datetime.datetime.now(datetime.timezone.utc)
-    manifest = {
-        "name": app_code,
-        "platform": PLATFORM,
-        "version": MANIFEST_VER,
-        "build_id": now.strftime("%Y%m%d-%H%M%S") + f"/{stem}",
-        "build_timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "parts": manifest_parts,
-        "compatible": compatible,
-    }
+        blobs = dict(stock_files)
+        order = list(stock_order)
+
+        boot_src = parts["boot"]["src"]
+        blobs[boot_src] = boot
+        parts["boot"]["size"] = len(boot)
+        parts["boot"]["cs_sha256"] = hashlib.sha256(boot).hexdigest()
+        parts["boot"]["min_version"] = args.boot_min
+
+        parts["pt"]["addr"] = pt_addr
+
+        if "otadata" in parts and "src" in parts["otadata"]:
+            ota_src = parts["otadata"]["src"]
+            blobs[ota_src] = clean_otadata
+            parts["otadata"]["size"] = len(clean_otadata)
+            parts["otadata"]["cs_sha256"] = hashlib.sha256(clean_otadata).hexdigest()
+
+        app_src = parts["app"]["src"]
+        blobs[app_src] = app
+        parts["app"]["size"] = len(app)
+        parts["app"]["cs_sha256"] = hashlib.sha256(app).hexdigest()
+
+        blobs["manifest.json"] = json.dumps(manifest, separators=(",", ":")).encode()
+
+        for name, spec in parts.items():
+            if "addr" in spec:
+                waddr = spec["addr"]
+            elif spec.get("ptn") in stock_by_name:
+                waddr = stock_by_name[spec["ptn"]][3]
+            else:
+                waddr = 0
+            wlen = spec.get("size", 0)
+            summary_parts.append((name, waddr, wlen))
+    else:
+        compatible = args.compatible or app_code + "*"
+        old_pt_addr = 0x10000
+        fs = b"\xff" * stock_fs_size
+        now = datetime.datetime.now(datetime.timezone.utc)
+        parts_list = [
+            ("boot", "bootloader.bin", boot, 0x0,
+             {"type": "boot", "addr": 0x0, "min_version": args.boot_min, "encrypt": True}),
+            ("pt", "partition-table.bin", stock_bin, pt_addr,
+             {"type": "pt", "addr": pt_addr, "encrypt": True}),
+            ("otadata", "boot_state.bin", clean_otadata, stock_ota_addr,
+             {"type": "otadata", "ptn": "otadata", "encrypt": True}),
+            ("nvs", None, None, stock_nvs_addr,
+             {"type": "nvs", "size": stock_nvs_size, "fill": 0xFF, "ptn": "nvs"}),
+            ("app", f"{app_code}.bin", app, stock_app_addr,
+             {"type": "app", "ptn": "app_0", "encrypt": True}),
+            ("fs", "fs.img", fs, stock_fs_addr,
+             {"type": "fs", "ptn": "fs_0", "fs_size": stock_fs_size, "encrypt": True}),
+        ]
+        manifest_parts = {}
+        blobs = {}
+        order = ["manifest.json"]
+        for name, member, data, waddr, extra in parts_list:
+            if member is not None:
+                manifest_parts[name] = {"src": member, "size": len(data),
+                                        "cs_sha256": hashlib.sha256(data).hexdigest(), **extra}
+                blobs[member] = data
+                order.append(member)
+                summary_parts.append((name, waddr, len(data)))
+            else:
+                manifest_parts[name] = dict(extra)
+                summary_parts.append((name, waddr, extra["size"]))
+        manifest = {
+            "name": app_code,
+            "platform": PLATFORM,
+            "version": MANIFEST_VER,
+            "build_id": now.strftime("%Y%m%d-%H%M%S") + f"/{stem}",
+            "build_timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "parts": manifest_parts,
+            "compatible": compatible,
+        }
+        blobs["manifest.json"] = json.dumps(manifest, separators=(",", ":")).encode()
 
     out = args.out or os.path.join(bd, stem + ".zip")
-    blobs = {"manifest.json": json.dumps(manifest, indent=2).encode()}
-    for _name, member, data, _addr, _extra in parts:
-        blobs[member] = data
-    order = ["manifest.json"] + [member for _n, member, _d, _a, _e in parts]
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
         for member in order:
             z.writestr(member, blobs[member])
@@ -352,14 +474,19 @@ def main():
             if len(data) != spec["size"] or hashlib.sha256(data).hexdigest() != spec["cs_sha256"]:
                 die(f"the {name} part does not match its manifest entry in {out}")
 
+    compatible = manifest.get("compatible", "")
+    base_ver = f", stock {manifest['version']}" if stock_manifest is not None else ""
     print(f"{out}")
-    print(f"  {UPDATER_PROJECT} {version}, name={app_code}, compatible={compatible}, "
+    print(f"  {UPDATER_PROJECT} {version}, name={app_code}, compatible={compatible}{base_ver}, "
           f"{os.path.getsize(out) / 1024 / 1024:.1f} MB")
-    print(f"  the unit must be running slot 1, and there is no way back without the UART pads")
-    print(f"  the bootloader's header is set to {need_mb} MB, for the table it has to read")
+    hdr_note = f"header {need_mb} MB, matched stock header" if stock_boot is not None else f"header {need_mb} MB"
+    print(f"  boot min_version={args.boot_min} ({hdr_note}), "
+          f"pt 0x{old_pt_addr:x} -> 0x{pt_addr:x}")
+    print(f"  target slot must be 0 (check 'Storing core dumps to app_0' in UDP log); "
+          f"no way back without UART")
     print(f"  then Convert on its page finishes the layout\n")
     print(f"  {'part':8} {'writes':>21}  lands in")
-    for name, addr, length in [(n, a, len(d)) for n, _m, d, a, _e in parts]:
+    for name, addr, length in summary_parts:
         print(f"  {name:8} 0x{addr:06x}-0x{addr + length:06x}  "
               f"{rows_under(table, addr, addr + length, pt_addr)}")
 

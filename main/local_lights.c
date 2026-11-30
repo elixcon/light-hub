@@ -1571,6 +1571,10 @@ void local_lights_reload(void)
                 l->used = false;
                 continue;
             }
+            /* Shelly OS leaves pad hold enabled across soft resets (OTA
+             * conversion); release it after latching the level so the relay
+             * responds without needing a power cycle. */
+            gpio_hold_dis((gpio_num_t)l->gpio);
             drive(l->gpio, l->on, l->active_low);
             s_owned[l->gpio] = true;
             if (l->boot == ZBC_LIGHT_BOOT_LAST) {
@@ -1606,6 +1610,7 @@ void local_lights_reload(void)
             continue;
         }
         for (int k = 0; k < l->nch; k++) {
+            gpio_hold_dis((gpio_num_t)l->pin[k]);
             s_owned[l->pin[k]] = true;
         }
         l->configured = true;

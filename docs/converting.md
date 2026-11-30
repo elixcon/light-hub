@@ -26,41 +26,61 @@ opening them. Both conversions erase the original firmware.
 > Not yet tested successfully. Read the [warning at the top of this page](#converting-a-shelly-or-esphome-device)
 > and have the UART wired and the flash saved before you upload anything.
 
-A Shelly Gen4 (ESP32-C6, 8 MB) on stock firmware 2.0.0 takes third-party firmware through its own
-update page. The package hands Shelly's installer the updater as the firmware, plus the unit's own
-partition table, written at 0x8000 where our bootloader reads it. The unit then starts as the
-updater, which converts the flash the same way it converts an ESPHome device. It is already at the
-address it needs to be at, so nothing is copied.
+A Shelly Gen4 (ESP32-C6, 8 MB) on stock firmware 2.0.1–2.2.0 takes third-party firmware through its
+own OTA updater. The package starts from Shelly's own firmware zip, replaces `boot` with our
+bootloader (`min_version: 1.0.9`, so the installer writes it over Shelly OS loader 1.0.3), moves
+Shelly's untouched partition table to `0x8000` where our bootloader reads it, clears `otadata`, and
+places the updater in `app_0`. The unit then starts as the updater, which converts the flash the
+same way it converts an ESPHome device. Because `app_0` (`0x20000`) is already where our factory
+partition starts, nothing is copied.
 
 1. Ask the unit what it is: `curl http://<ip>/rpc/Shelly.GetDeviceInfo`. `app` is its hardware code
-   (`Mini1G4`, `S1G4`, ...), and `slot` must be 1. The installer writes the slot the unit is not
-   running from, and only slot 0 is at the address the updater needs. A factory-fresh unit is on
-   slot 0, so give it your Wi-Fi and let it install any stock update first (`Shelly.Update`).
-2. Fetch the firmware package Shelly would install on it, because the partition table inside is the
-   one our package has to carry: `curl -sk https://updates.shelly.cloud/update/Mini1G4` answers with
-   a `.stable.url` to download.
-3. Build: `idf.py build`, then `python3 tools/make-shelly-zip.py --hardware shelly-1-mini-gen4
-   --stock-zip <that zip>`. The script refuses anything that would not boot, and prints what each
-   part writes and which of our partitions it lands in. Read that before uploading.
-4. Upload the zip on the unit's own firmware page, where it takes a file. (Over RPC it is `OTA.Start
-   {size}` and then `OTA.Write {offset, data}` with base64 chunks; `/ota` itself answers 405.) The
-   unit checks the package, writes it and restarts.
-5. It has no stored Wi-Fi, so it opens the hotspot `elixcon-XXXX`. Join it, open
-   http://192.168.4.1/, and under *Convert this device* enter your network and press *Convert*. It
-   says *go*, writes our partition table and bootloader, erases what is left of the Shelly firmware
-   and comes back on your network as the updater. Upload the coordinator,
-   `elixcon_light_hub-<version>.bin` from a release, to it as usual ([Firmware updates](updates.md)),
-   then set up the relay, the wall switch and overheat protection
-   ([A converted Shelly](wired-lights.md#a-converted-shelly)).
+   (`Mini1G4`, `S1G4`, ...; a unit switched to Shelly's Zigbee firmware reports a `*ZB` code, which
+   still matches `<code*>`).
+2. Point Shelly's UDP debug log at a machine on your network so you can verify the target slot and
+   watch every step of the install:
+   `POST http://<ip>/rpc/Sys.SetConfig` with `{"config":{"debug":{"udp":{"addr":"<host>:5140"}}}}`
+   (if that address was already set, set it to `null` first and then back again so the startup line
+   is emitted), and listen on UDP port 5140. Look for `Storing core dumps to app_0`. Do not rely on
+   `slot` in `Shelly.GetDeviceInfo` alone.
+3. Fetch the official firmware package Shelly would install on it:
+   `curl -sk https://updates.shelly.cloud/update/Mini1G4` answers with a `.stable.url` to download.
+   - If step 2 showed `app_1` (for example on a factory-fresh unit running from slot 0), or the unit
+     is on an older factory firmware such as `1.7.99`, flash that official stock zip first via
+     `Shelly.Update?url=http://<host>:8000/<stock.zip>` (a plain `Shelly.Update` without a URL does
+     nothing if the unit is already on the latest version).
+   - After any reboot or stock update, **wait at least 2 minutes** (`Sys.GetStatus` `uptime >= 120`)
+     before starting the next update: Shelly OS refuses `Shelly.Update` with `"Not committed"` for
+     about 90 s after boot. Re-check step 2 to confirm `Storing core dumps to app_0`.
+4. Build: `idf.py build`, then `python3 tools/make-shelly-zip.py --stock-zip <that zip>`. The script
+   patches the official manifest in place, checks our bootloader's header against the stock one,
+   refuses anything that would not boot, and prints what each part writes and which of our
+   partitions it lands in. Read that before sending.
+5. Serve the generated zip over HTTP from a machine the Shelly can reach (for example
+   `python3 -m http.server 8000` in `build/`) and trigger the update:
+   `curl "http://<ip>/rpc/Shelly.Update?url=http://<host>:8000/<generated>.zip"` (or upload the zip
+   on the unit's own firmware web page). Watch the UDP log for these lines in order:
+   - `Will write to slot 0`
+   - `Boot: cur 010003ff, new 00000000, min 010009ff, update? 1` and `Installing BL ... -> boot(0)`
+     (`update? 0` means the installer skipped our bootloader)
+   - `PT is being moved from 0x10000 to 0x8000` and `Installing PT ... -> pt(0x8000)`
+   - `ota_progress` up to 100 %, then `Update succeeded` / `ota_success`
 
-Watch the unit's own log while it installs. First point Shelly's debug log at a machine on your
-network, with `POST /rpc/Sys.SetConfig` and `{"config":{"debug":{"udp":{"addr":"<host>:5140"}}}}`,
-and listen on that port. The installer says what it does to every part, and its log is the only
-account of an upload that does not come back.
+   `FW signatures: want 07 got 00` and `EFUSE write error ... Bits are not empty` at the end of the
+   log are expected and harmless, though installing an unsigned package may permanently set eFuse
+   `BLOCK3` bits on units where they are still empty.
+6. The unit restarts into our updater and, having no stored Wi-Fi, opens the hotspot `elixcon-XXXX`.
+   (If the hotspot does not appear after the soft reset, disconnect the unit from mains for ~30 s
+   and power it back on.) Join it, open http://192.168.4.1/, and under *Convert this device* enter
+   your network and press *Convert*. It says *go*, writes our partition table and 4 MB bootloader,
+   erases what is left of the Shelly firmware and comes back on your network as the updater. Upload
+   the coordinator, `elixcon_light_hub-<version>.bin` from a release, to it as usual ([Firmware
+   updates](updates.md)), then set up the relay, the wall switch and overheat protection ([A
+   converted Shelly](wired-lights.md#a-converted-shelly)).
 
 A package the installer refuses costs nothing, because it writes only after its checks pass. Once it
 accepts one, the unit runs this firmware. The way back to Shelly's firmware is the UART pads and the
-stock package from step 2, and so is the way out of a conversion interrupted by a power cut.
+stock package from step 3, and so is the way out of a conversion interrupted by a power cut.
 
 ## A device that runs ESPHome
 
