@@ -1,9 +1,11 @@
 # Converting a Shelly or ESPHome device
 
 > [!WARNING]
-> **Shelly conversions have not been tested successfully yet.** A conversion that goes wrong can
-> leave the unit unable to start, and the only way back is its UART. Do not start unless you are
-> prepared to open the unit and flash it over serial:
+> **Have a UART recovery path ready before converting a Shelly.** OTA conversion has been tested
+> end-to-end on a **Shelly 1 Mini Gen4** (`Mini1G4`, from factory `1.5.99-g4prod1` via stock `2.2.0`);
+> other Gen4 models have not been tested yet. A conversion that goes wrong can leave the unit unable
+> to start, and the only way back is its UART. Do not start unless you are prepared to open the unit
+> and flash it over serial:
 >
 > - a USB-to-serial adapter with 3.3 V logic, wired to the unit's TX, RX, GND and 3.3 V pads;
 > - the ESP32-C6's boot pin, GPIO9, held to GND while the unit powers up, which starts the chip's
@@ -22,9 +24,11 @@ opening them. Both conversions erase the original firmware.
 
 ## A Shelly Gen4 on its own firmware
 
-> [!WARNING]
-> Not yet tested successfully. Read the [warning at the top of this page](#converting-a-shelly-or-esphome-device)
-> and have the UART wired and the flash saved before you upload anything.
+> [!NOTE]
+> Confirmed end-to-end over OTA on a **Shelly 1 Mini Gen4** (`Mini1G4`, factory `1.5.99-g4prod1` →
+> stock `2.2.0` → updater → Convert → coordinator). Other Gen4 models follow the same layout but
+> have not been tested yet; read the [recovery warning above](#converting-a-shelly-or-esphome-device)
+> before you start.
 
 A Shelly Gen4 (ESP32-C6, 8 MB) on stock firmware 2.0.1–2.2.0 takes third-party firmware through its
 own OTA updater. The package starts from Shelly's own firmware zip, replaces `boot` with our
@@ -45,8 +49,9 @@ partition starts, nothing is copied.
    `slot` in `Shelly.GetDeviceInfo` alone.
 3. Fetch the official firmware package Shelly would install on it:
    `curl -sk https://updates.shelly.cloud/update/Mini1G4` answers with a `.stable.url` to download.
-   - If step 2 showed `app_1` (for example on a factory-fresh unit running from slot 0), or the unit
-     is on an older factory firmware such as `1.7.99`, flash that official stock zip first via
+   - If step 2 showed `app_1` — or did not name an app slot (for example `Not storing core dumps` on
+     factory `1.5.99-g4prod1`, which keeps the Zigbee variant in slot 1) — or the unit is on an
+     older factory firmware such as `1.7.99`, flash that official stock zip first via
      `Shelly.Update?url=http://<host>:8000/<stock.zip>` (a plain `Shelly.Update` without a URL does
      nothing if the unit is already on the latest version).
    - After any reboot or stock update, **wait at least 2 minutes** (`Sys.GetStatus` `uptime >= 120`)
