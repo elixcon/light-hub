@@ -77,6 +77,11 @@ static bool thermal_valid(const zbc_thermal_cfg_t *c)
 
 static bool    s_located;
 static int32_t s_lat_udeg, s_lon_udeg;
+/* The location and the thermal settings are read whole by other tasks (the
+ * Adaptive Lighting task, the thermal sampler) while a POST writes them: a torn
+ * copy could pair one latitude with another longitude, or a trip point with
+ * another sensor's resistances. */
+static portMUX_TYPE s_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* What tz_name may hold: an IANA zone name ("Europe/Berlin", "America/Port-au-Prince",
  * "Etc/GMT+1"), only ever shown. */
@@ -537,13 +542,17 @@ bool settings_tz_offset(int64_t utc_s, int32_t *offset_s)
 
 bool settings_location(int32_t *lat_udeg, int32_t *lon_udeg)
 {
+    portENTER_CRITICAL(&s_cfg_mux);
+    const bool    located = s_located;
+    const int32_t lat = s_lat_udeg, lon = s_lon_udeg;
+    portEXIT_CRITICAL(&s_cfg_mux);
     if (lat_udeg) {
-        *lat_udeg = s_lat_udeg;
+        *lat_udeg = lat;
     }
     if (lon_udeg) {
-        *lon_udeg = s_lon_udeg;
+        *lon_udeg = lon;
     }
-    return s_located;
+    return located;
 }
 
 esp_err_t settings_set_location(bool set, int32_t lat_udeg, int32_t lon_udeg)
@@ -567,16 +576,20 @@ esp_err_t settings_set_location(bool set, int32_t lat_udeg, int32_t lon_udeg)
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     if (err == ESP_OK) {
+        portENTER_CRITICAL(&s_cfg_mux);
         s_located  = set;
         s_lat_udeg = set ? lat_udeg : 0;
         s_lon_udeg = set ? lon_udeg : 0;
+        portEXIT_CRITICAL(&s_cfg_mux);
     }
     return err;
 }
 
 void settings_thermal(zbc_thermal_cfg_t *out)
 {
+    portENTER_CRITICAL(&s_cfg_mux);
     *out = s_thermal;
+    portEXIT_CRITICAL(&s_cfg_mux);
 }
 
 esp_err_t settings_set_thermal(const zbc_thermal_cfg_t *c)
@@ -598,7 +611,9 @@ esp_err_t settings_set_thermal(const zbc_thermal_cfg_t *c)
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     if (err == ESP_OK) {
+        portENTER_CRITICAL(&s_cfg_mux);
         s_thermal = *c;
+        portEXIT_CRITICAL(&s_cfg_mux);
     }
     return err;
 }

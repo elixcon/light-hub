@@ -4,9 +4,12 @@
  * and the watch restarts a scan through the driver, which takes that spinlock
  * too; a lock of ours around either would nest with it in both orders. The
  * shared state is single 32-bit words instead, each write atomic on this core,
- * and the one word both sides may clear is cleared by compare-and-swap. */
+ * and the one word both sides may clear is cleared by compare-and-swap. The
+ * abort-event enable is a read-modify-write of a register both sides change, so
+ * that alone is done with interrupts off (s_reg_lock), calling nothing. */
 #include "radio_ed.h"
 
+#include "freertos/FreeRTOS.h"
 #include "esp_attr.h"
 #include "esp_bit_defs.h"
 #include "esp_ieee802154.h"
@@ -43,6 +46,18 @@ static volatile uint32_t s_duration;
 static volatile bool     s_live;
 static volatile bool     s_refused;       /* start again at the next tick */
 static radio_ed_stats_t  s_stats;
+static portMUX_TYPE      s_reg_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static IRAM_ATTR void aborts_enable(bool on)
+{
+    portENTER_CRITICAL_SAFE(&s_reg_lock);
+    if (on) {
+        ieee802154_ll_enable_rx_abort_events(ED_ABORTS);
+    } else {
+        ieee802154_ll_disable_rx_abort_events(ED_ABORTS);
+    }
+    portEXIT_CRITICAL_SAFE(&s_reg_lock);
+}
 
 /* Never 0, which means "none outstanding". Wraps after 49 days, harmlessly. */
 static IRAM_ATTR uint32_t now_ms(void)
@@ -62,7 +77,7 @@ static IRAM_ATTR void scan_ended(void)
 {
     s_started_ms = 0;
     s_live       = false;
-    ieee802154_ll_disable_rx_abort_events(ED_ABORTS);
+    aborts_enable(false);
 }
 
 esp_err_t __real_esp_ieee802154_energy_detect(uint32_t duration);
@@ -72,13 +87,22 @@ esp_err_t __real_esp_ieee802154_transmit(const uint8_t *frame, bool cca);
 esp_err_t __real_esp_ieee802154_sleep(void);
 void      __real_esp_ieee802154_ed_failed(uint16_t error);
 
+/* A scan the driver will not start is not running: it must not keep the
+ * antenna bid up or the abort events on. It stays outstanding, refused, so the
+ * watch tries again at its next tick and gives up on time. */
 static IRAM_ATTR esp_err_t start_scan(uint32_t duration)
 {
     s_refused    = false;
     s_live       = true;    /* before the driver sets its antenna bid for it */
     s_started_ms = now_ms();
-    ieee802154_ll_enable_rx_abort_events(ED_ABORTS);
-    return __real_esp_ieee802154_energy_detect(duration);
+    aborts_enable(true);
+    const esp_err_t err = __real_esp_ieee802154_energy_detect(duration);
+    if (err != ESP_OK) {
+        s_live    = false;
+        s_refused = true;
+        aborts_enable(false);
+    }
+    return err;
 }
 
 /* Called by the stack, from its task or from the radio ISR's done path. */
@@ -87,7 +111,11 @@ IRAM_ATTR esp_err_t __wrap_esp_ieee802154_energy_detect(uint32_t duration)
     s_stats.requested++;
     s_duration = duration;
     s_asked_ms = now_ms();
-    return start_scan(duration);
+    const esp_err_t err = start_scan(duration);
+    if (err != ESP_OK) {
+        scan_ended();   /* the stack has the error; nothing is outstanding */
+    }
+    return err;
 }
 
 /* Called by the driver from the radio ISR. A scan the watch has already given
@@ -115,7 +143,7 @@ IRAM_ATTR void __wrap_esp_ieee802154_ed_failed(uint16_t error)
     }
     s_live    = false;
     s_refused = true;
-    ieee802154_ll_disable_rx_abort_events(ED_ABORTS);
+    aborts_enable(false);
     __real_esp_ieee802154_ed_failed(error);
 }
 
@@ -166,8 +194,11 @@ static void watch_cb(void *arg)
     if (started == 0) {
         return;
     }
-    const uint32_t now = now_ms();
-    if (now - s_asked_ms > ED_GIVE_UP_MS) {
+    /* Asked before now, or a scan asked for in between would look as if it
+     * had been asked for 49 days ago. */
+    const uint32_t asked = s_asked_ms;
+    const uint32_t now   = now_ms();
+    if (now - asked > ED_GIVE_UP_MS) {
         if (take_scan(started)) {
             s_stats.given_up++;
             scan_ended();
@@ -177,6 +208,12 @@ static void watch_cb(void *arg)
     }
     const bool refused = s_refused;
     if (!refused && now - started <= ED_OVERDUE_MS) {
+        return;
+    }
+    /* Claimed first, as the give-up is: the scan may have finished, or the
+     * stack moved on, since `started` was read, and a restart then would be a
+     * scan nobody waits for, answered with a done the stack never asked for. */
+    if (!take_scan(started)) {
         return;
     }
     s_stats.restarted++;

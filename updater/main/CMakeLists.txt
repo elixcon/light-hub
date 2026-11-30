@@ -20,8 +20,12 @@ idf_component_register(
     PRIV_REQUIRES
         app_update bootloader_support efuse esp_app_format esp_bootloader_format esp_event esp_http_server
         esp_coex esp_netif esp_partition esp_system esp_timer esp_wifi ieee802154 lwip mbedtls
-        nvs_flash spi_flash
-    EMBED_TXTFILES "page.html")
+        nvs_flash spi_flash)
+
+# The page, gzipped as the coordinator's is (cmake/zbc_app.cmake) - a third of the
+# size, in an image with a fixed 1 MiB to fit in.
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/zbc_app.cmake")
+zbc_embed_page("page.html")
 
 # What convert.c writes when it converts another firmware's flash: this build's
 # own partition table (partitions.csv, the real one) and bootloader. Taken from

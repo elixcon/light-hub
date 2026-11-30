@@ -50,7 +50,7 @@ static const char *zb_err_name(esp_err_t err)
 #define ZBC_STORAGE_PARTITION    "nvs"
 
 #define ZBC_MANUFACTURER_NAME "\x09""ESPRESSIF"
-#define ZBC_MODEL_IDENTIFIER  "\x0a""ZBCoordC6"
+#define ZBC_MODEL_IDENTIFIER  "\x09""ZBCoordC6"   /* the length byte counts 9 characters, no NUL */
 
 /* Reporting intervals. An unchanged value is repeated every 5 min so live can be
  * told from stale; the minimum interval sets how closely a change is followed.
@@ -373,6 +373,7 @@ static int64_t   reach_probe_free_at(uint16_t short_addr);
 static void      settle_undelivered_locked(uint16_t short_addr, uint8_t ep, bool color);
 static bool      level_off_target(uint8_t want_level, uint8_t got);
 static bool      gate_inflight_is_color(uint16_t short_addr, uint8_t ep);
+static int       gate_inflight_channel(uint16_t short_addr, uint8_t ep);
 static void      gate_send_locked(uint16_t short_addr, uint8_t ep, const zbc_cmd_t *cmd, int ch);
 static bool      gate_advance(uint16_t short_addr, uint8_t ep);
 static bool      gate_confirms_preset(uint16_t short_addr, uint8_t ep);
@@ -3164,6 +3165,24 @@ static void note_occupancy(uint16_t short_addr, uint8_t ep, bool occupied)
     }
 }
 
+/* An attribute's value as a number, read at the width its type has: a one-byte
+ * attribute is one byte in the frame, and the value need not be aligned. */
+static uint16_t attr_num(uint8_t attr_type, const void *value)
+{
+    switch (attr_type) {
+    case EZB_ZCL_ATTR_TYPE_UINT16:
+    case EZB_ZCL_ATTR_TYPE_INT16:
+    case EZB_ZCL_ATTR_TYPE_MAP16:
+    case EZB_ZCL_ATTR_TYPE_ENUM16: {
+        uint16_t v;
+        memcpy(&v, value, sizeof(v));
+        return v;
+    }
+    default:
+        return *(const uint8_t *)value;
+    }
+}
+
 static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster_id,
                              uint16_t attr_id, uint8_t attr_type, const void *value)
 {
@@ -3205,13 +3224,7 @@ static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster
                                cluster_id == EZB_ZCL_CLUSTER_ID_LEVEL ||
                                cluster_id == EZB_ZCL_CLUSTER_ID_MULTISTATE_INPUT;
     if (press_cluster && endpoint_is_switch(src_addr, src_ep)) {
-        uint32_t v = 0;
-        switch (attr_type) {
-        case EZB_ZCL_ATTR_TYPE_UINT16:
-        case EZB_ZCL_ATTR_TYPE_MAP16:
-        case EZB_ZCL_ATTR_TYPE_ENUM16:   v = *(const uint16_t *)value; break;
-        default:                         v = *(const uint8_t *)value;  break;
-        }
+        const uint32_t v = attr_num(attr_type, value);
         uint8_t        key = 0;
         zb_remote_ev_t ev  = remote_decode_attr(remote_model_by_short(src_addr), cluster_id, attr_id,
                                                 v, &key);
@@ -3284,7 +3297,7 @@ static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster
         (attr_id == EZB_ZCL_ATTR_LEVEL_ON_OFF_TRANSITION_TIME_ID ||
          attr_id == EZB_ZCL_ATTR_LEVEL_ON_TRANSITION_TIME_ID ||
          attr_id == EZB_ZCL_ATTR_LEVEL_OFF_TRANSITION_TIME_ID)) {
-        uint16_t v = *(const uint16_t *)value;
+        uint16_t v = attr_num(attr_type, value);
         const char *name = attr_id == EZB_ZCL_ATTR_LEVEL_ON_OFF_TRANSITION_TIME_ID ? "OnOff"
                          : (attr_id == EZB_ZCL_ATTR_LEVEL_ON_TRANSITION_TIME_ID ? "On" : "Off");
         if (v == 0xffff) {
@@ -3334,8 +3347,8 @@ static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster
     }
 
     if (cluster_id == EZB_ZCL_CLUSTER_ID_COLOR_CONTROL) {
-        uint16_t u16 = *(const uint16_t *)value;
-        uint8_t  u8  = *(const uint8_t *)value;
+        const uint16_t u16 = attr_num(attr_type, value);
+        const uint8_t  u8  = *(const uint8_t *)value;
         note_answered(src_addr, src_ep);
         switch (attr_id) {
         case EZB_ZCL_ATTR_COLOR_CONTROL_COLOR_CAPABILITIES_ID: {
@@ -3874,6 +3887,7 @@ static void hue_bind_work(void)
             .src_ep     = ZBC_GATEWAY_EP_ID,
             .cluster_id = EZB_ZCL_CLUSTER_ID_BASIC,
             .manuf_code = HUE_MANUF_CODE,
+            .fc         = { .manuf_specific = 1 },   /* the code is sent only with this */
         },
         .payload = { .attr_number = 1, .attr_field = &attr },
     };
@@ -4244,16 +4258,21 @@ static void data_confirm_cb(ezb_af_user_cnf_t *cnf, void *user_ctx)
 
     /* The stack has finished with this frame either way, so nothing of it can
      * still arrive: whatever was held back for this endpoint can go now. */
-    const bool superseded = gate_advance(addr, ep);
+    const bool advanced = gate_advance(addr, ep);
 
     if (cnf->status == 0) {
         return;
     }
 
-    /* A newer intent has just gone out in its place, so re-stating the old one
-     * would undo it - and it would have to queue behind the new command to do
-     * so, which is the reordering this whole mechanism exists to prevent. */
-    if (superseded) {
+    /* A newer intent of the same kind has just gone out in its place, so
+     * re-stating the old one would undo it - and it would have to queue behind
+     * the new command to do so, which is the reordering this whole mechanism
+     * exists to prevent. A colour that went out after a lost level, or the
+     * other way round, replaces nothing: the lost one is still to be said -
+     * nor does a frame the stack refused, which leaves nothing in flight.
+     * Asked under the stack lock this callback holds, which every sender
+     * takes, so nothing else can have been sent since. */
+    if (advanced && gate_inflight_channel(addr, ep) == (was_color ? ZBC_CH_COLOR : ZBC_CH_LEVEL)) {
         return;
     }
 
@@ -5325,20 +5344,27 @@ static int64_t gate_inflight_age_us(uint16_t short_addr, uint8_t ep)
     return age;
 }
 
-/* Whether the frame in flight to this endpoint is a colour command, as opposed
- * to on/off or level. False for one sent unsequenced, which the gate knows
- * nothing of. */
-static bool gate_inflight_is_color(uint16_t short_addr, uint8_t ep)
+/* The channel of the frame in flight to this endpoint (ZBC_CH_LEVEL or
+ * ZBC_CH_COLOR), or -1 when none is: nothing sent, one the stack refused
+ * (gate_abandon), or one sent unsequenced, which the gate knows nothing of. */
+static int gate_inflight_channel(uint16_t short_addr, uint8_t ep)
 {
-    bool color = false;
+    int ch = -1;
     portENTER_CRITICAL(&s_gate_mux);
     const int i = gate_find(short_addr, ep);
     if (i >= 0 && s_gate[i].busy) {
         const uint8_t k = s_gate[i].inflight.kind;
-        color = k == ZBC_CMD_CT || k == ZBC_CMD_HS || k == ZBC_CMD_XY;
+        ch = k == ZBC_CMD_CT || k == ZBC_CMD_HS || k == ZBC_CMD_XY ? ZBC_CH_COLOR : ZBC_CH_LEVEL;
     }
     portEXIT_CRITICAL(&s_gate_mux);
-    return color;
+    return ch;
+}
+
+/* Whether the frame in flight to this endpoint is a colour command, as opposed
+ * to on/off or level; false when none is. */
+static bool gate_inflight_is_color(uint16_t short_addr, uint8_t ep)
+{
+    return gate_inflight_channel(short_addr, ep) == ZBC_CH_COLOR;
 }
 
 /* Says again what the settle slot last asked for, after a lamp reported
@@ -6215,15 +6241,23 @@ static void reread_colours(void)
 
 static void refresh_all_states(bool only_unknown)
 {
-    zbc_device_t *devices = calloc(CONFIG_ZBC_MAX_DEVICES, sizeof(zbc_device_t));
-    if (!devices) {
+    /* One row at a time, as reread_colours does, rather than an 8 KB snapshot
+     * held across the pacing delays. */
+    uint8_t (*ieees)[ZBC_IEEE_LEN] = calloc(CONFIG_ZBC_MAX_DEVICES, ZBC_IEEE_LEN);
+    if (!ieees) {
         return;
     }
-    size_t n = device_db_snapshot(devices, CONFIG_ZBC_MAX_DEVICES);
-    int    asked = 0;
-    for (size_t i = 0; i < n; i++) {
-        for (int e = 0; e < devices[i].ep_count; e++) {
-            const zbc_endpoint_t *ep = &devices[i].eps[e];
+    const size_t n     = device_db_list_ieee(ieees, CONFIG_ZBC_MAX_DEVICES);
+    int          asked = 0;
+    for (size_t i = 0; i < n && s_stack_started; i++) {
+        zbc_device_t dev;
+        /* A row restored from another network has no address here yet, and
+         * its placeholder is the broadcast address. */
+        if (!device_db_get(ieees[i], &dev) || !zbc_short_known(dev.short_addr)) {
+            continue;
+        }
+        for (int e = 0; e < dev.ep_count; e++) {
+            const zbc_endpoint_t *ep = &dev.eps[e];
             if (!(ep->features & ZBC_FEAT_ONOFF)) {
                 continue;                  /* a remote: nothing to read */
             }
@@ -6243,7 +6277,7 @@ static void refresh_all_states(bool only_unknown)
                 break;                     /* stopped for the AP while we slept */
             }
             esp_zigbee_lock_acquire(portMAX_DELAY);
-            read_light_state(devices[i].short_addr, ep->ep, ep->features);
+            read_light_state(dev.short_addr, ep->ep, ep->features);
             esp_zigbee_lock_release();
         }
     }
@@ -6251,7 +6285,7 @@ static void refresh_all_states(bool only_unknown)
         ESP_LOGI(TAG, "Asked %d endpoint%s for %s state", asked, asked == 1 ? "" : "s",
                  only_unknown ? "their still unknown" : "their");
     }
-    free(devices);
+    free(ieees);
 }
 
 esp_err_t zb_ota_server_attach(void)
@@ -7288,23 +7322,25 @@ esp_err_t zb_apply_onoff_transition(uint16_t ds)
     if (!s_stack_started) {
         return ESP_ERR_INVALID_STATE;
     }
-    zbc_device_t *devices = calloc(CONFIG_ZBC_MAX_DEVICES, sizeof(zbc_device_t));
-    if (!devices) {
+    uint8_t (*ieees)[ZBC_IEEE_LEN] = calloc(CONFIG_ZBC_MAX_DEVICES, ZBC_IEEE_LEN);
+    if (!ieees) {
         return ESP_ERR_NO_MEM;
     }
-    size_t n = device_db_snapshot(devices, CONFIG_ZBC_MAX_DEVICES);
-
-    esp_zigbee_lock_acquire(portMAX_DELAY);
+    const size_t n = device_db_list_ieee(ieees, CONFIG_ZBC_MAX_DEVICES);
     for (size_t i = 0; i < n; i++) {
-        for (int e = 0; e < devices[i].ep_count; e++) {
-            if (devices[i].eps[e].features & ZBC_FEAT_LEVEL) {
-                write_onoff_transition(devices[i].short_addr, devices[i].eps[e].ep, ds, true);
+        zbc_device_t dev;
+        if (!device_db_get(ieees[i], &dev) || !zbc_short_known(dev.short_addr)) {
+            continue;   /* restored from another network: 0xFFFF is broadcast */
+        }
+        esp_zigbee_lock_acquire(portMAX_DELAY);
+        for (int e = 0; e < dev.ep_count; e++) {
+            if (dev.eps[e].features & ZBC_FEAT_LEVEL) {
+                write_onoff_transition(dev.short_addr, dev.eps[e].ep, ds, true);
             }
         }
+        esp_zigbee_lock_release();
     }
-    esp_zigbee_lock_release();
-
-    free(devices);
+    free(ieees);
     return ESP_OK;
 }
 
@@ -7431,7 +7467,7 @@ static esp_err_t create_gateway_endpoint(void)
 
 static void zb_main_task(void *arg)
 {
-    (void)arg;
+    SemaphoreHandle_t ready = arg;
     esp_zigbee_config_t config = {
         .device_config = {
             .device_type         = EZB_NWK_DEVICE_TYPE_COORDINATOR,
@@ -7465,6 +7501,11 @@ static void zb_main_task(void *arg)
     ESP_ERROR_CHECK(esp_zigbee_start(false));
     /* The radio is up from here to the deinit - see radio_coex.h. */
     radio_coex_start();
+    /* The stack lock and the SDK exist from here. Set here rather than by the
+     * caller, which runs at a lower priority: the mainloop's first signals
+     * would otherwise be handled before it had. */
+    s_stack_started = true;
+    xSemaphoreGive(ready);
     esp_zigbee_launch_mainloop();
 
     radio_coex_stop();
@@ -7557,9 +7598,15 @@ esp_err_t zb_coordinator_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    if (xTaskCreate(zb_main_task, "zigbee_main", 6144, NULL, 5, NULL) != pdPASS) {
+    /* s_stack_started is what every zb_* call checks before taking the stack
+     * lock, so it is set only once esp_zigbee_init() has made one (in
+     * zb_main_task): the task runs at a higher priority, but nothing promises
+     * it gets that far before it first blocks. */
+    static StaticSemaphore_t ready_buf;
+    SemaphoreHandle_t        ready = xSemaphoreCreateBinaryStatic(&ready_buf);
+    if (xTaskCreate(zb_main_task, "zigbee_main", 6144, ready, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    s_stack_started = true;
+    xSemaphoreTake(ready, portMAX_DELAY);
     return ESP_OK;
 }

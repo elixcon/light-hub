@@ -19,6 +19,9 @@ test("the phase hits its marks", () => {
   assert.ok(Math.abs(phaseAt(MUNICH.noon - 43200, MUNICH) + 1) < 1e-9);
   assert.ok(phaseAt(MUNICH.set + 3600, MUNICH) < 0, "an hour after sunset is night");
   assert.equal(phaseAt(0, { ...MUNICH, polar: -1 }), -1);
+  /* At the edge of polar night a day can round to no length at all. */
+  const edge: SunDay = { rise: MUNICH.noon, noon: MUNICH.noon, set: MUNICH.noon, polar: 0 };
+  assert.equal(phaseAt(edge.noon, edge), 0, "a day of no length is at its sunrise, not NaN");
 });
 
 test("stretch moves sunrise and sunset into their windows, as zbc_sun_stretch does", () => {

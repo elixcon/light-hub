@@ -115,7 +115,9 @@ static bool cv_overlap(cv_range_t a, cv_range_t b)
 }
 
 /* The entries of a binary partition table, or -1 when the bytes are not one. The
- * MD5 entry is skipped; the table ends at the first erased entry. */
+ * MD5 entry is skipped (the bootloader checked it before starting anything from
+ * this table); the table ends at the first erased entry. An entry whose end does
+ * not fit in 32 bits makes it no table: every range below is addr + size. */
 static int cv_parse_table(const uint8_t *bin, size_t len, cv_part_t *out, int max)
 {
     int n = 0;
@@ -136,6 +138,9 @@ static int cv_parse_table(const uint8_t *bin, size_t len, cv_part_t *out, int ma
         p->subtype   = e[3];
         p->addr      = cv_rd32(e + 4);
         p->size      = cv_rd32(e + 8);
+        if (p->addr > UINT32_MAX - CV_SECTOR || p->size > UINT32_MAX - CV_SECTOR - p->addr) {
+            return -1;
+        }
         memcpy(p->label, e + 12, 16);
         p->label[16] = '\0';
     }
@@ -390,6 +395,9 @@ static const char            *s_error;
 static char                   s_ssid[33];
 static char                   s_pass[65];
 static char                   s_boot_idf[33];
+static char                   s_running_label[17];   /* kept: the partition list is freed in step 5 */
+static uint32_t               s_running_addr;
+static bool                   s_table_lost;
 
 static cv_range_t range_of(const esp_partition_t *p)
 {
@@ -414,13 +422,15 @@ static uint32_t installed_app_len(void)
 /* This project's own older table: bring it up to date by writing the table and
  * nothing else, then restart onto it. See cv_relayout_check. Returns only when
  * the table was not rewritten; the flash is then treated as ours, on its old
- * layout.
+ * layout, once the old table is back at 0x8000. Returns false when neither table
+ * could be written: the next restart would find no table, so nothing may
+ * restart, and the updater stays reachable where it is.
  *
  * The table write is one sector and takes milliseconds, but a power cut inside
  * it leaves a device that needs a cable - the exposure the conversion's own
  * table write already accepts. Nothing before it is at risk: the updater, the
  * coordinator and every data partition stay where they are. */
-static void relayout_older_table(size_t embedded_len)
+static bool relayout_older_table(size_t embedded_len, const uint8_t *old_table, size_t old_len)
 {
     const uint32_t      app_len = installed_app_len();
     const cv_relayout_t r       = cv_relayout_check(s_new, s_n_new, s_old, s_n_old, app_len);
@@ -428,7 +438,7 @@ static void relayout_older_table(size_t embedded_len)
         ESP_LOGW(TAG, "This project's older partition layout, but the installed coordinator (%" PRIu32
                       " bytes) does not fit the new app partition; keeping the old layout",
                  app_len);
-        return;
+        return true;
     }
     ESP_LOGW(TAG, "This project's older partition layout; writing the new table (coordinator %" PRIu32 " bytes)",
              app_len);
@@ -441,8 +451,16 @@ static void relayout_older_table(size_t embedded_len)
         ESP_LOGE(TAG, "Writing the partition table failed (attempt %d)", attempt + 1);
     }
     /* Whatever is at 0x8000 now, the partition list in RAM is still the old
-     * one, and it is the only thing left to run on. */
-    ESP_LOGE(TAG, "Could not write the partition table; the next boot may need a cable");
+     * one, and it is the only thing left to run on. Put the old table back, so
+     * that a restart finds it. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (write_verified(CV_TABLE_OFFSET, old_table, old_len)) {
+            ESP_LOGE(TAG, "Could not write the new partition table; the old one is back in place");
+            return true;
+        }
+    }
+    ESP_LOGE(TAG, "Could not write any partition table; staying here, as the next boot may need a cable");
+    return false;
 }
 
 void convert_init(void)
@@ -460,8 +478,8 @@ void convert_init(void)
         return;
     }
     if (cv_relayout_check(s_new, s_n_new, s_old, s_n_old, 0) != CV_RELAYOUT_NOT_OURS) {
-        relayout_older_table(embedded_len);
-        s_foreign = false;
+        s_table_lost = !relayout_older_table(embedded_len, flash_table, sizeof(flash_table));
+        s_foreign    = false;
         return;
     }
 
@@ -471,6 +489,8 @@ void convert_init(void)
         s_other = NULL;
     }
     if (s_running) {
+        strlcpy(s_running_label, s_running->label, sizeof(s_running_label));
+        s_running_addr = s_running->address;
         const esp_partition_pos_t pos = { .offset = s_running->address, .size = s_running->size };
         esp_image_metadata_t      meta;
         if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) == ESP_OK) {
@@ -500,6 +520,11 @@ void convert_init(void)
 bool convert_needed(void)
 {
     return s_foreign;
+}
+
+bool convert_table_lost(void)
+{
+    return s_table_lost;
 }
 
 bool convert_busy(void)
@@ -669,11 +694,34 @@ static void convert_task(void *arg)
     s_phase = PH_SETTINGS;
     ESP_LOGW(TAG, "5/5 The new layout is in place; preparing its data partitions");
     /* Every esp_partition_t pointer handed out so far describes the old table;
-     * nothing may use one after this. */
+     * nothing may use one after this, and unloading frees them while the status
+     * route may still be asked about s_running. */
+    const cv_range_t running = range_of(s_running);
+    s_running = NULL;
+    s_other   = NULL;
     esp_partition_unload_all();
+    /* Whatever the old layout kept where the new app partition begins is not a
+     * coordinator: another firmware, or the updater's own image if it ran from
+     * there. Either would verify and be started in place of the updater. The
+     * one case where that sector is the running image is the second, which the
+     * updater recognises by its own project name. */
+    for (int i = 0; i < s_n_new; i++) {
+        if (s_new[i].type == CV_TYPE_APP && s_new[i].subtype == CV_SUBTYPE_OTA_0) {
+            const cv_range_t head = { s_new[i].addr, s_new[i].addr + CV_SECTOR };
+            if (!cv_overlap(head, running)) {
+                esp_flash_erase_region(esp_flash_default_chip, head.start, CV_SECTOR);
+            }
+        }
+    }
     for (int i = 0; i < s_plan.n_after; i++) {
-        esp_flash_erase_region(esp_flash_default_chip, s_plan.erase_after[i].start,
-                               s_plan.erase_after[i].end - s_plan.erase_after[i].start);
+        /* Too late to stop for: the table is written. A partition left
+         * unerased only fails to mount, and the updater formats an NVS that
+         * will not mount on a flash with no coordinator. */
+        if (esp_flash_erase_region(esp_flash_default_chip, s_plan.erase_after[i].start,
+                                   s_plan.erase_after[i].end - s_plan.erase_after[i].start) != ESP_OK) {
+            ESP_LOGE(TAG, "Could not erase 0x%06" PRIx32 "-0x%06" PRIx32, s_plan.erase_after[i].start,
+                     s_plan.erase_after[i].end);
+        }
     }
     if (nvs_flash_init() == ESP_OK && s_ssid[0]) {
         if (wifi_manager_set_credentials(s_ssid, s_pass) == ESP_OK) {
@@ -766,8 +814,8 @@ void convert_status_json(char *buf, size_t cap)
     }
     jb(&b, ",\"flash_mb\":%" PRIu32 ",\"running\":\"%s\",\"running_address\":%" PRIu32
            ",\"updater_bytes\":%" PRIu32 ",\"bootloader_idf\":\"%s\",\"partitions\":[",
-       s_flash_size >> 20, safe(s_running ? s_running->label : "?", s1, sizeof(s1)),
-       s_running ? s_running->address : 0, s_updater_len, safe(s_boot_idf, s2, 33));
+       s_flash_size >> 20, safe(s_running_label[0] ? s_running_label : "?", s1, sizeof(s1)),
+       s_running_addr, s_updater_len, safe(s_boot_idf, s2, 33));
     for (int i = 0; i < s_n_old; i++) {
         jb(&b, "%s{\"label\":\"%s\",\"type\":%u,\"subtype\":%u,\"address\":%" PRIu32 ",\"size\":%" PRIu32 "}",
            i ? "," : "", safe(s_old[i].label, s1, sizeof(s1)), s_old[i].type, s_old[i].subtype, s_old[i].addr,

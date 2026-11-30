@@ -315,6 +315,15 @@ static void test_the_wheel_reaches_the_bottom(void)
     wheel_is(&w, 0,  404 * MS, ZB_REMOTE_HOLD_TICK, 1, "and keeps going against the bottom");
     wheel_is(&w, 10, 505 * MS, ZB_REMOTE_HOLD_TICK, 2, "then back up from zero");
 
+    /* At the E2490's own pace: a frame every 320 ms turning, one a second at
+     * the stop. */
+    zb_wheel_t slow = { 0 };
+    wheel_is(&slow, 20, 0,         ZB_REMOTE_IGNORED,   0, "a starting level");
+    wheel_is(&slow, 10, 320 * MS,  ZB_REMOTE_HOLD_TICK, 1, "going down, at its pace");
+    wheel_is(&slow, 0,  640 * MS,  ZB_REMOTE_IGNORED,   0, "a zero is held back");
+    wheel_is(&slow, 0,  960 * MS,  ZB_REMOTE_HOLD_TICK, 1, "the next frame of the turn says it was the wheel's");
+    wheel_is(&slow, 0,  1960 * MS, ZB_REMOTE_HOLD_TICK, 1, "and a second against the stop is still the turn");
+
     /* A lone zero at the end of a turn is never acted on, but it is remembered,
      * or the next turn up from the bottom would compare with 10 and read as down. */
     zb_wheel_t end = { 0 };

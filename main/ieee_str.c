@@ -22,14 +22,17 @@ bool zbc_str_to_ieee(const char *str, uint8_t out[ZBC_IEEE_LEN])
     if (strlen(str) != ZBC_IEEE_LEN * 2) {
         return false;
     }
-    for (int i = 0; i < ZBC_IEEE_LEN; i++) {
-        char byte[3] = { str[i * 2], str[i * 2 + 1], 0 };
-        char *end    = NULL;
-        long v       = strtol(byte, &end, 16);
-        if (end != byte + 2) {
+    /* Two hex digits a byte and nothing else: strtol would also take a sign or
+     * a space, so that "-1" or " a" named a device another spelling names. */
+    for (int i = 0; i < ZBC_IEEE_LEN * 2; i++) {
+        const char c = str[i];
+        const int  v = c >= '0' && c <= '9' ? c - '0'
+                     : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                     : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (v < 0) {
             return false;
         }
-        out[i] = (uint8_t)v;
+        out[i / 2] = (uint8_t)(i % 2 ? (out[i / 2] << 4) | v : v);
     }
     return true;
 }

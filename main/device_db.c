@@ -702,13 +702,16 @@ esp_err_t device_db_set_identity(const uint8_t ieee[ZBC_IEEE_LEN], const char *m
     /* Saved only when something stored actually changed. Interrogation runs
      * again on every announce, a lamp on a wall switch announces itself daily,
      * and a flash write from the Zigbee task stalls the mainloop. */
+    /* Compared as they would be stored: one longer than its field is kept cut
+     * short, and compared whole it would differ - and be written - every time. */
     bool changed = false;
-    if (manufacturer && manufacturer[0] && strcmp(dev->manufacturer, manufacturer) != 0) {
+    if (manufacturer && manufacturer[0] &&
+        strncmp(dev->manufacturer, manufacturer, sizeof(dev->manufacturer) - 1) != 0) {
         strlcpy(dev->manufacturer, manufacturer, sizeof(dev->manufacturer));
         changed = true;
     }
     if (model && model[0]) {
-        if (strcmp(dev->model, model) != 0) {
+        if (strncmp(dev->model, model, sizeof(dev->model) - 1) != 0) {
             strlcpy(dev->model, model, sizeof(dev->model));
             changed = true;
         }

@@ -14,6 +14,8 @@ export type ShapePoint = [number, number];
 
 const DAY = 86400, HALF = 43200, MARGIN = 1800;
 
+/* frac in sun.c: a stretch of no length is at its start, never 0/0. */
+const frac = (num: number, den: number) => (den > 0 ? num / den : 0);
 const ease = (u: number) => (u <= 0 ? 0 : u >= 1 ? 1 : (1 - Math.cos(Math.PI * u)) / 2);
 /* C's lround: halves away from zero. */
 const lround = (v: number) => Math.sign(v) * Math.round(Math.abs(v));
@@ -22,11 +24,11 @@ const lround = (v: number) => Math.sign(v) * Math.round(Math.abs(v));
 export function phaseAt(t: number, d: SunDay): number {
   if (d.polar) return d.polar;
   if (t >= d.rise && t <= d.set) {
-    if (t <= d.noon) return ease((t - d.rise) / (d.noon - d.rise));
-    return ease((d.set - t) / (d.set - d.noon));
+    if (t <= d.noon) return ease(frac(t - d.rise, d.noon - d.rise));
+    return ease(frac(d.set - t, d.set - d.noon));
   }
-  if (t > d.set) return -ease((t - d.set) / (d.noon + HALF - d.set));
-  return -ease((d.rise - t) / (d.rise - (d.noon - HALF)));
+  if (t > d.set) return -ease(frac(t - d.set, d.noon + HALF - d.set));
+  return -ease(frac(d.rise - t, d.rise - (d.noon - HALF)));
 }
 
 /* zbc_sun_stretch: sunrise and sunset moved into their windows, on the local

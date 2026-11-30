@@ -18,8 +18,9 @@ const char *updater_app_version(void);
 void updater_touch(void);
 
 /* Bracket an upload: nothing restarts during one, and one that failed may have
- * left the app partition without a bootable image. */
-void updater_upload_started(void);
+ * left the app partition without a bootable image. False, and the upload must
+ * not start, while the updater is on its way back to the coordinator. */
+bool updater_upload_started(void);
 void updater_upload_finished(void);
 
 esp_err_t updater_http_start(void);

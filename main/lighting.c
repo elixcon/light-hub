@@ -1721,6 +1721,19 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
          * knows which way it went, and its report is the way to hear of it. */
         err = cmd == ZB_ONOFF_OFF ? off_endpoint(ieee, ep, e, 0)
                                   : switch_endpoint(ieee, ep, cmd);
+        /* An On comes back at the lamp's own level, which is what the colour
+         * curve is to be read at - as the fade below does. Unresolved after a
+         * restart, the colour would never be restored, and a lamp warmed while
+         * off would stay warm. */
+        if (cmd == ZB_ONOFF_ON && input_pct <= 0 && e) {
+            int pct = recall_level(ieee, ep);
+            if (pct < 0 && e->level != ZBC_UNKNOWN && e->level > PARKED_LEVEL) {
+                pct = zbc_level_to_pct(e->level);
+            }
+            if (pct > 0) {
+                input_pct = curve_db_input_for(ieee, ep, pct);
+            }
+        }
     } else if (cmd == ZB_ONOFF_OFF) {
         /* What the lamp reports is a sample of the end of a ramp, and losing the
          * last report leaves the figure a few percent low; used as the restore
@@ -1779,10 +1792,21 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
     return err;
 }
 
-esp_err_t lighting_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
+/* One light as a member of its room: the room's own call, which leaves its
+ * Adaptive Lighting to the room. */
+static esp_err_t member_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
 {
     stream_hand_endpoint(ieee, ep);
     return set_onoff_ex(ieee, ep, cmd);
+}
+
+/* One light on its own is a hand on it, as a brightness or a colour is: its
+ * rooms' Adaptive Lighting sends to every member while any is lit, and would
+ * switch a light somebody had just switched off back on at its next step. */
+esp_err_t lighting_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
+{
+    al_note_manual_endpoint(ieee, ep, "switched");
+    return member_set_onoff(ieee, ep, cmd);
 }
 
 bool lighting_group_any_on(const zbc_group_t *g)
@@ -1820,7 +1844,7 @@ static esp_err_t group_brightness(uint16_t group_id, int input_pct, uint16_t tra
              * and "the rest keep following its on/off" is precisely this call:
              * skipping it here would leave it dark every time the group came
              * back on, while the off path switches it off. */
-            err = lighting_set_onoff(g.members[m].ieee, g.members[m].ep, ZB_ONOFF_ON);
+            err = member_set_onoff(g.members[m].ieee, g.members[m].ep, ZB_ONOFF_ON);
         }
         if (err == ESP_ERR_NOT_SUPPORTED || err == ESP_ERR_NOT_FOUND) {
             continue;
@@ -1899,7 +1923,7 @@ esp_err_t lighting_group_set_onoff(uint16_t group_id, zb_onoff_cmd_t cmd, uint16
     for (int m = 0; m < g.member_count; m++) {
         /* Through the per-light path so members fade the same way they would
          * on their own; it also keeps the curve bookkeeping in one place. */
-        if (lighting_set_onoff(g.members[m].ieee, g.members[m].ep, cmd) == ESP_OK) {
+        if (member_set_onoff(g.members[m].ieee, g.members[m].ep, cmd) == ESP_OK) {
             sent++;
         }
     }
@@ -2564,7 +2588,11 @@ static void stream_task(void *arg)
 }
 
 /* With s_stream_lock held. */
-static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
+/* `timeout_us` is the first packet's; the clocks start when the stream does,
+ * not when that packet came: the snapshot, zb_ent_begin() and the darkening
+ * all take the stack lock, and a stream_task that compared with the packet's
+ * time could end the stream before it had sent anything. */
+static esp_err_t stream_begin_locked(uint16_t group_id, int64_t timeout_us)
 {
     zb_ent_lamp_t lamps[ZB_ENT_MAX_LAMPS];
     const size_t  n = lighting_stream_lamps(group_id, lamps, ZB_ENT_MAX_LAMPS);
@@ -2579,7 +2607,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
     esp_err_t err = zb_ent_begin(lamps, (uint8_t)n);
     if (err != ESP_OK) {
         portENTER_CRITICAL(&s_stream_mux);
-        s_stream.retry_after_us = now_us + 5000000LL;
+        s_stream.retry_after_us = esp_timer_get_time() + 5000000LL;
         s_stream.st.last_end    = LIGHTING_STREAM_END_FAILED;
         portEXIT_CRITICAL(&s_stream_mux);
         ESP_LOGW(TAG, "Stream to group %u could not start (%s)", group_id, esp_err_to_name(err));
@@ -2592,6 +2620,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
      * s_stream_lock, held here. */
     const uint8_t n_dark = settings_wled_others_off() ? stream_darken(group_id, lamps, n, s_stream.dark) : 0;
 
+    const int64_t now_us = esp_timer_get_time();
     portENTER_CRITICAL(&s_stream_mux);
     s_stream.active     = true;
     s_stream.gen++;
@@ -2601,6 +2630,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
     s_stream.n_dark     = n_dark;
     memset(s_stream.rgb, 0, sizeof(s_stream.rgb));
     s_stream.last_rx_us = now_us;
+    s_stream.timeout_us = timeout_us;
     s_stream.st.active     = true;
     s_stream.st.group_id   = group_id;
     s_stream.st.lamps      = (uint8_t)n;
@@ -2622,7 +2652,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t now_us)
 esp_err_t lighting_stream_put(uint16_t group_id, const uint8_t *rgb, size_t n, uint8_t master,
                               int64_t timeout_us)
 {
-    const int64_t now = esp_timer_get_time();
+    int64_t       now = esp_timer_get_time();
     const int64_t t   = stream_timeout_us(timeout_us);
 
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -2653,14 +2683,25 @@ esp_err_t lighting_stream_put(uint16_t group_id, const uint8_t *rgb, size_t n, u
         }
 
         stream_lock();
+        /* Asked again under the lock: a hand that ended the stream while this
+         * packet waited for it has set the override since stream_take passed. */
+        portENTER_CRITICAL(&s_stream_mux);
+        const bool held = s_stream.override;
+        if (held) {
+            s_stream.st.dropped++;
+        }
+        portEXIT_CRITICAL(&s_stream_mux);
         esp_err_t err = ESP_OK;
-        if (!s_stream.active) {
-            err = stream_begin_locked(group_id, now);
+        if (held) {
+            err = ESP_ERR_INVALID_STATE;
+        } else if (!s_stream.active) {
+            err = stream_begin_locked(group_id, t);
         }
         stream_unlock();
         if (err != ESP_OK) {
             return err;
         }
+        now = esp_timer_get_time();
         /* Round again to store this packet's pixels. */
     }
     return ESP_ERR_INVALID_STATE;

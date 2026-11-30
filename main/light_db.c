@@ -175,6 +175,8 @@ bool light_db_blob_ok(const void *blob, size_t len)
     return hdr.version == LIGHT_BLOB_VERSION && len == sizeof(hdr) + (size_t)hdr.count * sizeof(zbc_light_t);
 }
 
+static bool valid_light(const zbc_light_t *in);
+
 static void ldb_load(void)
 {
     nvs_handle_t nvs;
@@ -206,7 +208,16 @@ static void ldb_load(void)
     if (light_db_blob_ok(blob, blob_size)) {
         const zbc_light_t *in = (const zbc_light_t *)(blob + sizeof(hdr));
         for (int i = 0; i < hdr.count && loaded < CONFIG_ZBC_MAX_LIGHTS; i++) {
-            s_lights[loaded]        = in[i];
+            /* A restored file is not known to have come from light_db_set():
+             * the mixing curves index fixed arrays by their n, and the PWM and
+             * kelvin maths divide by what valid_light() keeps from zero. */
+            zbc_light_t l = in[i];
+            l.name[sizeof(l.name) - 1] = '\0';
+            if (!valid_light(&l)) {
+                ESP_LOGW(TAG, "Discarding stored wired light %u: out of range", l.id);
+                continue;
+            }
+            s_lights[loaded]        = l;
             s_lights[loaded].in_use = true;
             loaded++;
         }
@@ -256,6 +267,13 @@ esp_err_t light_db_create(const char *name, uint16_t *out_id)
             }
         } else if (s_lights[i].id >= next) {
             next = s_lights[i].id + 1;
+        }
+    }
+    if (next == 0) {
+        /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
+        next = 1;
+        while (find_by_id(next)) {
+            next++;
         }
     }
     if (!slot) {

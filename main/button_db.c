@@ -482,6 +482,9 @@ static void decode_record(uint32_t version, const uint8_t *recs, int i, const ui
     }
 }
 
+static bool valid_button(const zbc_button_t *in);
+static bool button_ranges_ok(const zbc_button_t *b);
+
 /* A blob that button_db_blob_ok passed, into the empty table, one current
  * button at a time through `b`, whatever its version. A table from a build
  * with more room keeps the buttons that fit here; returns how many did not. */
@@ -494,6 +497,17 @@ static int table_load(const uint8_t *blob, zbc_button_t *b)
     int dropped = 0;
     for (int i = 0; i < hdr.count; i++) {
         decode_record(hdr.version, recs, i, &pool, b);
+        b->name[sizeof(b->name) - 1] = '\0';
+        /* A record need not have come from button_db_set(): a restore writes
+         * whatever the file held, in any version this reads, and buttons.c and
+         * the routes index tables by src, cond and action. Those ranges hold
+         * for every version. The rest of valid_button() only for the current
+         * one: older versions are what their builds stored, and converting
+         * them must not lose a button to a rule added since. */
+        if (!button_ranges_ok(b) || (hdr.version == BUTTON_BLOB_VERSION && !valid_button(b))) {
+            ESP_LOGW(TAG, "Discarding stored button %u: out of range", b->id);
+            continue;
+        }
         if (!append_locked(b)) {
             dropped++;
         }
@@ -657,6 +671,13 @@ esp_err_t button_db_create(const char *name, uint16_t *out_id)
             next = s_table.head[i].id + 1;
         }
     }
+    if (next == 0) {
+        /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
+        next = 1;
+        while (find_index(next) >= 0) {
+            next++;
+        }
+    }
 
     /* No rules yet, so nothing in the pool moves. */
     bdb_head_t *h = &s_table.head[s_table.hdr.count++];
@@ -679,6 +700,27 @@ static bool ieee_is_zero(const uint8_t ieee[ZBC_BTN_IEEE_LEN])
 {
     for (int i = 0; i < ZBC_BTN_IEEE_LEN; i++) {
         if (ieee[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* What anything reading a button indexes by, in every version a table is read
+ * from: out of range, a name table or a source's state would be read past its
+ * end. */
+static bool button_ranges_ok(const zbc_button_t *b)
+{
+    if (b->src >= ZBC_BTN_SRC_COUNT || b->pull > ZBC_PULL_DOWN || b->input >= ZBC_INPUT_COUNT ||
+        b->zb_key >= ZB_REMOTE_KEY_MAX) {
+        return false;
+    }
+    const int n = button_db_rule_total(b);
+    if (n > CONFIG_ZBC_BUTTON_RULES) {
+        return false;
+    }
+    for (int r = 0; r < n; r++) {
+        if (b->rules[r].cond >= ZBC_COND_COUNT || b->rules[r].action >= ZBC_ACT_COUNT) {
             return false;
         }
     }

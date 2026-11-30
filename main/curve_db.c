@@ -352,6 +352,13 @@ static void cdb_load(void)
     const zbc_curveset_t *in = (const zbc_curveset_t *)(blob + sizeof(hdr));
     int loaded = 0;
     for (int i = 0; i < hdr.count && loaded < CONFIG_ZBC_MAX_CURVES; i++) {
+        /* A restored file is not known to have come from curve_db_set(), and
+         * evaluation trusts n and x: no more points than its arrays hold, and
+         * x strictly ascending, or it divides by zero. */
+        if (!valid_curve(&in[i].level, 0, 100) || !valid_chroma(&in[i].chroma)) {
+            ESP_LOGW(TAG, "Discarding a stored curve that is out of range");
+            continue;
+        }
         s_curves[loaded]        = in[i];
         s_curves[loaded].in_use = true;
         reset_runtime(&s_curves[loaded]);

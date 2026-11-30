@@ -517,7 +517,16 @@ static esp_err_t respond(httpd_req_t *req, const char *status, const char *why)
     httpd_resp_set_hdr(req, "Connection", "close");
     if (why) {
         ESP_LOGE(TAG, "Update failed: %s", why);
-        httpd_resp_set_hdr(req, "X-Ota-Error", why);
+        /* A reason can quote the uploaded image's own project name or IDF
+         * version, and a CR or LF in those would end the header there and
+         * start others. Static: httpd keeps the pointer until it sends. */
+        static char hdr[192];
+        size_t      i = 0;
+        for (; why[i] && i + 1 < sizeof(hdr); i++) {
+            hdr[i] = (why[i] >= 0x20 && why[i] < 0x7f) ? why[i] : '?';
+        }
+        hdr[i] = '\0';
+        httpd_resp_set_hdr(req, "X-Ota-Error", hdr);
         return httpd_resp_sendstr(req, BODY_FAIL);
     }
     return httpd_resp_sendstr(req, BODY_OK);
@@ -624,7 +633,12 @@ static bool boot_is_good(void)
 }
 
 /* confirm_task and the restart hook can both get here; the exchange lets only
- * the first of them write otadata. */
+ * the first of them write otadata. s_pending_verify stays set until the write
+ * is done: a restart that preempted the writer after the claim would otherwise
+ * find nothing pending and restart before otadata says so - a rollback of a
+ * good image. Such a restart waits for the write instead. */
+static bool s_confirm_claimed;
+
 static void confirm_running_image(void)
 {
     /* esp_ota_mark_app_valid_cancel_rollback() acts on the partition selected
@@ -634,10 +648,17 @@ static void confirm_running_image(void)
     if (esp_ota_get_running_partition() != esp_ota_get_boot_partition()) {
         return;
     }
-    if (!__atomic_exchange_n(&s_pending_verify, false, __ATOMIC_ACQ_REL)) {
+    if (!__atomic_load_n(&s_pending_verify, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (__atomic_exchange_n(&s_confirm_claimed, true, __ATOMIC_ACQ_REL)) {
+        for (int i = 0; i < 200 && __atomic_load_n(&s_pending_verify, __ATOMIC_ACQUIRE); i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
         return;
     }
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    __atomic_store_n(&s_pending_verify, false, __ATOMIC_RELEASE);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "New image confirmed; rollback cancelled");
     } else {
@@ -737,11 +758,15 @@ void ota_set_own_table(const uint8_t *table, size_t len)
 /* Whether `needle` occurs in the first `limit` bytes of a partition. Read in
  * pieces with an overlap, since mapping a whole app partition costs MMU pages
  * the Zigbee image may need. */
-static bool partition_contains(const esp_partition_t *part, size_t limit, const uint8_t *needle, size_t nlen)
+static bool partition_contains(const esp_partition_t *part, size_t limit, const uint8_t *needle, size_t nlen,
+                               bool *no_mem)
 {
     enum { CHUNK = 4096 };
     uint8_t *buf = malloc(CHUNK + nlen);
     if (!buf || nlen == 0) {
+        if (!buf && no_mem) {
+            *no_mem = true;
+        }
         free(buf);
         return false;
     }
@@ -814,11 +839,18 @@ const char *ota_updater_problem(void)
     if (!why) {
         enum { TABLE_OFFSET = 0x8000, TABLE_LEN = 0xC00 };
         uint8_t   *on_flash = malloc(TABLE_LEN);
+        bool       no_mem   = on_flash == NULL;
         const bool read     = on_flash && esp_flash_read(esp_flash_default_chip, on_flash, TABLE_OFFSET, TABLE_LEN) == ESP_OK;
-        const bool knows_flash = read && partition_contains(upd, meta.image_len, on_flash, TABLE_LEN);
+        const bool knows_flash = read && partition_contains(upd, meta.image_len, on_flash, TABLE_LEN, &no_mem);
         const bool knows_build = !knows_flash && s_own_table && s_own_table_len == TABLE_LEN &&
-                                 partition_contains(upd, meta.image_len, s_own_table, s_own_table_len);
+                                 partition_contains(upd, meta.image_len, s_own_table, s_own_table_len, &no_mem);
         free(on_flash);
+        /* Short of heap for a moment is not a verdict on the updater, and a
+         * cached one would refuse every handover until the next restart. */
+        if (no_mem && !knows_flash && !knows_build) {
+            ESP_LOGW(TAG, "Updater: not enough memory to check it now");
+            return "there was not enough memory to check the updater; try again";
+        }
         if (!read) {
             why = "the partition table could not be read";
         } else if (!knows_flash && !knows_build) {
@@ -955,7 +987,21 @@ static esp_err_t json_reply(httpd_req_t *req, const char *status, const char *wh
     char body[200];
     if (why) {
         ESP_LOGE(TAG, "Updater: %s", why);
-        snprintf(body, sizeof(body), "{\"error\":\"%s\"}", why);
+        /* Escaped: a reason can quote the uploaded image's own IDF version, and
+         * a quote or backslash there would end the string. Bounded so the
+         * object below is never cut short. */
+        char   esc[160];
+        size_t n = 0;
+        for (const char *c = why; *c && n + 3 < sizeof(esc); c++) {
+            if (*c == '"' || *c == '\\') {
+                esc[n++] = '\\';
+                esc[n++] = *c;
+            } else {
+                esc[n++] = (*c >= 0x20 && *c < 0x7f) ? *c : '?';
+            }
+        }
+        esc[n] = '\0';
+        snprintf(body, sizeof(body), "{\"error\":\"%s\"}", esc);
     } else {
         snprintf(body, sizeof(body), "{\"ok\":true}");
     }

@@ -138,6 +138,10 @@ static void load(void)
     for (int i = 0; i < hdr.count && loaded < CONFIG_ZBC_MAX_MATTER_LIGHTS; i++) {
         s_rows[loaded]        = in[i];
         s_rows[loaded].in_use = true;
+        /* Printed as strings; a restored file need not have terminated them. */
+        s_rows[loaded].name[sizeof(s_rows[loaded].name) - 1]       = '\0';
+        s_rows[loaded].vendor[sizeof(s_rows[loaded].vendor) - 1]   = '\0';
+        s_rows[loaded].product[sizeof(s_rows[loaded].product) - 1] = '\0';
         loaded++;
     }
     free(blob);
@@ -185,6 +189,13 @@ esp_err_t mlight_db_put(const zbc_mlight_t *in, uint16_t *out_id)
                 }
             } else if (s_rows[i].id >= next) {
                 next = s_rows[i].id + 1;
+            }
+        }
+        if (next == 0) {
+            /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
+            next = 1;
+            while (find_by_id(next)) {
+                next++;
             }
         }
         if (!row) {

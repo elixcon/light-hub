@@ -216,8 +216,17 @@ static esp_err_t device_dispatch(httpd_req_t *req)
     if (!id || !light_db_get(id, NULL)) {
         return send_error(req, "404 Not Found", "unknown light");
     }
-    char tail[16];
-    if (!uri_segment(req->uri, 5, tail, sizeof(tail))) {
+    char       tail[16];
+    const bool has_tail = uri_segment(req->uri, 5, tail, sizeof(tail));
+    /* /api/devices/{ieee} or /api/devices/{ieee}/ep/{ep}/{tail}, and nothing in
+     * between: a mistyped sub-route must not delete the light. */
+    char ep_word[4];
+    if (has_tail ? !uri_segment(req->uri, 3, ep_word, sizeof(ep_word)) || strcmp(ep_word, "ep") != 0 ||
+                       uri_has_segment(req->uri, 6)
+                 : uri_has_segment(req->uri, 3)) {
+        return send_error(req, "404 Not Found", "no such route");
+    }
+    if (!has_tail) {
         if (req->method == HTTP_DELETE) {
             light_db_remove(id);
             local_lights_reload();
@@ -397,6 +406,11 @@ static esp_err_t button_dispatch(httpd_req_t *req)
         return send_json(req, root, "201 Created");
     }
 
+    /* /api/buttons/{id} and nothing under it: a longer path is not this button's,
+     * least of all for a DELETE. */
+    if (uri_has_segment(req->uri, 3)) {
+        return send_error(req, "404 Not Found", "no such route");
+    }
     const uint16_t id = (uint16_t)atoi(id_str);
     zbc_button_t  *b  = malloc(sizeof(*b));
     if (!b) {
@@ -581,10 +595,13 @@ static esp_err_t restart_post(httpd_req_t *req)
 
 /* Every route counts as somebody using the page, which keeps Wi-Fi open. So the page
  * stops polling while its tab is hidden (stopPollingWhileHidden). Only somebody the
- * lock lets in: a caller it turns away must not be able to hold Wi-Fi open. */
+ * lock lets in: a caller it turns away must not be able to hold Wi-Fi open - nor a
+ * page of another site, which guarded() refuses too, and whose request would also
+ * confirm a trial image (ota_extra_boot_good). */
 static esp_err_t touched(httpd_req_t *req)
 {
-    if (access_mode() != ACCESS_LOCKED || auth_http_presented_key(req, NULL, NULL)) {
+    const bool same_site = req->method == HTTP_GET || req->method == HTTP_HEAD || http_same_origin(req);
+    if (same_site && (access_mode() != ACCESS_LOCKED || auth_http_presented_key(req, NULL, NULL))) {
         node_touch();
     }
     return guarded(req);

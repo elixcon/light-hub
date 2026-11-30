@@ -222,11 +222,25 @@ int32_t zbc_tz_offset(const char *posix, int64_t utc_s)
     if (!tz.has_dst) {
         return tz.std_east;
     }
-    const int     y     = year_of_days(floor_div(utc_s + tz.std_east, 86400));
-    const int64_t start = rule_utc(y, &tz.start, tz.std_east);
-    const int64_t end   = rule_utc(y, &tz.end, tz.dst_east);
-    /* The southern hemisphere's daylight time spans the new year, so its start
-     * comes after its end within one year. */
-    const bool dst = start < end ? (utc_s >= start && utc_s < end) : !(utc_s >= end && utc_s < start);
+    /* Whichever change came last, looked for in the year either side too: a
+     * rule's time may be up to 167 hours (RFC 8536), so one of this year's can
+     * fall in the next in UTC, and one at the turn of the year fires either
+     * side of it depending on the offset. The southern hemisphere's daylight
+     * time spans the new year, which this needs no case for. */
+    const int y      = year_of_days(floor_div(utc_s + tz.std_east, 86400));
+    int64_t   latest = INT64_MIN;
+    bool      dst    = false;
+    for (int yy = y - 1; yy <= y + 1; yy++) {
+        const int64_t start = rule_utc(yy, &tz.start, tz.std_east);
+        const int64_t end   = rule_utc(yy, &tz.end, tz.dst_east);
+        if (start <= utc_s && start > latest) {
+            latest = start;
+            dst    = true;
+        }
+        if (end <= utc_s && end > latest) {
+            latest = end;
+            dst    = false;
+        }
+    }
     return dst ? tz.dst_east : tz.std_east;
 }

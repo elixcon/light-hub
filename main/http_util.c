@@ -310,14 +310,21 @@ cJSON *read_json_body(httpd_req_t *req)
      * same. */
     int received = 0;
     int timeouts = 0;
+    /* And by the clock: a byte every 19 s never times out a receive, and 4 KB
+     * of them would hold the server for most of a day. A real body of this
+     * size arrives in well under a second. */
+    const int64_t deadline = esp_timer_get_time() + 30 * 1000000LL;
     while (received < req->content_len) {
         int n = httpd_req_recv(req, buf + received, req->content_len - received);
         /* Bounded, as ota.c bounds it: esp_http_server serves one request at a
          * time, and a client that announces a body and never sends it would
          * otherwise hold the only server task for ever - from the unguarded
          * sign-in route, without a key. */
-        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) {
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3 && esp_timer_get_time() < deadline) {
             continue;
+        }
+        if (n > 0 && esp_timer_get_time() >= deadline) {
+            n = HTTPD_SOCK_ERR_TIMEOUT;
         }
         if (n <= 0) {
             free(buf);
@@ -334,10 +341,22 @@ cJSON *read_json_body(httpd_req_t *req)
         send_error(req, "400 Bad Request", "body is not valid JSON");
         return NULL;
     }
+    /* Every route takes an object. Anything else - null, a number, a list -
+     * would otherwise read as an object with every member left out, which is
+     * a factory reset's "everything". */
+    if (!cJSON_IsObject(json)) {
+        cJSON_Delete(json);
+        send_error(req, "400 Bad Request", "body must be a JSON object");
+        return NULL;
+    }
     return json;
 }
 
-/* Copies path segment `index` of the URI (0 = first) into out. */
+/* Copies path segment `index` of the URI (0 = first) into out. False when the
+ * path has no such segment; the query string is not part of the path. A segment
+ * too long for out is there, and comes back empty: no route has an empty
+ * segment, so it matches none, where "absent" could pick a shorter route - a
+ * DELETE of the room itself for one of its sub-routes. */
 bool uri_segment(const char *uri, int index, char *out, size_t out_size)
 {
     const char *p = uri;
@@ -345,26 +364,32 @@ bool uri_segment(const char *uri, int index, char *out, size_t out_size)
         while (*p == '/') {
             p++;
         }
-        if (*p == '\0') {
+        if (*p == '\0' || *p == '?') {
             return false;
         }
+        size_t n = 0;
+        while (p[n] && p[n] != '/' && p[n] != '?') {
+            n++;
+        }
         if (i == index) {
-            size_t n = 0;
-            while (p[n] && p[n] != '/' && p[n] != '?') {
-                n++;
-            }
             if (n >= out_size) {
-                return false;
+                n = 0;
             }
-            memcpy(out, p, n);
-            out[n] = '\0';
+            if (out_size) {
+                memcpy(out, p, n);
+                out[n] = '\0';
+            }
             return true;
         }
-        while (*p && *p != '/') {
-            p++;
-        }
+        p += n;
     }
     return false;
+}
+
+bool uri_has_segment(const char *uri, int index)
+{
+    char none[1];
+    return uri_segment(uri, index, none, sizeof(none));
 }
 
 /* --------------------------------------------------------------- access */
@@ -397,6 +422,9 @@ access_mode_t access_mode(void)
  * top of each handler could. */
 esp_err_t guarded(httpd_req_t *req)
 {
+    if (req->method != HTTP_GET && req->method != HTTP_HEAD && !http_same_origin(req)) {
+        return send_error(req, "403 Forbidden", "a request from another site");
+    }
     const uint16_t id = auth_http_presented_key(req, NULL, NULL);
     if (id) {
         auth_touch(id);
@@ -417,6 +445,9 @@ esp_err_t guarded(httpd_req_t *req)
 /* The three routes a locked caller reaches, measured like the guarded ones. */
 esp_err_t watched(httpd_req_t *req)
 {
+    if (req->method != HTTP_GET && req->method != HTTP_HEAD && !http_same_origin(req)) {
+        return send_error(req, "403 Forbidden", "a request from another site");
+    }
     heap_watch_request_begin();
     const esp_err_t err = ((route_fn_t)req->user_ctx)(req);
     heap_watch_request_end(req);
@@ -674,6 +705,10 @@ esp_err_t wifi_post(httpd_req_t *req)
     esp_err_t err = wifi_manager_set_credentials(ssid->valuestring,
                                                  cJSON_IsString(pass) ? pass->valuestring : "");
     cJSON_Delete(json);
+    if (err == ESP_ERR_INVALID_ARG) {
+        return send_error(req, "400 Bad Request",
+                          "the network name is 1-32 bytes, and a password 8-64 characters or none");
+    }
     if (err != ESP_OK) {
         return send_error(req, "500 Internal Server Error", "could not store credentials");
     }

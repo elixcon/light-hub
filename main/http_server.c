@@ -955,6 +955,12 @@ static esp_err_t device_patch(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN]
     if (err == ESP_ERR_NOT_FOUND) {
         return send_error(req, "404 Not Found", "unknown device");
     }
+    if (err == ESP_ERR_INVALID_ARG) {
+        return send_error(req, "400 Bad Request", "that name is not accepted");
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "could not store the name");
+    }
     return send_ok(req, "200 OK");
 }
 
@@ -1220,7 +1226,15 @@ static esp_err_t device_dispatch(httpd_req_t *req)
     char tail[16];
     bool has_tail = uri_segment(req->uri, 5, tail, sizeof(tail));
 
-    /* Every route with a tail is /api/devices/{ieee}/ep/{ep}/{tail}. */
+    /* Every route with a tail is /api/devices/{ieee}/ep/{ep}/{tail}, and every
+     * one without is /api/devices/{ieee} itself: a path that is neither is not
+     * a shorter route, least of all a DELETE that unpairs the device. */
+    char ep_word[4];
+    if (has_tail ? !uri_segment(req->uri, 3, ep_word, sizeof(ep_word)) || strcmp(ep_word, "ep") != 0 ||
+                       uri_has_segment(req->uri, 6)
+                 : uri_has_segment(req->uri, 3)) {
+        return send_error(req, "404 Not Found", "no such device route");
+    }
     int ep = 0;
     if (has_tail) {
         char ep_str[8];
@@ -2013,6 +2027,9 @@ static esp_err_t button_dispatch(httpd_req_t *req)
 
     char tail[16];
     bool has_tail = uri_segment(req->uri, 3, tail, sizeof(tail));
+    if (uri_has_segment(req->uri, 4)) {
+        return send_error(req, "404 Not Found", "no such button route");
+    }
 
     if (req->method == HTTP_POST && has_tail && strcmp(tail, "test") == 0) {
         return button_test_post(req, (uint16_t)id);
@@ -2021,8 +2038,12 @@ static esp_err_t button_dispatch(httpd_req_t *req)
         return button_patch(req, (uint16_t)id);
     }
     if (req->method == HTTP_DELETE && !has_tail) {
-        if (button_db_remove((uint16_t)id) == ESP_ERR_NOT_FOUND) {
+        const esp_err_t err = button_db_remove((uint16_t)id);
+        if (err == ESP_ERR_NOT_FOUND) {
             return send_error(req, "404 Not Found", "unknown button");
+        }
+        if (err != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "could not store the change");
         }
         buttons_reload();                  /* hands the pin back, drops what it had waiting */
         return send_ok(req, "200 OK");
@@ -2825,6 +2846,9 @@ static esp_err_t group_dispatch(httpd_req_t *req)
 
     char tail[16];
     bool has_tail = uri_segment(req->uri, 3, tail, sizeof(tail));
+    if (uri_has_segment(req->uri, has_tail && strcmp(tail, "members") == 0 ? 6 : 4)) {
+        return send_error(req, "404 Not Found", "no such group route");
+    }
 
     if (req->method == HTTP_POST && has_tail) {
         if (strcmp(tail, "level") == 0) {
@@ -2853,8 +2877,12 @@ static esp_err_t group_dispatch(httpd_req_t *req)
         return group_patch(req, (uint16_t)id);
     }
     if (req->method == HTTP_DELETE && !has_tail) {
-        if (group_db_remove((uint16_t)id) == ESP_ERR_NOT_FOUND) {
+        const esp_err_t err = group_db_remove((uint16_t)id);
+        if (err == ESP_ERR_NOT_FOUND) {
             return send_error(req, "404 Not Found", "unknown room");
+        }
+        if (err != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "could not store the change");
         }
         /* The rules that named it stay, but unassigned: a button keeps its
          * shape and the UI says "pick a room" rather than silently losing the
@@ -2882,8 +2910,12 @@ static esp_err_t group_dispatch(httpd_req_t *req)
         if (ep <= 0 || ep > 240) {
             return send_error(req, "400 Bad Request", "endpoint out of range");
         }
-        if (group_db_remove_member((uint16_t)id, ieee, (uint8_t)ep) == ESP_ERR_NOT_FOUND) {
+        const esp_err_t err = group_db_remove_member((uint16_t)id, ieee, (uint8_t)ep);
+        if (err == ESP_ERR_NOT_FOUND) {
             return send_error(req, "404 Not Found", "unknown room or light");
+        }
+        if (err != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "could not store the change");
         }
         return send_ok(req, "200 OK");
     }
@@ -3541,8 +3573,14 @@ static bool query_list(httpd_req_t *req, const char *key, char *out, size_t size
 {
     char query[96];
     out[0] = '\0';
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
+    /* Absent is no query; one too long to read is not, or an omit=wifi,auth
+     * at its end would be dropped and the download carry the secrets. */
+    const esp_err_t q = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (q == ESP_ERR_NOT_FOUND) {
         return true;
+    }
+    if (q != ESP_OK) {
+        return false;
     }
     const esp_err_t err = httpd_query_key_value(query, key, out, size);
     if (err == ESP_ERR_HTTPD_RESULT_TRUNC) {
@@ -4081,7 +4119,10 @@ static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
         }
         const void *ptr;
         uint32_t    len;
-        if (named && !zb_ota_image(&ptr, &len)) {
+        /* Clearing the target needs no image; naming one, or asking every
+         * device to come and ask, does - a broadcast with nothing to offer
+         * only wakes the network for refusals. */
+        if ((named || notify) && !zb_ota_image(&ptr, &len)) {
             return send_error(req, "409 Conflict", "no image is stored");
         }
         if (!notify) {
@@ -4213,8 +4254,12 @@ static esp_err_t auth_keys_post(httpd_req_t *req)
 static esp_err_t auth_key_delete(httpd_req_t *req, uint16_t id)
 {
     const uint16_t mine = auth_http_presented_key(req, NULL, NULL);
-    if (auth_revoke(id) == ESP_ERR_NOT_FOUND) {
+    const esp_err_t err = auth_revoke(id);
+    if (err == ESP_ERR_NOT_FOUND) {
         return send_error(req, "404 Not Found", "unknown key");
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "could not store the change; the key still works");
     }
     char cookie[96];
     if (id == mine) {
@@ -4237,6 +4282,11 @@ static esp_err_t auth_dispatch(httpd_req_t *req)
     }
     char what[8];
     if (!uri_segment(req->uri, 2, what, sizeof(what))) {
+        return send_error(req, "404 Not Found", "no such auth route");
+    }
+    /* /api/auth/lock and /api/auth/keys[/{id}], nothing longer: a mistyped
+     * sub-route of a key must not revoke it. */
+    if (uri_has_segment(req->uri, strcmp(what, "keys") == 0 ? 4 : 3)) {
         return send_error(req, "404 Not Found", "no such auth route");
     }
     if (strcmp(what, "lock") == 0 && req->method == HTTP_POST) {
@@ -4365,10 +4415,12 @@ static esp_err_t wled_ws_send_state(httpd_req_t *req)
     return err;
 }
 
-/* Right after the handshake (the handler is not called for it). */
+/* Right after the handshake (the handler is not called for it). A page of
+ * another site must not hold the stream's control channel open from a
+ * visitor's browser (http_same_origin); failing here closes the socket. */
 static esp_err_t wled_ws_opened(httpd_req_t *req)
 {
-    if (!settings_wled_on()) {
+    if (!settings_wled_on() || !http_same_origin(req)) {
         return ESP_FAIL;                   /* closes the socket */
     }
     return wled_ws_send_state(req);

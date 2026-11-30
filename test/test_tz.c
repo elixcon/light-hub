@@ -73,6 +73,12 @@ static void test_zones(void)
     ok(zbc_tz_offset(SYDNEY, utc(2026, 12, 31, 23, 0)) == 39600, "Sydney on new year's eve is AEDT");
     ok(zbc_tz_offset(SYDNEY, utc(2026, 7, 1, 0, 0)) == 36000, "Sydney in July is AEST");
 
+    /* A rule time far from midnight moves a change across the new year: the
+     * first Sunday of 2028 is 2 January, and 30 hours before it is 31 December
+     * 2027, 18:00 standard time (UTC+10), 08:00 UTC. */
+    static const char *const EDGE = "<+10>-10<+11>,M1.1.0/-30,M3.1.0";
+    around(EDGE, utc(2027, 12, 31, 8, 0), 36000, 39600, "a change of next year's that falls in this one");
+
     ok(zbc_tz_offset(KOLKATA, utc(2026, 7, 1, 0, 0)) == 19800, "Kolkata is +5:30 all year");
     ok(zbc_tz_offset(UTC0, utc(2026, 7, 1, 0, 0)) == 0, "UTC is 0");
 }

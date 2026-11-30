@@ -216,6 +216,9 @@ static void load_locked(void)
     for (int i = 0; i < hdr.count && loaded < CONFIG_ZBC_MAX_AUTH_KEYS; i++) {
         s_keys[loaded]        = in[i];
         s_keys[loaded].in_use = 1;
+        /* The hash follows the name: an unterminated one from a restored file
+         * would be copied out, hash and all. */
+        s_keys[loaded].name[sizeof(s_keys[loaded].name) - 1] = '\0';
         loaded++;
     }
     free(blob);
@@ -294,6 +297,16 @@ size_t auth_key_count(void)
     return n;
 }
 
+static bool key_taken(uint16_t id)
+{
+    for (int i = 0; i < CONFIG_ZBC_MAX_AUTH_KEYS; i++) {
+        if (s_keys[i].in_use && s_keys[i].id == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 esp_err_t auth_create(zbc_key_kind_t kind, const char *name, char *shown_out, uint16_t *id_out)
 {
     AUTH_LOCK();
@@ -306,6 +319,13 @@ esp_err_t auth_create(zbc_key_kind_t kind, const char *name, char *shown_out, ui
             }
         } else if (s_keys[i].id >= next) {
             next = s_keys[i].id + 1;
+        }
+    }
+    if (next == 0) {
+        /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
+        next = 1;
+        while (key_taken(next)) {
+            next++;
         }
     }
     if (slot < 0) {
@@ -402,9 +422,21 @@ esp_err_t auth_revoke(uint16_t id)
     AUTH_LOCK();
     for (int i = 0; i < CONFIG_ZBC_MAX_AUTH_KEYS; i++) {
         if (s_keys[i].in_use && s_keys[i].id == id) {
+            /* Put back if it cannot be stored: revoked in RAM alone, the key
+             * would work again after the next restart while the page said it
+             * was gone. */
+            const auth_record_t was      = s_keys[i];
+            const int64_t       was_used = s_last_used[i];
             memset(&s_keys[i], 0, sizeof(s_keys[i]));
             s_last_used[i] = 0;
             esp_err_t err = save_locked();
+            if (err != ESP_OK) {
+                s_keys[i]      = was;
+                s_last_used[i] = was_used;
+                ESP_LOGE(TAG, "Could not revoke key %u: %s", id, esp_err_to_name(err));
+                AUTH_UNLOCK();
+                return err;
+            }
             ESP_LOGW(TAG, "Revoked key %u%s", id,
                      auth_key_count() ? "" : " - no keys left, the web UI is open to everyone");
             AUTH_UNLOCK();

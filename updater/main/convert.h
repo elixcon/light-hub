@@ -17,6 +17,11 @@ void convert_init(void);
 /* The flash does not hold this project's partition table. */
 bool convert_needed(void);
 
+/* True when updating this project's older table failed and the old one could not
+ * be put back either: the next restart finds no partition table, so the updater
+ * must not restart into the app. */
+bool convert_table_lost(void);
+
 /* A conversion is running, or has written something: uploads must wait. */
 bool convert_busy(void);
 
