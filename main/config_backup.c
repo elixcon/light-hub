@@ -875,7 +875,7 @@ static void forget_runtime_keys(nvs_handle_t live)
 {
     nvs_erase_key(live, "al_running");
     nvs_erase_key(live, LEVEL_DB_NVS_KEY);
-    char        keys[2 * CONFIG_ZBC_MAX_LIGHTS + 8][NVS_KEY_NAME_MAX_SIZE];
+    char        keys[3 * CONFIG_ZBC_MAX_LIGHTS + 8][NVS_KEY_NAME_MAX_SIZE];
     size_t      n  = 0;
     nvs_iterator_t it = NULL;
     for (esp_err_t res = nvs_entry_find(NVS_DEFAULT_PART_NAME, CB_NS, NVS_TYPE_ANY, &it);

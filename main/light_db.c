@@ -31,6 +31,11 @@ typedef struct {
 /* The stored table is these structs end to end: a size that moves is a format
  * that changed, and LIGHT_BLOB_VERSION with it. */
 _Static_assert(sizeof(zbc_light_t) == 100, "zbc_light_t is stored as it is: bump LIGHT_BLOB_VERSION");
+/* The strip's fields took what was reserved, and nothing before them moved. */
+_Static_assert(offsetof(zbc_light_t, curve) == 52 && offsetof(zbc_light_t, strip_order) == 91 &&
+               offsetof(zbc_light_t, strip_pixels) == 92 && offsetof(zbc_light_t, strip_flags) == 94 &&
+               offsetof(zbc_light_t, strip_gain) == 95 && offsetof(zbc_light_t, strip_turn) == 98,
+               "zbc_light_t is stored as it is: bump LIGHT_BLOB_VERSION");
 
 static void set_tunable_defaults(zbc_light_t *l)
 {
@@ -326,7 +331,17 @@ static bool valid_light(const zbc_light_t *in)
         return false;
     }
     if (in->strip_order >= ZBC_STRIP_ORDER_COUNT || in->strip_pixels > ZBC_STRIP_PIXELS_MAX ||
-        (in->strip_flags & ~ZBC_STRIP_F_KNOWN)) {
+        (in->strip_flags & ~ZBC_STRIP_F_KNOWN) ||
+        (in->strip_flags & (ZBC_STRIP_F_LOOP | ZBC_STRIP_F_MIRROR)) == (ZBC_STRIP_F_LOOP | ZBC_STRIP_F_MIRROR)) {
+        return false;
+    }
+    for (int c = 0; c < 3; c++) {
+        if (in->strip_gain[c] && in->strip_gain[c] < ZBC_LED_GAIN_MIN) {
+            return false;
+        }
+    }
+    if (in->kind == ZBC_LIGHT_STRIP &&
+        (in->neutral_k < ZBC_LIGHT_KELVIN_MIN || in->neutral_k > ZBC_LIGHT_KELVIN_MAX)) {
         return false;
     }
     return in->name[0] && in->kind < ZBC_LIGHT_KIND_COUNT && in->boot < ZBC_LIGHT_BOOT_COUNT &&
@@ -353,7 +368,6 @@ esp_err_t light_db_set(uint16_t id, const zbc_light_t *in)
     if (l->strip_pixels == 0) {
         l->strip_pixels = ZBC_STRIP_PIXELS_DEFAULT;
     }
-    memset(l->reserved, 0, sizeof(l->reserved));
     esp_err_t err = ldb_save_locked();
     LDB_UNLOCK();
     return err;
@@ -394,6 +408,11 @@ static void gradient_key(uint16_t id, char *out, size_t cap)
     snprintf(out, cap, "lgrad%u", (unsigned)id);
 }
 
+static void effect_key(uint16_t id, char *out, size_t cap)
+{
+    snprintf(out, cap, "lfx%u", (unsigned)id);
+}
+
 static void erase_state_keys(nvs_handle_t nvs, uint16_t id)
 {
     char key[16];
@@ -401,15 +420,18 @@ static void erase_state_keys(nvs_handle_t nvs, uint16_t id)
     nvs_erase_key(nvs, key);
     gradient_key(id, key, sizeof(key));
     nvs_erase_key(nvs, key);
+    effect_key(id, key, sizeof(key));
+    nvs_erase_key(nvs, key);
     legacy_key(id, key, sizeof(key));
     nvs_erase_key(nvs, key);
 }
 
-/* lstate<id>, lgrad<id> or the older light<id>, of any light. */
+/* lstate<id>, lgrad<id>, lfx<id> or the older light<id>, of any light. */
 bool light_db_is_state_key(const char *key)
 {
     const char *digits = strncmp(key, "lstate", 6) == 0 ? key + 6
                          : strncmp(key, "lgrad", 5) == 0 ? key + 5
+                         : strncmp(key, "lfx", 3) == 0   ? key + 3
                          : strncmp(key, "light", 5) == 0 ? key + 5 : NULL;
     if (!digits || !*digits) {
         return false;
@@ -614,6 +636,45 @@ void light_db_save_gradient(uint16_t id, const zbc_gradient_t *g)
     char key[16];
     gradient_key(id, key, sizeof(key));
     if ((none ? nvs_erase_key(nvs, key) : nvs_set_blob(nvs, key, g, sizeof(*g))) == ESP_OK) {
+        nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+}
+
+bool light_db_load_effect(uint16_t id, uint8_t *effect, uint8_t *speed)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(LIGHT_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
+        return false;
+    }
+    char     key[16];
+    uint16_t v = 0;
+    effect_key(id, key, sizeof(key));
+    const bool found = nvs_get_u16(nvs, key, &v) == ESP_OK && (v & 0xFF) != ZBC_EFFECT_NONE &&
+                       (v & 0xFF) < ZBC_EFFECT_COUNT;
+    nvs_close(nvs);
+    if (found) {
+        *effect = (uint8_t)(v & 0xFF);
+        *speed  = (uint8_t)(v >> 8);
+    }
+    return found;
+}
+
+void light_db_save_effect(uint16_t id, uint8_t effect, uint8_t speed)
+{
+    const bool none = effect == ZBC_EFFECT_NONE || effect >= ZBC_EFFECT_COUNT;
+    uint8_t    e, sp;
+    const bool had = light_db_load_effect(id, &e, &sp);
+    if (none ? !had : (had && e == effect && sp == speed)) {
+        return;                         /* as stored: no flash entry spent */
+    }
+    nvs_handle_t nvs;
+    if (nvs_open(LIGHT_NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    char key[16];
+    effect_key(id, key, sizeof(key));
+    if ((none ? nvs_erase_key(nvs, key) : nvs_set_u16(nvs, key, (uint16_t)(effect | (speed << 8)))) == ESP_OK) {
         nvs_commit(nvs);
     }
     nvs_close(nvs);

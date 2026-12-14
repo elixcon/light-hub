@@ -38,12 +38,15 @@ static void ok(bool cond, const char *what)
 
 typedef struct {
     bool           takes_gradients;   /* a strip, not a bulb */
+    bool           takes_effects;     /* runs Hue's effects - not an aurora, which is ours */
     bool           clips;             /* pulls x into a narrower gamut */
     bool           deaf;              /* answers no reads */
     bool           has;
     zbc_gradient_t shown;
     uint16_t       x, y;
+    uint8_t        effect, speed;     /* the code it runs, 0 for none */
     int            frames, rejected, reads;
+    int            colour_frames, effect_frames;
 } lamp_t;
 
 static void lamp_command(lamp_t *l, const uint8_t *body, size_t len)
@@ -58,6 +61,7 @@ static void lamp_command(lamp_t *l, const uint8_t *body, size_t len)
         l->has = false;
         l->x = st.x, l->y = st.y;
     }
+    l->colour_frames += (st.flags & ZBC_HUE_F_COLORS) != 0;
     if ((st.flags & ZBC_HUE_F_COLORS) && l->takes_gradients) {
         l->has   = true;
         l->shown = st.gradient;
@@ -65,6 +69,13 @@ static void lamp_command(lamp_t *l, const uint8_t *body, size_t len)
             if (l->shown.x[i] > 40000) {
                 l->shown.x[i] = 40000;
             }
+        }
+    }
+    if (st.flags & ZBC_HUE_F_EFFECT) {
+        l->effect_frames++;
+        if (l->takes_effects && st.effect < 0x80) {
+            l->effect = st.effect;
+            l->speed  = (st.flags & ZBC_HUE_F_EFFECT_SPEED) ? st.effect_speed : 0;
         }
     }
 }
@@ -76,8 +87,10 @@ static size_t lamp_answer(lamp_t *l, uint8_t *asdu, size_t cap)
     if (l->deaf) {
         return 0;
     }
-    zbc_hue_state_t st = { .flags = ZBC_HUE_F_ON | ZBC_HUE_F_BRIGHTNESS | (l->has ? ZBC_HUE_F_COLORS : ZBC_HUE_F_XY),
-                           .on = true, .brightness = 200, .x = l->x, .y = l->y, .gradient = l->shown };
+    zbc_hue_state_t st = { .flags = ZBC_HUE_F_ON | ZBC_HUE_F_BRIGHTNESS | (l->has ? ZBC_HUE_F_COLORS : ZBC_HUE_F_XY) |
+                                    (l->effect ? ZBC_HUE_F_EFFECT | ZBC_HUE_F_EFFECT_SPEED : 0),
+                           .on = true, .brightness = 200, .x = l->x, .y = l->y, .gradient = l->shown,
+                           .effect = l->effect, .effect_speed = l->speed };
     uint8_t      val[ZBC_HUE_STATE_LEN_MAX];
     const size_t n = zbc_hue_state_encode(&st, val, sizeof(val));
     const uint8_t hdr[] = { 0x1C, 0x0B, 0x10, 0x42, 0x01, 0x02, 0x00, 0x00, 0x41, (uint8_t)n };
@@ -102,9 +115,9 @@ static int     s_sent, s_corrections;
  * confirmation asked for. */
 static zbc_grad_do_t radio_send(zbc_grad_t *g, lamp_t *l)
 {
-    uint8_t      body[ZBC_HUE_GRADIENT_LEN_MAX];
-    const size_t len = zbc_hue_gradient_encode(&g->want, g->transition_ds, body, sizeof(body));
-    ok(len > 0, "a wanted gradient encodes");
+    uint8_t      body[ZBC_HUE_COMMAND_LEN_MAX];
+    const size_t len = grad_command(g, g->gen, body, sizeof(body));
+    ok(len > 0, "what is wanted encodes");
     s_sent++;
     const bool delivered = s_lose == 0;
     if (delivered) {
@@ -129,7 +142,12 @@ static void run(zbc_grad_t *g, lamp_t *l)
             return;
         }
         s_now = due;
-        if (grad_tick(g, s_now) != ZBC_GRAD_DO_READ) {
+        const zbc_grad_do_t tick = grad_tick(g, s_now);
+        if (tick == ZBC_GRAD_DO_SEND) {
+            act = radio_send(g, l);
+            continue;
+        }
+        if (tick != ZBC_GRAD_DO_READ) {
             continue;
         }
         uint8_t        asdu[80];
@@ -382,6 +400,152 @@ static void test_slots(void)
     ok(grad_find(6, 1) == NULL && grad_claim(7, 1) == f, "a freed slot is the first taken");
 }
 
+static void test_effect(void)
+{
+    /* A Hue bulb: a candle, and no gradient. */
+    reset();
+    lamp_t      l = { .takes_effects = true };
+    zbc_grad_t *g = grad_claim(ADDR, EP);
+    fx_begin(g, ZBC_EFFECT_CANDLE, 100);
+    ok(g->fx_state == ZBC_GRAD_PENDING && g->state == ZBC_GRAD_NONE, "an effect asked for is pending, a gradient not");
+    run(g, &l);
+    ok(g->fx_state == ZBC_GRAD_SHOWN && g->fx_reported == ZBC_EFFECT_CANDLE && g->fx_reported_speed == 100,
+       "a lamp that runs it shows it");
+    ok(s_sent == 1 && l.reads == 1 && l.colour_frames == 0 && l.rejected == 0, "one frame without colours, one read");
+    ok(l.effect == 0x01 && l.speed == 100, "and the lamp runs a candle at that speed");
+    ok(g->state == ZBC_GRAD_NONE && grad_next_due() == 0, "nothing else is waited for");
+
+    /* Ended: the slot then says nothing. */
+    fx_begin(g, ZBC_EFFECT_NONE, 0);
+    run(g, &l);
+    ok(l.effect == 0 && g->fx_state == ZBC_GRAD_NONE && grad_empty(g), "an effect ended leaves the slot empty");
+
+    /* A lamp that runs none. */
+    reset();
+    l = (lamp_t){ .takes_effects = false };
+    g = grad_claim(ADDR, EP);
+    fx_begin(g, ZBC_EFFECT_FIREPLACE, 128);
+    run(g, &l);
+    ok(g->fx_state == ZBC_GRAD_NOT_TAKEN, "a lamp that runs no effect ends as not taken");
+    ok(s_sent == 1 + ZBC_GRAD_FIXES && s_corrections == ZBC_GRAD_FIXES && l.rejected == 0,
+       "after being told a bounded number of times, in frames it parses");
+    ok(grad_next_due() == 0 && !grad_empty(g), "and is then left alone, remembered");
+
+    /* Ours to a Hue bulb: it does not know the code. */
+    reset();
+    l = (lamp_t){ .takes_effects = true };
+    g = grad_claim(ADDR, EP);
+    fx_begin(g, ZBC_EFFECT_AURORA, 128);
+    run(g, &l);
+    ok(g->fx_state == ZBC_GRAD_NOT_TAKEN && l.effect == 0, "an aurora is not taken by a lamp without one");
+}
+
+static void test_effect_and_gradient(void)
+{
+    /* A strip that takes gradients and runs no effect: both asked for, in one
+     * frame, and answered apart. */
+    reset();
+    lamp_t               l    = { .takes_gradients = true };
+    const zbc_gradient_t want = sunset();
+    zbc_grad_t          *g    = grad_claim(ADDR, EP);
+    grad_begin(g, &want, 0);
+    fx_begin(g, ZBC_EFFECT_SPARKLE, 30);
+    run(g, &l);
+    ok(g->state == ZBC_GRAD_SHOWN && g->fx_state == ZBC_GRAD_NOT_TAKEN, "a gradient shown, an effect not taken");
+    ok(l.colour_frames == 1 && l.effect_frames == 1 + ZBC_GRAD_FIXES,
+       "the colours went once, and the effect until it was given up");
+
+    /* The other way round: a bulb that runs effects and takes no gradient. */
+    reset();
+    l = (lamp_t){ .takes_effects = true };
+    g = grad_claim(ADDR, EP);
+    grad_begin(g, &want, 0);
+    fx_begin(g, ZBC_EFFECT_CANDLE, 30);
+    run(g, &l);
+    ok(g->state == ZBC_GRAD_NOT_TAKEN && g->fx_state == ZBC_GRAD_SHOWN, "an effect shown, a gradient not taken");
+    ok(l.effect_frames == 1 && l.colour_frames == 1 + ZBC_GRAD_FIXES, "and each sent as often as it needed");
+
+    /* A plain colour ends a gradient and leaves the effect, which takes it. */
+    grad_colour_sent(g, s_now);
+    ok(g->state == ZBC_GRAD_NONE && g->fx_state == ZBC_GRAD_SHOWN && !grad_empty(g), "a colour leaves the effect");
+    ok(grad_next_due() == 0, "which is not sent again: it runs");
+    grad_free(g);
+
+    /* An effect asked for after a gradient that is still on its way: the
+     * gradient's frame no longer counts, and the next carries both. */
+    reset();
+    l = (lamp_t){ .takes_gradients = true, .takes_effects = true };
+    g = grad_claim(ADDR, EP);
+    grad_begin(g, &want, 0);
+    const uint16_t first = g->gen;
+    fx_begin(g, ZBC_EFFECT_CANDLE, 70);
+    ok(grad_confirmed(g, first, true, s_now) == ZBC_GRAD_DO_NOTHING && !g->delivered, "the older frame is not this one");
+    run(g, &l);
+    ok(g->state == ZBC_GRAD_SHOWN && g->fx_state == ZBC_GRAD_SHOWN && s_sent == 1, "one frame, and both shown");
+    ok(l.colour_frames == 1 && l.effect_frames == 1, "it carried both");
+}
+
+static void test_colour_race(void)
+{
+    /* The effect's frame waits in the gate, and a colour command takes its
+     * place there: it is sent again after the colour. */
+    reset();
+    lamp_t      l = { .takes_effects = true };
+    zbc_grad_t *g = grad_claim(ADDR, EP);
+    fx_begin(g, ZBC_EFFECT_CANDLE, 50);
+    grad_colour_sent(g, s_now);
+    ok(g->fx_state == ZBC_GRAD_PENDING && grad_next_due() == s_now + ZBC_GRAD_SEND_AGAIN_US,
+       "an effect not yet delivered is sent again after a colour");
+    ok(grad_tick(g, s_now) == ZBC_GRAD_DO_NOTHING, "but not at once");
+    s_now = grad_next_due();
+    ok(grad_tick(g, s_now) == ZBC_GRAD_DO_SEND && g->send_due_us == 0, "when it is due");
+    run(g, &l);
+    ok(g->fx_state == ZBC_GRAD_SHOWN && l.effect == 0x01 && l.effect_frames == 1, "and then runs");
+
+    /* One that had gone before the colour is confirmed, and that is all. */
+    reset();
+    l = (lamp_t){ .takes_effects = true };
+    g = grad_claim(ADDR, EP);
+    fx_begin(g, ZBC_EFFECT_CANDLE, 50);
+    grad_colour_sent(g, s_now);
+    ok(radio_send(g, &l) == ZBC_GRAD_DO_NOTHING && g->delivered && g->send_due_us == 0,
+       "a confirmation ends the wait to send again");
+    s_now += ZBC_GRAD_SEND_AGAIN_US;
+    ok(grad_tick(g, s_now) != ZBC_GRAD_DO_SEND, "and nothing goes twice");
+}
+
+static void test_effect_found(void)
+{
+    /* A lamp found running an effect - from its own app - is known to. */
+    reset();
+    lamp_t          l = { .takes_effects = true, .effect = 0x02, .speed = 9 };
+    uint8_t         asdu[80];
+    size_t          n = lamp_answer(&l, asdu, sizeof(asdu));
+    const uint8_t  *val;
+    size_t          vlen;
+    zbc_hue_state_t st;
+    bool            corrected;
+    ok(grad_attr_frame(asdu, n, &val, &vlen) && zbc_hue_state_decode(val, vlen, &st), "its answer parses");
+    zbc_grad_t *g = grad_claim(ADDR, EP);
+    ok(grad_reported(g, &st, &corrected) == ZBC_GRAD_DO_NOTHING && !corrected, "and asks for nothing");
+    ok(g->fx_state == ZBC_GRAD_SHOWN && g->fx_reported == ZBC_EFFECT_FIREPLACE && g->fx_reported_speed == 9,
+       "a fireplace, at its speed");
+    /* One we do not know is none of ours to show. */
+    l.effect = 0x55;
+    n        = lamp_answer(&l, asdu, sizeof(asdu));
+    ok(grad_attr_frame(asdu, n, &val, &vlen) && zbc_hue_state_decode(val, vlen, &st), "the next answer parses");
+    ok(grad_reported(g, &st, &corrected) == ZBC_GRAD_DO_NOTHING && g->fx_state == ZBC_GRAD_NONE && grad_empty(g),
+       "an effect of unknown code reads as none");
+
+    /* A slot running an effect is kept over one that took nothing. */
+    reset();
+    zbc_grad_t *p = grad_claim(1, 1), *q = grad_claim(2, 1), *r = grad_claim(3, 1);
+    fx_begin(p, ZBC_EFFECT_CANDLE, 1);
+    q->fx_state = ZBC_GRAD_SHOWN;
+    r->state    = ZBC_GRAD_NOT_TAKEN;
+    ok(grad_claim(4, 1) == r, "an effect waiting or running keeps its slot over a lamp that took nothing");
+}
+
 int main(void)
 {
     test_taken();
@@ -393,6 +557,10 @@ int main(void)
     test_found();
     test_frames();
     test_slots();
+    test_effect();
+    test_effect_and_gradient();
+    test_colour_race();
+    test_effect_found();
     printf("ok (%d checks)\n", s_checks);
     return 0;
 }

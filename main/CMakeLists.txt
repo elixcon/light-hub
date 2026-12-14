@@ -21,6 +21,7 @@ idf_component_register(
         "thermal.c"
         "colorspace.c"
         "gradient.c"
+        "led_mix.c"
         "led_strip_out.c"
         "remote.c"
         "pchip.c"

@@ -427,6 +427,10 @@ static inline int zbc_cmd_channel(uint8_t kind)
  * y: 0.02. The format carries twelve bits, which is 12 of these, and a lamp
  * pulls a colour outside its gamut to the edge of it, which can be more. */
 #define ZBC_GRAD_TOLERANCE 1300
+/* An effect whose frame a colour command took the place of in the gate, before
+ * it went: sent again this long after. A frame that did go is confirmed well
+ * within it, and a second one changes nothing. */
+#define ZBC_GRAD_SEND_AGAIN_US 2000000LL
 
 typedef struct {
     uint16_t       short_addr;     /* 0 - never a lamp - marks a free slot */
@@ -439,9 +443,18 @@ typedef struct {
     uint8_t        reads_left;
     bool           delivered;      /* the frame carrying `want` reached the lamp */
     int64_t        read_due_us;    /* 0: no read waiting */
+    int64_t        send_due_us;    /* 0: no frame to send again (ZBC_GRAD_SEND_AGAIN_US) */
     uint32_t       stamp;          /* when it was last asked for, for eviction */
     zbc_gradient_t want;
     zbc_gradient_t reported;       /* while ZBC_GRAD_SHOWN */
+    /* An effect (gradient.h), asked for and read back beside the gradient but
+     * on its own terms, since a lamp may take one and not the other: a Hue
+     * bulb runs a candle and shows no gradient. Whichever of the two is
+     * pending goes in the frame of request `gen`, and one read answers both. */
+    uint8_t        fx_state;       /* ZBC_GRAD_*, NONE while none is asked for or seen */
+    uint8_t        fx_fixes_left;
+    uint8_t        fx_want, fx_want_speed;          /* zbc_effect_t, ZBC_EFFECT_NONE to end one */
+    uint8_t        fx_reported, fx_reported_speed;  /* while fx_state is ZBC_GRAD_SHOWN */
 } zbc_grad_t;
 
 typedef enum {
@@ -469,25 +482,32 @@ static void grad_free(zbc_grad_t *g)
     memset(g, 0, sizeof(*g));
 }
 
+/* How much a slot matters, by the more important of its two parts: a lamp that
+ * took none, then one already showing what it was sent, then one still
+ * waiting. */
+static uint8_t grad_rank(const zbc_grad_t *g)
+{
+    static const uint8_t rank[] = { [ZBC_GRAD_NONE] = 0, [ZBC_GRAD_NOT_TAKEN] = 1,
+                                    [ZBC_GRAD_SHOWN] = 2, [ZBC_GRAD_PENDING] = 3 };
+    const uint8_t a = rank[g->state & 3], b = rank[g->fx_state & 3];
+    return a > b ? a : b;
+}
+
 /* The endpoint's slot, or one for it: a free one, else the one that matters
- * least - a lamp that took none, then one already showing its gradient, then
- * one still waiting - and among equals the one asked for longest ago. */
+ * least, and among equals the one asked for longest ago. */
 static zbc_grad_t *grad_claim(uint16_t short_addr, uint8_t ep)
 {
     zbc_grad_t *g = grad_find(short_addr, ep);
     if (g) {
         return g;
     }
-    static const uint8_t rank[] = { [ZBC_GRAD_NONE] = 0, [ZBC_GRAD_NOT_TAKEN] = 1,
-                                    [ZBC_GRAD_SHOWN] = 2, [ZBC_GRAD_PENDING] = 3 };
     for (int i = 0; i < ZBC_GRAD_SLOTS; i++) {
         zbc_grad_t *c = &s_grad[i];
         if (c->short_addr == 0) {
             g = c;
             break;
         }
-        if (!g || rank[c->state] < rank[g->state] ||
-            (rank[c->state] == rank[g->state] && c->stamp < g->stamp)) {
+        if (!g || grad_rank(c) < grad_rank(g) || (grad_rank(c) == grad_rank(g) && c->stamp < g->stamp)) {
             g = c;
         }
     }
@@ -497,26 +517,71 @@ static zbc_grad_t *grad_claim(uint16_t short_addr, uint8_t ep)
     return g;
 }
 
+/* Whether either part waits for the lamp. */
+static bool grad_waiting(const zbc_grad_t *g)
+{
+    return g->state == ZBC_GRAD_PENDING || g->fx_state == ZBC_GRAD_PENDING;
+}
+
+/* Whether the slot says nothing any more, and so is the caller's to free. */
+static bool grad_empty(const zbc_grad_t *g)
+{
+    return g->state == ZBC_GRAD_NONE && g->fx_state == ZBC_GRAD_NONE;
+}
+
+/* A new request, gradient or effect: the frame that carries it carries the
+ * other part too while that waits. */
+static void grad_request(zbc_grad_t *g)
+{
+    g->gen          = ++s_grad_gen;
+    g->resends_left = ZBC_GRAD_RESENDS;
+    g->reads_left   = 0;
+    g->delivered    = false;
+    g->read_due_us  = 0;
+    g->send_due_us  = 0;
+    g->stamp        = ++s_grad_stamp;
+}
+
 /* A gradient was asked for. The caller sends it. */
 static void grad_begin(zbc_grad_t *g, const zbc_gradient_t *want, uint16_t transition_ds)
 {
+    grad_request(g);
     g->state         = ZBC_GRAD_PENDING;
-    g->gen           = ++s_grad_gen;
     g->transition_ds = transition_ds;
     g->fixes_left    = ZBC_GRAD_FIXES;
-    g->resends_left  = ZBC_GRAD_RESENDS;
-    g->reads_left    = 0;
-    g->delivered     = false;
-    g->read_due_us   = 0;
-    g->stamp         = ++s_grad_stamp;
     g->want          = *want;
+}
+
+/* An effect was asked for, or ZBC_EFFECT_NONE to end one. The caller sends it. */
+static void fx_begin(zbc_grad_t *g, uint8_t effect, uint8_t speed)
+{
+    grad_request(g);
+    if (g->state != ZBC_GRAD_PENDING) {
+        g->transition_ds = 0;            /* nothing in the frame fades */
+    }
+    g->fx_state      = ZBC_GRAD_PENDING;
+    g->fx_fixes_left = ZBC_GRAD_FIXES;
+    g->fx_want       = effect;
+    g->fx_want_speed = speed;
+}
+
+/* The body of the frame for request `gen`: what of the two is pending. 0 when
+ * the slot has moved on to a newer request, or nothing waits. */
+static size_t grad_command(const zbc_grad_t *g, uint16_t gen, uint8_t *out, size_t cap)
+{
+    if (g->gen != gen || !grad_waiting(g)) {
+        return 0;
+    }
+    return zbc_hue_command_encode(g->state == ZBC_GRAD_PENDING ? &g->want : NULL,
+                                  zbc_hue_fade_from_ds(g->transition_ds),
+                                  g->fx_state == ZBC_GRAD_PENDING ? g->fx_want : -1, g->fx_want_speed, out, cap);
 }
 
 /* The stack has finished with the frame carrying request `gen`: delivered, or
  * given up on. */
 static zbc_grad_do_t grad_confirmed(zbc_grad_t *g, uint16_t gen, bool delivered, int64_t now)
 {
-    if (g->state != ZBC_GRAD_PENDING || g->gen != gen) {
+    if (!grad_waiting(g) || g->gen != gen) {
         return ZBC_GRAD_DO_NOTHING;      /* an older request's frame */
     }
     if (!delivered) {
@@ -527,15 +592,20 @@ static zbc_grad_do_t grad_confirmed(zbc_grad_t *g, uint16_t gen, bool delivered,
         return ZBC_GRAD_DO_SEND;
     }
     g->delivered   = true;
+    g->send_due_us = 0;
     g->reads_left  = ZBC_GRAD_READS;
     g->read_due_us = now + (int64_t)g->transition_ds * 100000LL + ZBC_GRAD_READ_MARGIN_US;
     return ZBC_GRAD_DO_NOTHING;
 }
 
-/* Whether it is time to ask the lamp. */
+/* Whether it is time to ask the lamp, or to send a frame again. */
 static zbc_grad_do_t grad_tick(zbc_grad_t *g, int64_t now)
 {
-    if (g->state != ZBC_GRAD_PENDING || !g->read_due_us || g->read_due_us > now) {
+    if (g->send_due_us && g->send_due_us <= now) {
+        g->send_due_us = 0;
+        return grad_waiting(g) && !g->delivered ? ZBC_GRAD_DO_SEND : ZBC_GRAD_DO_NOTHING;
+    }
+    if (!grad_waiting(g) || !g->read_due_us || g->read_due_us > now) {
         return ZBC_GRAD_DO_NOTHING;
     }
     if (g->reads_left == 0) {
@@ -547,13 +617,26 @@ static zbc_grad_do_t grad_tick(zbc_grad_t *g, int64_t now)
     return ZBC_GRAD_DO_READ;
 }
 
-/* The lamp said what it is showing. `corrected` is set when that was not what
- * it was sent and it is being sent again. A slot left at ZBC_GRAD_NONE is the
- * caller's to free. */
-static zbc_grad_do_t grad_reported(zbc_grad_t *g, const zbc_hue_state_t *st, bool *corrected)
+/* A plain colour went to the lamp: it ends a gradient, and an effect takes it
+ * for its colour. The colour command took the place of a frame still waiting in
+ * the gate's colour channel, if there was one, so an effect not yet delivered
+ * is sent again a little later, after the colour. */
+static void grad_colour_sent(zbc_grad_t *g, int64_t now)
+{
+    if (g->state != ZBC_GRAD_NONE) {
+        g->state       = ZBC_GRAD_NONE;
+        g->fixes_left  = 0;
+    }
+    if (g->fx_state == ZBC_GRAD_PENDING && !g->delivered) {
+        g->send_due_us = now + ZBC_GRAD_SEND_AGAIN_US;
+    }
+}
+
+/* The gradient's part of a report. Sets `resend` when the lamp shows something
+ * else than it was sent and has a fix left. */
+static void grad_part_reported(zbc_grad_t *g, const zbc_hue_state_t *st, bool *resend)
 {
     const bool has = (st->flags & ZBC_HUE_F_COLORS) && st->gradient.n >= 2;
-    *corrected = false;
     if (g->state != ZBC_GRAD_PENDING) {
         /* Nothing is being waited for: this is the lamp's state as found, after
          * a restart or changed by something else. */
@@ -563,23 +646,17 @@ static zbc_grad_do_t grad_reported(zbc_grad_t *g, const zbc_hue_state_t *st, boo
         } else if (g->state == ZBC_GRAD_SHOWN) {
             g->state = ZBC_GRAD_NONE;
         }
-        return ZBC_GRAD_DO_NOTHING;
-    }
-    if (!g->delivered) {
-        return ZBC_GRAD_DO_NOTHING;      /* from before the frame got there */
+        return;
     }
     if (has && zbc_gradient_near(&g->want, &st->gradient, ZBC_GRAD_TOLERANCE)) {
-        g->reported    = st->gradient;
-        g->state       = ZBC_GRAD_SHOWN;
-        g->read_due_us = 0;
-        return ZBC_GRAD_DO_NOTHING;
+        g->reported = st->gradient;
+        g->state    = ZBC_GRAD_SHOWN;
+        return;
     }
     if (g->fixes_left) {
         g->fixes_left--;
-        g->delivered   = false;
-        g->read_due_us = 0;
-        *corrected     = true;
-        return ZBC_GRAD_DO_SEND;
+        *resend = true;
+        return;
     }
     /* It has been told three times. What it says is what it shows. */
     if (has) {
@@ -588,17 +665,68 @@ static zbc_grad_do_t grad_reported(zbc_grad_t *g, const zbc_hue_state_t *st, boo
     } else {
         g->state = ZBC_GRAD_NOT_TAKEN;
     }
+}
+
+/* The effect's part. A code that is no effect known here reads as none: it
+ * cannot be shown or asked for. Speed is not compared - a lamp may count it
+ * in coarser steps - and is taken as reported. */
+static void fx_part_reported(zbc_grad_t *g, const zbc_hue_state_t *st, bool *resend)
+{
+    const int     code  = (st->flags & ZBC_HUE_F_EFFECT) ? zbc_effect_from_code(st->effect) : ZBC_EFFECT_NONE;
+    const uint8_t got   = code < 0 ? ZBC_EFFECT_NONE : (uint8_t)code;
+    const uint8_t speed = (st->flags & ZBC_HUE_F_EFFECT_SPEED) ? st->effect_speed : g->fx_want_speed;
+    if (g->fx_state == ZBC_GRAD_PENDING && got != g->fx_want && g->fx_fixes_left) {
+        g->fx_fixes_left--;
+        *resend = true;
+        return;
+    }
+    if (g->fx_state == ZBC_GRAD_PENDING && got != g->fx_want && got == ZBC_EFFECT_NONE) {
+        g->fx_state = ZBC_GRAD_NOT_TAKEN;   /* told three times, and runs none */
+        return;
+    }
+    /* What it runs, as asked or found, or after three tries something else. */
+    if (got != ZBC_EFFECT_NONE) {
+        g->fx_reported       = got;
+        g->fx_reported_speed = speed;
+        g->fx_state          = ZBC_GRAD_SHOWN;
+    } else if (g->fx_state != ZBC_GRAD_NOT_TAKEN) {
+        g->fx_state = ZBC_GRAD_NONE;
+    }
+}
+
+/* The lamp said what it is showing. `corrected` is set when that was not what
+ * it was sent and it is being sent again. A slot left empty (grad_empty) is the
+ * caller's to free. */
+static zbc_grad_do_t grad_reported(zbc_grad_t *g, const zbc_hue_state_t *st, bool *corrected)
+{
+    *corrected = false;
+    if (grad_waiting(g) && !g->delivered) {
+        return ZBC_GRAD_DO_NOTHING;      /* from before the frame got there */
+    }
+    bool resend = false;
+    grad_part_reported(g, st, &resend);
+    fx_part_reported(g, st, &resend);
     g->read_due_us = 0;
+    if (resend) {
+        /* The other part, if it was right, is not pending and does not go again. */
+        g->delivered = false;
+        *corrected   = true;
+        return ZBC_GRAD_DO_SEND;
+    }
     return ZBC_GRAD_DO_NOTHING;
 }
 
-/* The earliest read waiting, 0 for none. */
+/* The earliest read or send waiting, 0 for none. */
 static int64_t grad_next_due(void)
 {
     int64_t due = 0;
     for (int i = 0; i < ZBC_GRAD_SLOTS; i++) {
-        if (s_grad[i].short_addr && s_grad[i].read_due_us && (!due || s_grad[i].read_due_us < due)) {
-            due = s_grad[i].read_due_us;
+        const zbc_grad_t *g = &s_grad[i];
+        if (g->short_addr && g->read_due_us && (!due || g->read_due_us < due)) {
+            due = g->read_due_us;
+        }
+        if (g->short_addr && g->send_due_us && (!due || g->send_due_us < due)) {
+            due = g->send_due_us;
         }
     }
     return due;
@@ -882,6 +1010,11 @@ static void simple_desc_result(const ezb_zdo_simple_desc_req_result_t *result, v
     if (is_sensor) {
         features = ZBC_FEAT_MOTION;
     }
+    /* Philips' state cluster carries an effect too, on any lamp: a Hue white
+     * ambiance bulb runs a candle. A lamp, so after the two overrides above. */
+    if (has_hue_state && (features & ZBC_FEAT_ONOFF)) {
+        features |= ZBC_FEAT_EFFECTS;
+    }
 
     if (has_ota) {
         zb_ota_note_client(saddr, desc->ep_id);
@@ -904,11 +1037,16 @@ static void simple_desc_result(const ezb_zdo_simple_desc_req_result_t *result, v
     bool     have_model = false, have_color = false;
     uint16_t recorded   = features;
     const bool have_known = device_db_get(ieee, &known);
+    /* A Light Node's lights are edited on the node: one can become another kind,
+     * or take another range of colour temperatures, and the node announces
+     * itself when it does (node_zb.c). So its colour is read again at every
+     * announce, and what its cluster list no longer has goes. */
+    const bool node = have_known && device_db_is_node(ieee);
     if (have_known) {
         have_model = known.model[0] != '\0';
         for (int i = 0; i < known.ep_count; i++) {
             if (known.eps[i].ep == desc->ep_id) {
-                have_color = known.eps[i].ct_min_mireds != ZBC_UNKNOWN;
+                have_color = known.eps[i].ct_min_mireds != ZBC_UNKNOWN && !node;
                 /* A colour-only lamp whose ColorCapabilities already said so keeps
                  * that answer: the provisional colour-temperature bit the cluster
                  * list implies is not put back on every announce. */
@@ -947,6 +1085,15 @@ static void simple_desc_result(const ezb_zdo_simple_desc_req_result_t *result, v
          * descriptor is the authority on what an endpoint is. The colour bits,
          * learned later and separately, are left alone. */
         device_db_clear_features(ieee, desc->ep_id, ZBC_FEAT_ONOFF);
+    }
+    if (node && is_light) {
+        uint16_t gone = 0;
+        gone |= (features & ZBC_FEAT_LEVEL) ? 0 : ZBC_FEAT_LEVEL;
+        gone |= (features & ZBC_FEAT_COLOR_TEMP) ? 0 : (ZBC_FEAT_COLOR_TEMP | ZBC_FEAT_ANY_COLOR);
+        gone |= has_hue_state ? 0 : (ZBC_FEAT_GRADIENT | ZBC_FEAT_EFFECTS);
+        if (gone) {
+            device_db_clear_features(ieee, desc->ep_id, gone);
+        }
     }
 
     /* Basic info lives on the first endpoint that has it; asking the one we are
@@ -1397,14 +1544,14 @@ static void read_light_state(uint16_t short_addr, uint8_t ep, uint16_t features)
     read_color_state(short_addr, ep, features);
 }
 
-/* What a lamp that may take a gradient is showing: Philips' state attribute,
- * which is manufacturer-specific. Asked when the lamp is interrogated, at the
- * first pass after a restart, and after a gradient is sent - never with the
- * settle reads, which no gradient moves. The answer is taken in at APS
- * (grad_note_aps). */
+/* What a lamp that may take a gradient or an effect is showing: Philips' state
+ * attribute, which is manufacturer-specific. Asked when the lamp is
+ * interrogated, at the first pass after a restart, and after a gradient or an
+ * effect is sent - never with the settle reads, which neither moves. The
+ * answer is taken in at APS (grad_note_aps). */
 static void read_gradient_state(uint16_t short_addr, uint8_t ep, uint16_t features)
 {
-    if (!(features & ZBC_FEAT_GRADIENT) || !reach_admits(short_addr, false)) {
+    if (!(features & (ZBC_FEAT_GRADIENT | ZBC_FEAT_EFFECTS)) || !reach_admits(short_addr, false)) {
         return;
     }
     uint16_t                attrs[] = { ZBC_HUE_ATTR_STATE };
@@ -3653,6 +3800,11 @@ static void handle_attribute(uint16_t src_addr, uint8_t src_ep, uint16_t cluster
             if (u16 != 0 && !(features & ZBC_FEAT_COLOR_TEMP)) {
                 device_db_clear_features(ieee, src_ep, ZBC_FEAT_COLOR_TEMP);
             }
+            /* A node's light can stop doing colour and keep colour temperature,
+             * a strip become tunable white: the answer is the authority there. */
+            if (u16 != 0 && device_db_is_node(ieee)) {
+                device_db_clear_features(ieee, src_ep, (uint16_t)(ZBC_FEAT_ANY_COLOR & ~features));
+            }
             ESP_LOGI(TAG, "Device 0x%04x ep %d colour capabilities 0x%04x", src_addr, src_ep, u16);
             return;
         }
@@ -5531,21 +5683,18 @@ static ezb_err_t send_cmd_now(uint16_t short_addr, uint8_t ep, const zbc_cmd_t *
     }
 
     case ZBC_CMD_GRADIENT: {
-        /* The colours are the endpoint's, in s_grad; the command says which
-         * request it is. One that has been replaced or withdrawn since it was
+        /* The colours and the effect are the endpoint's, in s_grad; the command
+         * says which request it is, and the frame carries what of the two is
+         * still pending. One that has been replaced or withdrawn since it was
          * queued has nothing to send. */
-        zbc_gradient_t want;
-        bool           have = false;
+        uint8_t body[ZBC_HUE_COMMAND_LEN_MAX];
+        size_t  len = 0;
         portENTER_CRITICAL(&s_grad_mux);
         const zbc_grad_t *g = grad_find(short_addr, ep);
-        if (g && g->gen == c->a && g->state == ZBC_GRAD_PENDING) {
-            want = g->want;
-            have = true;
+        if (g) {
+            len = grad_command(g, c->a, body, sizeof(body));
         }
         portEXIT_CRITICAL(&s_grad_mux);
-        uint8_t      body[ZBC_HUE_GRADIENT_LEN_MAX];
-        const size_t len = have ? zbc_hue_gradient_encode(&want, zbc_hue_fade_from_ds(c->transition_ds),
-                                                          body, sizeof(body)) : 0;
         if (len == 0) {
             return EZB_ERR_INV_ARG;
         }
@@ -5996,22 +6145,25 @@ static bool grad_note_aps(const ezb_apsde_data_ind_t *ind)
     }
 
     zbc_grad_do_t act = ZBC_GRAD_DO_NOTHING;
-    bool          corrected = false, changed = false;
+    bool          corrected = false, changed = false, refused = false, fx_refused = false;
     uint16_t      gen = 0, ds = 0;
-    uint8_t       state = ZBC_GRAD_NONE;
-    const bool    has = (st.flags & ZBC_HUE_F_COLORS) && st.gradient.n >= 2;
+    const int     code = (st.flags & ZBC_HUE_F_EFFECT) ? zbc_effect_from_code(st.effect) : ZBC_EFFECT_NONE;
+    const bool    has  = ((st.flags & ZBC_HUE_F_COLORS) && st.gradient.n >= 2) || code > ZBC_EFFECT_NONE;
     portENTER_CRITICAL(&s_grad_mux);
-    /* A lamp found showing a gradient nobody here asked for gets a slot; one
-     * showing none needs none. */
+    /* A lamp found showing a gradient or running an effect nobody here asked
+     * for gets a slot; one doing neither needs none. */
     zbc_grad_t *g = has ? grad_claim(addr, ep) : grad_find(addr, ep);
     if (g) {
-        const uint8_t before = g->state;
-        act   = grad_reported(g, &st, &corrected);
-        state = g->state;
-        gen   = g->gen;
-        ds    = g->transition_ds;
-        changed = state != before || state == ZBC_GRAD_SHOWN;
-        if (state == ZBC_GRAD_NONE) {
+        const zbc_grad_t before = *g;
+        act        = grad_reported(g, &st, &corrected);
+        gen        = g->gen;
+        ds         = g->transition_ds;
+        changed    = g->state != before.state || g->state == ZBC_GRAD_SHOWN || g->fx_state != before.fx_state ||
+                     (g->fx_state == ZBC_GRAD_SHOWN && (g->fx_reported != before.fx_reported ||
+                                                         g->fx_reported_speed != before.fx_reported_speed));
+        refused    = g->state == ZBC_GRAD_NOT_TAKEN && before.state != ZBC_GRAD_NOT_TAKEN;
+        fx_refused = g->fx_state == ZBC_GRAD_NOT_TAKEN && before.fx_state != ZBC_GRAD_NOT_TAKEN;
+        if (grad_empty(g)) {
             grad_free(g);
         }
     }
@@ -6019,12 +6171,16 @@ static bool grad_note_aps(const ezb_apsde_data_ind_t *ind)
 
     if (corrected) {
         s_radio.corrections++;
-        ESP_LOGW(TAG, "Device 0x%04x ep %d is not showing the gradient it was sent - sending it again", addr, ep);
+        ESP_LOGW(TAG, "Device 0x%04x ep %d is not showing what it was sent - sending it again", addr, ep);
     }
     if (act == ZBC_GRAD_DO_SEND) {
         grad_resend_locked(addr, ep, gen, ds);
-    } else if (state == ZBC_GRAD_NOT_TAKEN && changed) {
+    }
+    if (refused) {
         ESP_LOGW(TAG, "Device 0x%04x ep %d takes no gradient", addr, ep);
+    }
+    if (fx_refused) {
+        ESP_LOGW(TAG, "Device 0x%04x ep %d does not run that effect", addr, ep);
     }
     if (changed) {
         zbc_state_bump();
@@ -6041,21 +6197,28 @@ static void grad_work(void)
     for (int i = 0; i < ZBC_GRAD_SLOTS; i++) {
         uint16_t addr = 0;
         uint8_t  ep   = 0;
+        zbc_grad_do_t act = ZBC_GRAD_DO_NOTHING;
+        uint16_t      gen = 0, ds = 0;
         portENTER_CRITICAL(&s_grad_mux);
-        if (s_grad[i].short_addr && grad_tick(&s_grad[i], now) == ZBC_GRAD_DO_READ) {
+        if (s_grad[i].short_addr) {
+            act  = grad_tick(&s_grad[i], now);
             addr = s_grad[i].short_addr;
             ep   = s_grad[i].ep;
+            gen  = s_grad[i].gen;
+            ds   = s_grad[i].transition_ds;
         }
         portEXIT_CRITICAL(&s_grad_mux);
-        if (addr) {
+        if (act == ZBC_GRAD_DO_READ) {
             read_gradient_state(addr, ep, ZBC_FEAT_GRADIENT);
+        } else if (act == ZBC_GRAD_DO_SEND) {
+            grad_resend_locked(addr, ep, gen, ds);
         }
     }
     esp_zigbee_lock_release();
     grad_arm();
 }
 
-/* The endpoint shows one colour again: a plain colour command went to it. */
+/* The endpoint is gone: nothing of it is waited for or shown. */
 static void grad_clear(uint16_t short_addr, uint8_t ep)
 {
     bool had = false;
@@ -6063,6 +6226,27 @@ static void grad_clear(uint16_t short_addr, uint8_t ep)
     zbc_grad_t *g = grad_find(short_addr, ep);
     if (g) {
         grad_free(g);
+        had = true;
+    }
+    portEXIT_CRITICAL(&s_grad_mux);
+    if (had) {
+        zbc_state_bump();
+        grad_arm();
+    }
+}
+
+/* A plain colour command went to the endpoint: it shows one colour again, and
+ * an effect it runs goes on in that colour (grad_colour_sent). */
+static void grad_colour(uint16_t short_addr, uint8_t ep)
+{
+    bool had = false;
+    portENTER_CRITICAL(&s_grad_mux);
+    zbc_grad_t *g = grad_find(short_addr, ep);
+    if (g) {
+        grad_colour_sent(g, esp_timer_get_time());
+        if (grad_empty(g)) {
+            grad_free(g);
+        }
         had = true;
     }
     portEXIT_CRITICAL(&s_grad_mux);
@@ -6122,6 +6306,81 @@ bool zb_gradient_get(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zbc_gradient_
         }
         if (state) {
             *state = (zb_gradient_state_t)g->state;
+        }
+        have = true;
+    }
+    portEXIT_CRITICAL(&s_grad_mux);
+    return have;
+}
+
+uint32_t zb_effects_offered(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
+{
+    uint16_t short_addr, features;
+    if (lookup_endpoint(ieee, ep, &short_addr, &features) != ESP_OK || !(features & ZBC_FEAT_EFFECTS)) {
+        return 0;
+    }
+    return device_db_is_node(ieee) ? ZBC_EFFECTS_STRIP : ZBC_EFFECTS_HUE;
+}
+
+esp_err_t zb_set_effect(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, int effect, uint8_t speed)
+{
+    uint16_t short_addr, features;
+    ESP_RETURN_ON_ERROR(lookup_endpoint(ieee, ep, &short_addr, &features), TAG, "unknown endpoint");
+    if (effect < ZBC_EFFECT_NONE || effect >= ZBC_EFFECT_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!(features & ZBC_FEAT_EFFECTS) ||
+        (effect != ZBC_EFFECT_NONE && !(zb_effects_offered(ieee, ep) & ZBC_EFFECT_BIT(effect)))) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    portENTER_CRITICAL(&s_grad_mux);
+    zbc_grad_t *slot = grad_claim(short_addr, ep);
+    const zbc_grad_t was = *slot;
+    fx_begin(slot, (uint8_t)effect, speed);
+    const uint16_t gen = slot->gen;
+    portEXIT_CRITICAL(&s_grad_mux);
+
+    const zbc_cmd_t c   = { .kind = ZBC_CMD_GRADIENT, .a = gen };
+    esp_err_t       err = gate_send(short_addr, ep, &c, ZBC_CH_COLOR);
+    if (err != ESP_OK) {
+        /* Nothing went out and nothing will: the lamp keeps what it runs. */
+        portENTER_CRITICAL(&s_grad_mux);
+        slot = grad_find(short_addr, ep);
+        if (slot && slot->gen == gen) {
+            *slot = was;
+            if (grad_empty(slot)) {
+                grad_free(slot);
+            }
+        }
+        portEXIT_CRITICAL(&s_grad_mux);
+    }
+    zbc_state_bump();
+    ESP_LOGI(TAG, "Set effect %s at %u on 0x%04x ep %d (%s)", zbc_effect_name(effect), speed, short_addr, ep,
+             zb_err_name(err));
+    return err;
+}
+
+bool zb_effect_get(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t *effect, uint8_t *speed,
+                   zb_gradient_state_t *state)
+{
+    uint16_t short_addr;
+    if (!device_db_short_by_ieee(ieee, &short_addr)) {
+        return false;
+    }
+    bool have = false;
+    portENTER_CRITICAL(&s_grad_mux);
+    const zbc_grad_t *g = grad_find(short_addr, ep);
+    if (g && g->fx_state != ZBC_GRAD_NONE) {
+        const bool shown = g->fx_state == ZBC_GRAD_SHOWN;
+        if (effect) {
+            *effect = shown ? g->fx_reported : g->fx_want;
+        }
+        if (speed) {
+            *speed = shown ? g->fx_reported_speed : g->fx_want_speed;
+        }
+        if (state) {
+            *state = (zb_gradient_state_t)g->fx_state;
         }
         have = true;
     }
@@ -7877,7 +8136,7 @@ esp_err_t zb_set_color_temp(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16
     const zbc_cmd_t c = { .kind = ZBC_CMD_CT, .a = mireds, .transition_ds = transition_ds };
     esp_err_t       err = gate_send(short_addr, ep, &c, ZBC_CH_COLOR);
     if (err == ESP_OK) {
-        grad_clear(short_addr, ep);
+        grad_colour(short_addr, ep);
         /* The slot is the level command's too (ZBC_WANT_KEEP), and this call moves
          * its deadline to the end of *this* transition. A long colour transition -
          * Apple Home's Adaptive Lighting asks for half an hour - would push the
@@ -7927,7 +8186,7 @@ esp_err_t zb_set_color_hs(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t 
 
     esp_err_t err = gate_send(short_addr, ep, &c, ZBC_CH_COLOR);
     if (err == ESP_OK) {
-        grad_clear(short_addr, ep);
+        grad_colour(short_addr, ep);
         schedule_settle_read_ex(short_addr, ep, features, transition_ds, ZBC_WANT_KEEP, 0, &c);
     }
 
@@ -7963,7 +8222,7 @@ esp_err_t zb_set_color_xy(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t
 
     esp_err_t err = gate_send(short_addr, ep, &c, ZBC_CH_COLOR);
     if (err == ESP_OK) {
-        grad_clear(short_addr, ep);
+        grad_colour(short_addr, ep);
         /* The full feature mask, as zb_set_color_hs and zb_set_color_temp use -
          * not the reduced one the level and on/off paths pass. The point of this
          * read is to see the colour land. And ZBC_WANT_KEEP, because a curve

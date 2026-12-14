@@ -70,14 +70,30 @@ typedef enum {
 } zbc_strip_order_t;
 
 #define ZBC_STRIP_F_RGBW      0x01    /* four bytes a pixel, the white LED last */
-#define ZBC_STRIP_F_REVERSED  0x02    /* the gradient's first colour at the far end */
-#define ZBC_STRIP_F_KNOWN     0x03
+#define ZBC_STRIP_F_REVERSED  0x02    /* the gradient the other way: from the far end, or round a ring */
+/* A ring: the strip's two ends meet. LOOP goes round it once, first colour to
+ * last and back to the first, so there is no seam where the ends meet. MIRROR
+ * goes from the first colour to the last on both sides of the ring at once,
+ * the last opposite the first. Neither is a straight strip, end to end. */
+#define ZBC_STRIP_F_LOOP      0x04
+#define ZBC_STRIP_F_MIRROR    0x08
+#define ZBC_STRIP_F_KNOWN     0x0F
 
 #define ZBC_STRIP_PIXELS_DEFAULT 30
 #define ZBC_STRIP_PIXELS_MAX     300  /* 9 ms a frame, which is one fade tick */
-/* The colour temperatures a strip is given: its LEDs mix any of them. */
-#define ZBC_STRIP_COLD_K  6500
-#define ZBC_STRIP_WARM_K  2000
+
+/* The pixel a ring's first colour sits at, of `pixels`, from where it is
+ * stored (light_db.h `strip_turn`, 256ths of the way round), and the turn
+ * that puts it at a pixel. Exact both ways for any ring of fewer than 256. */
+static inline uint16_t zbc_strip_first_led(uint8_t turn, uint16_t pixels)
+{
+    return pixels ? (uint16_t)((((uint32_t)turn * pixels + 128) / 256) % pixels) : 0;
+}
+
+static inline uint8_t zbc_strip_turn_of(uint16_t led, uint16_t pixels)
+{
+    return pixels ? (uint8_t)((((uint32_t)led * 256 + pixels / 2) / pixels) & 0xFF) : 0;
+}
 
 /* Fritsch-Carlson monotone cubic through (xs, ys), evaluated at t; xs strictly
  * ascending, n >= 2. In curve_db.c (region `pchip`), and the one interpolation

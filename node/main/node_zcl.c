@@ -75,14 +75,20 @@ bool node_zcl_decode(uint16_t cluster_id, uint8_t cmd_id, const uint8_t *payload
 
     case NODE_ZCL_CLUSTER_HUE: {
         /* Philips' command 0: the fields its flags name. Of those, a strip acts
-         * on the gradient's colours, or else on a plain colour, and on the fade
-         * time; a frame with neither is not for it. */
+         * on the gradient's colours, or else on a plain colour, on the fade time
+         * and on an effect; a frame with none of them is not for it. */
         zbc_hue_state_t st;
         if (cmd_id != ZBC_HUE_CMD_STATE || !zbc_hue_state_decode(payload, len, &st)) {
             return false;
         }
         if (st.flags & ZBC_HUE_F_FADE) {
             out->transition_ds = st.fade;
+        }
+        if (st.flags & ZBC_HUE_F_EFFECT) {
+            const int e     = zbc_effect_from_code(st.effect);
+            out->has_effect = true;
+            out->effect     = e < 0 ? NODE_ZCL_EFFECT_UNKNOWN : (uint8_t)e;
+            out->speed      = (st.flags & ZBC_HUE_F_EFFECT_SPEED) ? st.effect_speed : ZBC_EFFECT_SPEED_DEFAULT;
         }
         if ((st.flags & ZBC_HUE_F_COLORS) && st.gradient.n >= 2) {
             out->kind     = NODE_ZCL_GRADIENT;
@@ -99,6 +105,10 @@ bool node_zcl_decode(uint16_t cluster_id, uint8_t cmd_id, const uint8_t *payload
             out->kind = NODE_ZCL_XY;
             out->x    = st.x;
             out->y    = st.y;
+            return true;
+        }
+        if (out->has_effect) {
+            out->kind = NODE_ZCL_EFFECT;
             return true;
         }
         return false;
@@ -143,10 +153,16 @@ size_t node_zcl_state_rsp(uint8_t tsn, const zbc_hue_state_t *st, uint8_t *out, 
     return at;
 }
 
-zbc_hue_state_t node_zcl_strip_state(bool on, uint8_t level, const zbc_gradient_t *gradient)
+zbc_hue_state_t node_zcl_strip_state(bool on, uint8_t level, const zbc_gradient_t *gradient, uint8_t effect,
+                                     uint8_t speed)
 {
     zbc_hue_state_t st = { .flags = ZBC_HUE_F_ON | ZBC_HUE_F_BRIGHTNESS, .on = on,
                            .brightness = level < 1 ? 1 : (level > 254 ? 254 : level) };
+    if (effect != ZBC_EFFECT_NONE && zbc_effect_name(effect)) {
+        st.flags       |= ZBC_HUE_F_EFFECT | ZBC_HUE_F_EFFECT_SPEED;
+        st.effect       = zbc_effect_code(effect);
+        st.effect_speed = speed;
+    }
     if (gradient && gradient->n >= 2 && zbc_gradient_valid(gradient)) {
         st.flags   |= ZBC_HUE_F_COLORS;
         st.gradient = *gradient;

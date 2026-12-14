@@ -140,9 +140,9 @@ small drop-in subsets of `esp_http_server` and `espressif/mdns` so the updater f
   quiesced right after `esp_matter::start()` and brought up only on demand during BLE commissioning,
   then torn down before local Thread SRP resolution and CASE.
 - Leaf modules have no ESP-IDF dependencies and compile whole in host tests: `remote.c`,
-  `matter_switch.c`, `matter_ota_file.c`, `colorspace.c`, `gradient.c`, `sun.c`, `tz.c`, `ntc.c`,
-  `zb_ota_file.c`, `light_math.h`, `frame_dup.h`, `btn_gesture.h`, `node_proto.h`, and in `node/main` `node_mode.c`,
-  `node_fallback.c`, `node_zcl.c`. Keep them that way.
+  `matter_switch.c`, `matter_ota_file.c`, `colorspace.c`, `gradient.c`, `led_mix.c`, `sun.c`, `tz.c`, `ntc.c`,
+  `zb_ota_file.c`, `light_math.h`, `frame_dup.h`, `btn_gesture.h`, `node_proto.h`, and in `node/main`
+  `node_mode.c`, `node_fallback.c`, `node_zcl.c`. Keep them that way.
 - `main/CMakeLists.txt` links several `-Wl,--wrap=` hooks: the 802.15.4 driver (`radio_ed.c`
   restarts energy scans the driver abandons, `radio_coex.c` counts frames and adjusts send
   priority), `ChipDnssdResolve` (`matter_srp.cpp` resolves local Thread `_matter._tcp` nodes from
@@ -160,7 +160,7 @@ small drop-in subsets of `esp_http_server` and `espressif/mdns` so the updater f
 `node/` is a project of its own, because `CONFIG_ZB_ZED` selects another Zigbee library at compile
 time. It builds against the same `partitions.csv` with the same updater, and compiles what it shares
 from `main/` by path, so keep those files free of rules, rooms and Matter: `local_lights.c`,
-`led_strip_out.c`, `gradient.c`, `colorspace.c`, `light_db.c`, `button_db.c`, `btn_gesture.c`, `http_util.c`, `http_wired.c`, `ota.c`, `wifi_manager.c`.
+`led_strip_out.c`, `gradient.c`, `colorspace.c`, `led_mix.c`, `light_db.c`, `button_db.c`, `btn_gesture.c`, `http_util.c`, `http_wired.c`, `ota.c`, `wifi_manager.c`.
 `node_state_rev.c` replaces `state_rev.c`, so a change wakes the attribute sync.
 
 - To the hub it is an ordinary lamp per light, with its receiver on. A light's endpoint is its
@@ -235,7 +235,7 @@ endpoint arrives as key `0` on its own Matter endpoint), and `web/src/lib/remote
 layouts. Each entry must follow the frames/events the device actually sends or its specification /
 zigbee2mqtt converter.
 
-### Gradients
+### Gradients and effects
 
 A gradient is one to five CIE xy colours along a strip (`gradient.h`); one is a plain colour. Three
 lights take one, and `lighting_set_gradient` routes to each:
@@ -251,10 +251,36 @@ lights take one, and `lighting_set_gradient` routes to each:
 - A Light Node's strip, which lists `0xFC03` and takes the same command, so the hub has no code for
   it. The node answers the state read with a frame of its own (`node_zcl_state_rsp`).
 
+An effect (`zbc_effect_t`, numbered for good: a button rule stores the number) runs by itself over
+the light's colours and level. Philips' codes ride in the same command 0, an effect byte and a speed
+(0 slowest); Aurora is ours (`0x80`) and goes only to our strips. `lighting_set_effect` routes as a
+gradient does: a wired strip runs it in `local_lights.c` (region `effects`: integer frames every
+20 ms, randomness a stateless hash of pixel and time), a node's strip or a Hue lamp gets
+`zb_set_effect`. `ZBC_FEAT_EFFECTS` is a light endpoint listing `0xFC03`; a node offers
+`ZBC_EFFECTS_STRIP`, any other lamp `ZBC_EFFECTS_HUE`, and the lamp's report decides. The read-back
+slot (`zbc_grad_t`, region `grad-check`) has a gradient part and an effect part with a state each,
+since a lamp may take one and refuse the other. One frame carries whatever is pending, because the
+gate's colour channel keeps only the latest command; a colour command that pushes out a queued
+effect frame has it sent again (`send_due_us`). Matter has no effects.
+
+An RGBW strip mixes through `led_mix.c`: the four LEDs' XYZ (datasheet typicals, the white LED on
+the Planckian locus at its kelvin), each colour solved for and then given as much white as it
+allows, never `min(r, g, b)`. Three gains per strip (`strip_gain`, set by eye against
+`local_light_compare`) scale the red, green and blue columns. The floats run only when a colour
+changes, at 61 anchors (`STRIP_STEPS` 60, the lcm of 1-5, so every stop of every layout falls on
+one); frames are integer. Layouts are line, loop and mirrored (`ZBC_STRIP_F_LOOP`/`_MIRROR`), with
+the first colour at `strip_turn`, in 256ths of the ring. A strip's range is `cold_k`/`warm_k` and
+its white LED's kelvin `neutral_k`. `zbc_light_t` has no reserved bytes left: the next field needs
+`LIGHT_BLOB_VERSION` bumped, which today discards the table. The hub re-reads a node's colour
+capabilities and range at every announce (`simple_desc_result`, nodes only), and the node's
+endpoint digest covers the range, so a change on the node reaches the hub at its next start.
+
 While a light shows a gradient, colour sent by policy (curves, Adaptive Lighting, Warm while off) is
-refused quietly (`gradient_holds`, `LIGHTING_ERR_GRADIENT`); a colour set by hand ends it. None of
-this has run on hardware: `test_gradient`, `test_huegrad`, `test_strip` and `test_nodezcl` stand in
-for the lamp, the strip and the node. The Philips format is from Bifrost and zigbee2mqtt.
+refused quietly (`gradient_holds`, `LIGHTING_ERR_GRADIENT`); a colour set by hand ends it. During an
+effect policy colour goes through and becomes the effect's colour. None of this has run on
+hardware: `test_gradient`, `test_huegrad`, `test_strip`, `test_ledmix`, `test_effects` and
+`test_nodezcl` stand in for the lamp, the strip and the node. The Philips format is from Bifrost
+and zigbee2mqtt.
 
 ### Wired-light PWM
 

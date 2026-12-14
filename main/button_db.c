@@ -10,6 +10,7 @@
 #include "nvs_flash.h"
 
 #include "button_db.h"
+#include "gradient.h"
 #include "state_rev.h"
 #include "remote.h"
 
@@ -769,7 +770,9 @@ static bool valid_button(const zbc_button_t *in)
             if (rule->cond >= ZBC_COND_COUNT || rule->action >= ZBC_ACT_COUNT) {
                 return false;
             }
-            if (rule->cond_arg > 100 || rule->action_arg > 100) {
+            if (rule->cond_arg > 100 ||
+                (rule->action == ZBC_ACT_EFFECT ? zbc_act_effect_of(rule->action_arg) >= ZBC_EFFECT_COUNT
+                                                : rule->action_arg > 100)) {
                 return false;
             }
             /* A step of zero would hold the light still however long you press. */

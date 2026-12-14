@@ -26,6 +26,7 @@
 
 #include "colorspace.h"
 #include "gradient.h"
+#include "led_mix.h"
 #include "light_math.h"
 #include "pchip.inc"
 #include "cwww.inc"
@@ -261,18 +262,46 @@ static void test_wire(void)
     EXPECT((WS_T0H + WS_T0L) * 100 >= 1150 && (WS_T1H + WS_T1L) * 100 <= 1350, "a bit is about 1.25 us");
 }
 
-/* Renders, sends, and hands back the simulated strip. */
-static void show(sim_t *s, const strip_colors_t *from, const strip_colors_t *to, uint32_t mix, uint32_t duty,
-                 int pixels, uint8_t order, uint8_t flags)
+/* An RGB strip's colours, sRGB's (colorspace.h), and an RGBW strip's with a
+ * 2700 K white LED at the model's own figures (led_mix.h). */
+static strip_model_t s_rgb, s_rgbw;
+
+static void rgb_grad(const zbc_gradient_t *g, strip_colors_t *c)
 {
-    static uint8_t buf[ZBC_STRIP_PIXELS_MAX * 4];
-    const size_t   len = strip_bytes((uint16_t)pixels, flags);
-    memset(buf, 0xA5, sizeof(buf));
-    strip_render(from, to, mix, duty, (uint16_t)pixels, order, flags, buf);
+    strip_colors_gradient(&s_rgb, g, false, c);
+}
+
+static void xyc(float x, float y, strip_colors_t *c)
+{
+    strip_colors_xy(&s_rgb, x, y, c);
+}
+
+/* Sends a frame and hands back the simulated strip. */
+static void send(sim_t *s, uint8_t *buf, int pixels, uint8_t flags)
+{
+    const size_t len = strip_bytes((uint16_t)pixels, flags);
     sim_init(s, (flags & ZBC_STRIP_F_RGBW) ? &SK6812 : &WS2812B, pixels, (int)strip_bpp(flags));
     drive(s, buf, len, WHOLE, 1);
     EXPECT(s->bad_pulses == 0 && s->latches == 1, "a rendered frame reaches the strip whole");
     EXPECT(buf[len] == 0xA5, "the render wrote past its frame");
+}
+
+/* Renders round a ring whose first colour is at pixel `first`, sends, and
+ * hands back the simulated strip. */
+static void show_ring(sim_t *s, const strip_colors_t *from, const strip_colors_t *to, uint32_t mix, uint32_t duty,
+                      int pixels, int first, uint8_t order, uint8_t flags)
+{
+    static uint8_t     buf[ZBC_STRIP_PIXELS_MAX * 4 + 1];
+    const strip_geom_t g = { .pixels = (uint16_t)pixels, .first = (uint16_t)first, .order = order, .flags = flags };
+    memset(buf, 0xA5, sizeof(buf));
+    strip_render(from, to, mix, duty, &g, buf);
+    send(s, buf, pixels, flags);
+}
+
+static void show(sim_t *s, const strip_colors_t *from, const strip_colors_t *to, uint32_t mix, uint32_t duty,
+                 int pixels, uint8_t order, uint8_t flags)
+{
+    show_ring(s, from, to, mix, duty, pixels, 0, order, flags);
 }
 
 /* Pixel i's red, green, blue (and white) as the LEDs get them, by the order
@@ -291,7 +320,7 @@ static void test_gradient(void)
 {
     const zbc_gradient_t g = rgb_stops();
     strip_colors_t       c;
-    strip_colors_gradient(&g, &c);
+    rgb_grad(&g, &c);
     sim_t s;
     int   px[4];
 
@@ -358,14 +387,14 @@ static void test_gradient(void)
             m.x[i] = (uint16_t)(x * 65536.0f);
             m.y[i] = (uint16_t)(y * 65536.0f);
         }
-        strip_colors_gradient(&m, &c);
-        const int pixels = 12 * 5 + 1;      /* every stop on a pixel, for any count */
+        rgb_grad(&m, &c);
+        const int pixels = 60 + 1;          /* every stop on a pixel, for any count */
         show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, pixels, ZBC_STRIP_RGB, 0);
         for (int i = 0; i < n; i++) {
             strip_colors_t one;
             sim_t          t;
             int            want[4];
-            strip_colors_xy(m.x[i] / 65536.0f, m.y[i] / 65536.0f, &one);
+            xyc(m.x[i] / 65536.0f, m.y[i] / 65536.0f, &one);
             show(&t, NULL, &one, STRIP_MIX_ONE, STRIP_DUTY_ONE, 1, ZBC_STRIP_RGB, 0);
             pixel(&t, 0, ZBC_STRIP_RGB, want);
             pixel(&s, i * (pixels - 1) / (n - 1), ZBC_STRIP_RGB, px);
@@ -376,13 +405,13 @@ static void test_gradient(void)
 
     /* One colour is the same on every pixel, and a strip of one shows the middle. */
     const zbc_gradient_t one = { .n = 1, .x = { g.x[1] }, .y = { g.y[1] } };
-    strip_colors_gradient(&one, &c);
+    rgb_grad(&one, &c);
     show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, 60, ZBC_STRIP_GRB, 0);
     for (int i = 0; i < 60; i++) {
         pixel(&s, i, ZBC_STRIP_GRB, px);
         EXPECT(px[1] == 255 && px[0] <= 2 && px[2] <= 2, "one colour: pixel %d is not green", i);
     }
-    strip_colors_gradient(&g, &c);
+    rgb_grad(&g, &c);
     show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, 1, ZBC_STRIP_GRB, 0);
     pixel(&s, 0, ZBC_STRIP_GRB, px);
     EXPECT(px[1] == 255, "a strip of one pixel shows the middle of the gradient");
@@ -400,7 +429,7 @@ static void test_dimming(void)
 {
     const zbc_gradient_t g = rgb_stops();
     strip_colors_t       c;
-    strip_colors_gradient(&g, &c);
+    rgb_grad(&g, &c);
     sim_t s;
     int   px[4];
 
@@ -447,38 +476,205 @@ static void test_rgbw(void)
     int            px[4];
     strip_colors_t c;
     const uint8_t  f = ZBC_STRIP_F_RGBW;
+    float          x, y;
 
-    strip_colors_xy(0.3127f, 0.3290f, &c);       /* D65 */
+    /* The white LED's own colour is the white LED alone. */
+    zbc_kelvin_to_xy(2700, &x, &y);
+    strip_colors_xy(&s_rgbw, x, y, &c);
     show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, 12, ZBC_STRIP_GRB, f);
     EXPECT(s.bpp == 4, "an RGBW pixel is four bytes");
     for (int i = 0; i < 12; i++) {
         pixel(&s, i, ZBC_STRIP_GRB, px);
-        EXPECT(px[3] >= 250 && px[0] <= 5 && px[1] <= 5 && px[2] <= 5, "white is the white LED, not %d %d %d + %d",
+        EXPECT(px[3] == 255 && px[0] == 0 && px[1] == 0 && px[2] == 0, "2700 K on a 2700 K strip is %d %d %d + %d",
                px[0], px[1], px[2], px[3]);
     }
-    strip_colors_xy(0.64f, 0.33f, &c);
+    /* Cooler: the white LED at full, with green and blue to cool it. */
+    zbc_kelvin_to_xy(4000, &x, &y);
+    strip_colors_xy(&s_rgbw, x, y, &c);
     show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, 12, ZBC_STRIP_GRB, f);
     pixel(&s, 0, ZBC_STRIP_GRB, px);
-    EXPECT(px[0] == 255 && px[3] <= 2, "red leaves the white LED dark: %d + %d", px[0], px[3]);
-    /* A pastel: the white in it on the white LED, the rest on the colour. */
-    float x, y;
-    zbc_hs_to_xy(0, 30, &x, &y);
-    strip_colors_xy(x, y, &c);
+    EXPECT(px[3] == 255 && px[0] == 0 && px[1] > 40 && px[2] > 20 && px[2] < px[1], "4000 K is %d %d %d + %d", px[0],
+           px[1], px[2], px[3]);
+    /* Warmer: red at full, some green, a little of the white. */
+    zbc_kelvin_to_xy(1800, &x, &y);
+    strip_colors_xy(&s_rgbw, x, y, &c);
     show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, 12, ZBC_STRIP_GRB, f);
     pixel(&s, 0, ZBC_STRIP_GRB, px);
-    EXPECT(px[3] > 80 && px[0] > 80 && px[1] <= 3 && px[2] <= 3, "a pale red is white and red: %d %d %d + %d",
-           px[0], px[1], px[2], px[3]);
-    EXPECT(px[0] + px[3] == 255, "which together are the red an RGB strip would get: %d + %d", px[0], px[3]);
-    /* 2700 K: warm white is white and amber. */
+    EXPECT(px[0] == 255 && px[1] > 40 && px[2] == 0 && px[3] > 0 && px[3] < 30, "1800 K is %d %d %d + %d", px[0],
+           px[1], px[2], px[3]);
+    /* Saturated red leaves the white LED dark. */
+    strip_colors_xy(&s_rgbw, 0.69f, 0.31f, &c);
+    show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, 12, ZBC_STRIP_GRB, f);
+    pixel(&s, 0, ZBC_STRIP_GRB, px);
+    EXPECT(px[0] == 255 && px[3] == 0, "red leaves the white LED dark: %d + %d", px[0], px[3]);
+    /* Between the white LED's colour and red: the two of them, nothing else. */
+    float wx, wy;
+    zbc_kelvin_to_xy(2700, &wx, &wy);
+    strip_colors_xy(&s_rgbw, wx + (0.69f - wx) * 0.3f, wy + (0.31f - wy) * 0.3f, &c);
+    show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, 12, ZBC_STRIP_GRB, f);
+    pixel(&s, 0, ZBC_STRIP_GRB, px);
+    EXPECT(px[3] > 40 && px[0] > 40 && px[1] == 0 && px[2] == 0, "a reddened white is %d %d %d + %d", px[0], px[1],
+           px[2], px[3]);
+    /* The dimmest level keeps one count, on the white LED of a white. */
     zbc_kelvin_to_xy(2700, &x, &y);
-    strip_colors_xy(x, y, &c);
-    show(&s, NULL, &c, STRIP_MIX_ONE, STRIP_DUTY_ONE, 12, ZBC_STRIP_GRB, f);
+    strip_colors_xy(&s_rgbw, x, y, &c);
+    show(&s, NULL, &c, STRIP_MIX_ONE, duty_of(1), 12, ZBC_STRIP_GRB, f);
     pixel(&s, 0, ZBC_STRIP_GRB, px);
-    EXPECT(px[3] > 20 && px[0] > px[1] && px[2] == 0, "2700 K is %d %d %d + %d", px[0], px[1], px[2], px[3]);
+    EXPECT(px[3] == 1 && px[0] == 0 && px[1] == 0 && px[2] == 0, "the dimmest white is %d %d %d + %d", px[0], px[1],
+           px[2], px[3]);
     show(&s, NULL, &c, STRIP_MIX_ONE, 0, 12, ZBC_STRIP_GRB, f);
     for (size_t i = 0; i < 48; i++) {
         EXPECT(s.shown[i] == 0, "off: RGBW byte %zu is %d", i, s.shown[i]);
     }
+}
+
+/* Three colours, far apart, for a ring. */
+static zbc_gradient_t ring_stops(void)
+{
+    zbc_gradient_t g = { .n = 3 };
+    const int hue[3] = { 0, 120, 240 };
+    for (int i = 0; i < 3; i++) {
+        float x, y;
+        zbc_hs_to_xy(hue[i], 100, &x, &y);
+        g.x[i] = (uint16_t)(x * 65536.0f);
+        g.y[i] = (uint16_t)(y * 65536.0f);
+    }
+    return g;
+}
+
+static int pixel_step(const sim_t *s, int a, int b)
+{
+    int p[4], q[4], d = 0;
+    pixel(s, a, ZBC_STRIP_RGB, p);
+    pixel(s, b, ZBC_STRIP_RGB, q);
+    for (int k = 0; k < 4; k++) {
+        d += abs(p[k] - q[k]);
+    }
+    return d;
+}
+
+static bool same_pixel(const sim_t *s, int a, const sim_t *t, int b)
+{
+    int p[4], q[4];
+    pixel(s, a, ZBC_STRIP_RGB, p);
+    pixel(t, b, ZBC_STRIP_RGB, q);
+    return memcmp(p, q, sizeof(p)) == 0;
+}
+
+static void test_ring(void)
+{
+    const zbc_gradient_t g = ring_stops();
+    strip_colors_t       loop, line, stop;
+    strip_colors_gradient(&s_rgb, &g, true, &loop);
+    strip_colors_gradient(&s_rgb, &g, false, &line);
+    sim_t s, t;
+    const uint8_t L = ZBC_STRIP_F_LOOP, M = ZBC_STRIP_F_MIRROR, R = ZBC_STRIP_F_REVERSED;
+
+    /* Round a ring: each colour on its pixel, a third of the way round from the
+     * last, and no seam where the ends meet. */
+    for (int n = 3; n <= 60; n += 3) {
+        show_ring(&s, NULL, &loop, STRIP_MIX_ONE, STRIP_DUTY_ONE, n, 0, ZBC_STRIP_RGB, L);
+        for (int k = 0; k < 3; k++) {
+            float x, y;
+            zbc_gradient_at(&(zbc_gradient_t){ .n = 1, .x = { g.x[k] }, .y = { g.y[k] } }, 0, &x, &y);
+            xyc(x, y, &stop);
+            show(&t, NULL, &stop, STRIP_MIX_ONE, STRIP_DUTY_ONE, 1, ZBC_STRIP_RGB, 0);
+            EXPECT(same_pixel(&s, k * n / 3, &t, 0), "a ring of %d: colour %d is not on pixel %d", n, k, k * n / 3);
+        }
+        int most = 0;
+        for (int i = 0; i + 1 < n; i++) {
+            const int d = pixel_step(&s, i, i + 1);
+            most = d > most ? d : most;
+        }
+        EXPECT(pixel_step(&s, n - 1, 0) <= most + 2, "a ring of %d: the ends differ by %d, neighbours by at most %d",
+               n, pixel_step(&s, n - 1, 0), most);
+    }
+
+    /* The first colour where it is put, and the ring turned with it. */
+    sim_t r;
+    show_ring(&r, NULL, &loop, STRIP_MIX_ONE, STRIP_DUTY_ONE, 24, 0, ZBC_STRIP_RGB, L);
+    for (int first = 0; first < 24; first += 5) {
+        show_ring(&s, NULL, &loop, STRIP_MIX_ONE, STRIP_DUTY_ONE, 24, first, ZBC_STRIP_RGB, L);
+        for (int i = 0; i < 24; i++) {
+            EXPECT(same_pixel(&s, (i + first) % 24, &r, i), "first at %d: pixel %d is not the ring turned", first,
+                   (i + first) % 24);
+        }
+        /* Reversed, the other way round from the same pixel. */
+        show_ring(&t, NULL, &loop, STRIP_MIX_ONE, STRIP_DUTY_ONE, 24, first, ZBC_STRIP_RGB, L | R);
+        for (int i = 0; i < 24; i++) {
+            EXPECT(same_pixel(&t, (first + 24 - i) % 24, &r, i), "first at %d, reversed: pixel %d", first,
+                   (first + 24 - i) % 24);
+        }
+    }
+
+    /* Mirrored: first to last on both sides at once, the same either way from
+     * the first pixel, the last colour opposite it. */
+    for (int n = 2; n <= 61; n += 7) {
+        for (int first = 0; first < n; first += 3) {
+            show_ring(&s, NULL, &line, STRIP_MIX_ONE, STRIP_DUTY_ONE, n, first, ZBC_STRIP_RGB, M);
+            for (int k = 1; k < n / 2; k++) {
+                EXPECT(same_pixel(&s, (first + k) % n, &s, (first + n - k) % n),
+                       "mirrored, %d pixels from %d: %d along is not %d back", n, first, k, k);
+            }
+            show(&t, NULL, &line, STRIP_MIX_ONE, STRIP_DUTY_ONE, 2, ZBC_STRIP_RGB, 0);   /* first and last */
+            EXPECT(same_pixel(&s, first, &t, 0), "mirrored, %d pixels: the first colour is not at %d", n, first);
+            if (n % 2 == 0) {
+                EXPECT(same_pixel(&s, (first + n / 2) % n, &t, 1), "mirrored, %d pixels: the last colour is not "
+                       "opposite %d", n, first);
+            }
+            /* Reversed changes nothing that is the same both ways. */
+            show_ring(&r, NULL, &line, STRIP_MIX_ONE, STRIP_DUTY_ONE, n, first, ZBC_STRIP_RGB, M | R);
+            EXPECT(memcmp(r.shown, s.shown, (size_t)n * 3) == 0, "mirrored, %d pixels: reversed differs", n);
+        }
+    }
+
+    /* A strip's layout ignores the first pixel: it runs end to end. */
+    show_ring(&s, NULL, &line, STRIP_MIX_ONE, STRIP_DUTY_ONE, 31, 9, ZBC_STRIP_RGB, 0);
+    show_ring(&t, NULL, &line, STRIP_MIX_ONE, STRIP_DUTY_ONE, 31, 0, ZBC_STRIP_RGB, 0);
+    EXPECT(memcmp(s.shown, t.shown, 31 * 3) == 0, "a strip moved with its first pixel");
+
+    /* Where the first colour is stored, in 256ths of the ring, is exact for
+     * any ring of fewer than 256. */
+    for (int n = 1; n < 256; n++) {
+        for (int led = 0; led < n; led++) {
+            const uint8_t turn = zbc_strip_turn_of((uint16_t)led, (uint16_t)n);
+            EXPECT(zbc_strip_first_led(turn, (uint16_t)n) == led, "a ring of %d: LED %d comes back as %d", n, led,
+                   zbc_strip_first_led(turn, (uint16_t)n));
+        }
+    }
+    EXPECT(zbc_strip_first_led(128, 300) == 150 && zbc_strip_first_led(255, 300) == 299, "a ring of 300");
+}
+
+static void test_compare(void)
+{
+    uint8_t      w[4], c[4];
+    static uint8_t buf[ZBC_STRIP_PIXELS_MAX * 4 + 1];
+    strip_compare_bytes(&s_rgbw.led, w, c);
+    /* The model's own figures: the white LED a little over half, and its match
+     * with red at full. */
+    EXPECT(w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] >= 140 && w[3] <= 150, "the white half is %d %d %d + %d", w[0],
+           w[1], w[2], w[3]);
+    EXPECT(c[0] == 255 && c[1] > 100 && c[1] < 140 && c[2] > 5 && c[2] < 25 && c[3] == 0, "the RGB half is %d %d %d + "
+           "%d", c[0], c[1], c[2], c[3]);
+    const strip_geom_t g = { .pixels = 24, .order = ZBC_STRIP_GRB, .flags = ZBC_STRIP_F_RGBW | ZBC_STRIP_F_LOOP };
+    memset(buf, 0xA5, sizeof(buf));
+    strip_render_compare(w, c, &g, buf);
+    sim_t s;
+    send(&s, buf, 24, g.flags);
+    int px[4];
+    for (int i = 0; i < 24; i++) {
+        pixel(&s, i, ZBC_STRIP_GRB, px);
+        const uint8_t *want = i < 12 ? w : c;
+        EXPECT(px[0] == want[0] && px[1] == want[1] && px[2] == want[2] && px[3] == want[3],
+               "pixel %d of the comparison is %d %d %d + %d", i, px[0], px[1], px[2], px[3]);
+    }
+    /* More red: a brighter red in the match, so the two are dimmer together. */
+    zbc_led_model_t m;
+    uint8_t         w2[4], c2[4];
+    zbc_led_model_init(&m, 2700, (const uint8_t[3]){ 150, 100, 100 });
+    strip_compare_bytes(&m, w2, c2);
+    EXPECT(c2[0] == 255 && c2[1] < c[1] && w2[3] < w[3], "red at 150 %%: %d %d %d, white %d", c2[0], c2[1], c2[2],
+           w2[3]);
 }
 
 static void test_crossfade(void)
@@ -487,9 +683,9 @@ static void test_crossfade(void)
     int            px[4], qx[4];
     strip_colors_t red, blue, grad, mid;
     const zbc_gradient_t g = rgb_stops();
-    strip_colors_xy(0.64f, 0.33f, &red);
-    strip_colors_xy(0.15f, 0.06f, &blue);
-    strip_colors_gradient(&g, &grad);
+    xyc(0.64f, 0.33f, &red);
+    xyc(0.15f, 0.06f, &blue);
+    rgb_grad(&g, &grad);
 
     show(&s, &red, &blue, 0, STRIP_DUTY_ONE, 20, ZBC_STRIP_RGB, 0);
     pixel(&s, 5, ZBC_STRIP_RGB, px);
@@ -533,10 +729,14 @@ static void test_crossfade(void)
 
 int main(void)
 {
+    strip_model_init(&s_rgb, false, 2700, NULL);
+    strip_model_init(&s_rgbw, true, 2700, NULL);
     test_wire();
     test_gradient();
     test_dimming();
     test_rgbw();
+    test_ring();
+    test_compare();
     test_crossfade();
     if (failures) {
         printf("\n%d of %ld checks failed\n", failures, checks);

@@ -53,12 +53,12 @@ TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant t
            test_mctl_gate test_mctl_disc test_clause test_parent test_crash test_ent test_stream test_wled \
            test_config_backup test_idfver test_motion test_delayed test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch \
            test_thread_ota test_thread_dnssd \
-           test_gradient test_huegrad test_strip
+           test_gradient test_huegrad test_strip test_ledmix test_effects
 REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed levels matter slug \
            authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
            bdb-types bdb-table dev-types devrow radio-mux srp-txt tota-admit thread-dnssd \
-           grad-check strip ws-encode
+           grad-check strip effects ws-encode
 INCS     = $(REGIONS:%=%.inc)
 
 .PHONY: all clean FORCE
@@ -124,6 +124,7 @@ FROM_srp-txt      = ../main/matter_srp.cpp
 FROM_grad-check   = $(SRC)
 FROM_strip        = $(SRC_LL)
 FROM_ws-encode    = ../main/led_strip_out.c
+FROM_effects      = $(SRC_LL)
 
 # FORCE rather than a plain mtime dependency: make compares timestamps to the
 # second, so an edit and a re-run inside the same second leaves the extracted
@@ -279,14 +280,22 @@ test_gradient: test_gradient.c ../main/gradient.c ../main/gradient.h ../main/col
 	@$(CC) $(CFLAGS) -I../main -o $@ test_gradient.c ../main/gradient.c ../main/colorspace.c -lm
 
 # A Hue gradient lamp made of gradient.c's decoder, against the coordinator's
+# led_mix.c is a leaf: an RGBW pixel's colours, with as much of its white LED as fits.
+test_ledmix: test_ledmix.c ../main/led_mix.c ../main/led_mix.h ../main/colorspace.c ../main/colorspace.h
+	@$(CC) $(CFLAGS) -I../main -o $@ test_ledmix.c ../main/led_mix.c ../main/colorspace.c -lm
+
 # decisions about one (region `grad-check`).
 test_huegrad: test_huegrad.c grad-check.inc ../main/gradient.c ../main/gradient.h
 	@$(CC) $(CFLAGS) -I../main -o $@ test_huegrad.c ../main/gradient.c
 
 # A strip of addressable LEDs, simulated: the frame local_lights.c renders
 # (region `strip`) through the pulses led_strip_out.c makes of it (`ws-encode`).
-test_strip: test_strip.c strip.inc ws-encode.inc cwww.inc pchip.inc ../main/light_math.h ../main/gradient.c ../main/colorspace.c
-	@$(CC) $(CFLAGS) -I../main -o $@ test_strip.c ../main/gradient.c ../main/colorspace.c -lm
+test_strip: test_strip.c strip.inc ws-encode.inc cwww.inc pchip.inc ../main/light_math.h ../main/gradient.c ../main/colorspace.c ../main/led_mix.c
+	@$(CC) $(CFLAGS) -I../main -o $@ test_strip.c ../main/gradient.c ../main/colorspace.c ../main/led_mix.c -lm
+
+# The effects a strip runs (region `effects`), over what it renders (`strip`).
+test_effects: test_effects.c strip.inc effects.inc cwww.inc pchip.inc ../main/light_math.h ../main/gradient.c ../main/colorspace.c ../main/led_mix.c
+	@$(CC) $(CFLAGS) -I../main -o $@ test_effects.c ../main/gradient.c ../main/colorspace.c ../main/led_mix.c -lm
 
 # tz.c too: the POSIX time zone rules the sunrise and sunset limits are read in.
 test_tz: test_tz.c ../main/tz.c ../main/tz.h

@@ -31,6 +31,7 @@ idf_component_register(
         "${app_dir}/led_strip_out.c"
         "${app_dir}/gradient.c"
         "${app_dir}/colorspace.c"
+        "${app_dir}/led_mix.c"
         "${app_dir}/pchip.c"
         "${app_dir}/thermal.c"
         "${app_dir}/ntc.c"

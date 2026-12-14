@@ -1,6 +1,7 @@
 /* The button editor's vocabulary. Wire names are the C side's; see
  * http_server.c's COND_NAMES / ACTION_NAMES / EVENT_NAMES / PULL_NAMES. */
-import type { Action, Gesture, Pull, Rule, When, Group, Device } from "./types.ts";
+import type { Action, EffectName, Gesture, Pull, Rule, When, Group, Device } from "./types.ts";
+import { effectLabel, effectsOffered, ruleSpeed, EFFECT_SPEED_DEFAULT } from "./effects.ts";
 
 /* What a pin, or a remote nobody has described, can send. */
 export const GESTURES: [Gesture, string][] = [["short", "Short press"], ["long", "Long press"], ["double", "Double press"]];
@@ -32,7 +33,7 @@ export function delayLabel(s: number): string {
 }
 export const ACTIONS: [Action, string][] = [["none", "Do nothing"], ["toggle", "Toggle"], ["on", "Turn on"],
   ["off", "Turn off"], ["set", "Set to"], ["dim_cycle", "Dim, reversing"],
-  ["dim_up", "Dim brighter"], ["dim_down", "Dim dimmer"], ["adaptive", "Adaptive Lighting"]];
+  ["dim_up", "Dim brighter"], ["dim_down", "Dim dimmer"], ["adaptive", "Adaptive Lighting"], ["effect", "Effect"]];
 export const PULLS: [Pull, string][] = [["up", "Pull-up"], ["down", "Pull-down"], ["none", "No pull"]];
 
 /* Pins the coordinator will refuse, so the page never offers a choice that is
@@ -61,7 +62,8 @@ export const canWait = (a: Action) => a !== "none" && !isDimAction(a);
 
 /* One light a rule can act on: every endpoint that switches and is not a
  * remote's, as a room's member list offers them. `k` is its key in a select. */
-export interface LightChoice { ieee: string; ep: number; k: string; name: string; kind: string; dims: boolean }
+export interface LightChoice { ieee: string; ep: number; k: string; name: string; kind: string; dims: boolean;
+  effects: EffectName[] }
 
 export const lightKey = (ieee: string, ep: number) => `${ieee}/${ep}`;
 
@@ -72,13 +74,23 @@ export function lightChoices(devices: Device[]): LightChoice[] {
     for (const e of switchable) {
       const dims = e.features.includes("brightness");
       rows.push({
-        ieee: d.ieee, ep: e.ep, k: lightKey(d.ieee, e.ep), dims,
+        ieee: d.ieee, ep: e.ep, k: lightKey(d.ieee, e.ep), dims, effects: e.effects ?? [],
         name: d.name + (switchable.length > 1 ? ` · endpoint ${e.ep}` : ""),
         kind: dims ? "dimmable" : e.curves?.level ? "on/off · switch point" : "on/off only",
       });
     }
   }
   return rows;
+}
+
+/* The effects a rule's target offers: a light's own, or those any light of the
+ * room offers - the rule starts one on each light that runs it. */
+export function ruleEffects(r: Rule, groups: Group[], devices: Device[]): EffectName[] {
+  const lights = lightChoices(devices);
+  if (isLightRule(r)) return lights.find((l) => l.k === lightKey(r.ieee!, r.ep!))?.effects ?? [];
+  const g = groups.find((x) => x.id === r.group);
+  if (!g) return [];
+  return effectsOffered(g.members.map((m) => lights.find((l) => l.k === lightKey(m.ieee, m.ep))?.effects));
 }
 
 /* Whether the rule names something: a room, or a light. */
@@ -118,6 +130,8 @@ function bareActionText(r: Rule, groups: Group[], devices: Device[], lead: boole
     /* A rule somebody made is shown even when the group has since stopped offering
      * Adaptive Lighting - hiding it would hide why the button does nothing. */
     case "adaptive": return `${name} with Adaptive Lighting${g && g.adaptive?.expose === "off" ? " (off for this room)" : ""}`;
+    case "effect": return !r.effect || r.effect === "none" ? verb(`end the effect on ${name}`)
+      : `${name} with ${effectLabel(r.effect)}`;
     default: return null;
   }
 }
@@ -197,8 +211,9 @@ export function cleanRules(rules: Rule[]): Rule[] {
       and: !!row.and,
       /* A joined rule's condition is not read; saved as what it means. */
       when: row.and ? "always" : row.when, arg: row.and ? 0 : row.arg | 0,
-      do: row.do, value: row.value | 0,
+      do: row.do, value: row.do === "effect" ? 0 : row.value | 0,
       delay: canWait(row.do) ? Math.max(0, Math.min(MAX_DELAY_S, (row.delay ?? 0) | 0)) : 0,
+      ...(row.do === "effect" ? { effect: row.effect ?? "none", speed: ruleSpeed(row.speed ?? EFFECT_SPEED_DEFAULT) } : {}),
     });
   });
   return out;

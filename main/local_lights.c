@@ -17,6 +17,7 @@
 
 #include "buttons.h"
 #include "colorspace.h"
+#include "led_mix.h"
 #include "led_strip_out.h"
 #include "light_db.h"
 #include "local_lights.h"
@@ -729,59 +730,103 @@ static void ramp_settle(ramp_t *r, int64_t v)
  * (gradient.h) - one colour is a gradient of one - at the brightness its level
  * gives, and moving from one gradient to another is a cross-fade.
  *
- * A colour is CIE xy and takes floating point to become the light of three
- * LEDs; a frame is up to 300 pixels, a hundred times a second, on a chip with no
- * FPU. So a gradient is worked out once, when it is set, at STRIP_ANCHORS
- * points along the strip, and a frame is integer arithmetic between them.
- * Twenty-four steps, a multiple of twelve, because every colour of a gradient
- * of two, three, four or five then sits exactly on a point - a stop is shown as
- * it was picked, not as its neighbours blend to it - with six steps or more
- * between two stops. Between two points a pixel is a straight line in the LEDs'
- * light, brought back to "its strongest LED at full", which is what a colour
- * is here: without that, a pixel where the strongest LED changes from one to
- * another between two points had both a few percent under full, and one halfway
- * through a cross-fade from red to blue half of each.
+ * A colour is CIE xy and takes floating point to become the light of the
+ * LEDs (led_mix.h for an RGBW strip, colorspace.h's sRGB for an RGB one); a
+ * frame is up to 300 pixels, fifty times a second during an effect, on a chip
+ * with no FPU. So a gradient is worked out once, when it is set, at
+ * STRIP_ANCHORS points along the strip, and a frame is integer arithmetic
+ * between them. Sixty steps, the least multiple of one to five, because every
+ * colour of a gradient of up to five then sits exactly on a point - a stop is
+ * shown as it was picked, not as its neighbours blend to it - along a strip,
+ * where the colours go from the first to the last, and round a ring, where the
+ * last blends back into the first. Between two points a pixel is a straight
+ * line in the LEDs' light, brought back to "its strongest LED at full", which
+ * is what a colour is here: without that, a pixel where the strongest LED
+ * changes from one to another between two points had both a few percent under
+ * full, and one halfway through a cross-fade from red to blue half of each.
  *
  * Host-tested against a simulated strip (test_strip), since none is wired up. */
 
 /* >>> host-test region: strip <<< */
-#define STRIP_STEPS   24
-#define STRIP_ANCHORS (STRIP_STEPS + 1)
-#define STRIP_ONE     32767              /* an LED at full, in an anchor */
-#define STRIP_MIX_ONE 1000               /* a cross-fade that has arrived */
-#define STRIP_DUTY_ONE 65535u            /* full brightness */
+#define STRIP_STEPS    60
+#define STRIP_ANCHORS  (STRIP_STEPS + 1)
+#define STRIP_POS_END  ((uint32_t)STRIP_STEPS * 256u)  /* the far end, in 256ths of a step */
+#define STRIP_ONE      32767              /* an LED at full, in an anchor */
+#define STRIP_MIX_ONE  1000               /* a cross-fade that has arrived */
+#define STRIP_DUTY_ONE 65535u             /* full brightness */
 
-/* The light of the red, green and blue LEDs at each point along the strip, the
- * largest of the three STRIP_ONE: colour without brightness. */
+/* The light of the red, green, blue and white LEDs at each point along the
+ * strip, the largest of the four STRIP_ONE: colour without brightness. White
+ * is 0 on a strip without a white LED. */
 typedef struct {
-    uint16_t rgb[STRIP_ANCHORS][3];
+    uint16_t d[STRIP_ANCHORS][4];
 } strip_colors_t;
 
-static void strip_anchor(float x, float y, uint16_t out[3])
+/* How a colour is made of the strip's LEDs. */
+typedef struct {
+    bool            rgbw;
+    zbc_led_model_t led;              /* an RGBW strip's LEDs (led_mix.h) */
+} strip_model_t;
+
+/* Where the strip's pixels are. */
+typedef struct {
+    uint16_t pixels;
+    uint16_t first;                   /* a ring's first colour sits at this pixel */
+    uint8_t  order;                   /* zbc_strip_order_t */
+    uint8_t  flags;                   /* ZBC_STRIP_F_* */
+} strip_geom_t;
+
+static void strip_model_init(strip_model_t *m, bool rgbw, int white_k, const uint8_t gain[3])
 {
-    float rgb[3];
-    zbc_xy_to_rgb(x, y, rgb);
-    for (int k = 0; k < 3; k++) {
-        const float v = rgb[k] * (float)STRIP_ONE + 0.5f;
-        out[k] = v <= 0.0f ? 0 : (v >= (float)STRIP_ONE ? STRIP_ONE : (uint16_t)v);
-    }
+    m->rgbw = rgbw;
+    zbc_led_model_init(&m->led, white_k, gain);
 }
 
-static void strip_colors_gradient(const zbc_gradient_t *g, strip_colors_t *out)
+static void strip_anchor(const strip_model_t *m, float x, float y, uint16_t out[4])
 {
-    for (int a = 0; a < STRIP_ANCHORS; a++) {
-        float x, y;
-        zbc_gradient_at(g, (float)a / (float)STRIP_STEPS, &x, &y);
-        strip_anchor(x, y, out->rgb[a]);
+    float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (m->rgbw) {
+        zbc_led_mix(&m->led, x, y, v);
+    } else {
+        zbc_xy_to_rgb(x, y, v);
+    }
+    for (int k = 0; k < 4; k++) {
+        const float s = v[k] * (float)STRIP_ONE + 0.5f;
+        out[k] = s <= 0.0f ? 0 : (s >= (float)STRIP_ONE ? STRIP_ONE : (uint16_t)s);
     }
 }
 
 /* One colour from end to end. */
-static void strip_colors_xy(float x, float y, strip_colors_t *out)
+static void strip_colors_xy(const strip_model_t *m, float x, float y, strip_colors_t *out)
 {
-    strip_anchor(x, y, out->rgb[0]);
+    strip_anchor(m, x, y, out->d[0]);
     for (int a = 1; a < STRIP_ANCHORS; a++) {
-        memcpy(out->rgb[a], out->rgb[0], sizeof(out->rgb[0]));
+        memcpy(out->d[a], out->d[0], sizeof(out->d[0]));
+    }
+}
+
+/* Along a strip, and out from the first colour on both sides of a mirrored
+ * ring, the colours go from the first to the last; round a ring, the last
+ * blends back into the first (`loop`). */
+static void strip_colors_gradient(const strip_model_t *m, const zbc_gradient_t *g, bool loop, strip_colors_t *out)
+{
+    if (zbc_gradient_valid(g) && g->n == 1) {
+        strip_colors_xy(m, (float)g->x[0] / 65536.0f, (float)g->y[0] / 65536.0f, out);
+        return;
+    }
+    for (int a = 0; a < STRIP_ANCHORS; a++) {
+        float       x, y;
+        const float pos = (float)a / (float)STRIP_STEPS;
+        if (loop && a == STRIP_STEPS) {
+            memcpy(out->d[a], out->d[0], sizeof(out->d[0]));   /* round to where it began */
+            continue;
+        }
+        if (loop) {
+            zbc_gradient_loop_at(g, pos, &x, &y);
+        } else {
+            zbc_gradient_at(g, pos, &x, &y);
+        }
+        strip_anchor(m, x, y, out->d[a]);
     }
 }
 
@@ -796,8 +841,8 @@ static uint32_t strip_lerp(uint32_t a, uint32_t b, uint32_t t, uint32_t one)
 static void strip_colors_blend(const strip_colors_t *a, const strip_colors_t *b, uint32_t mix, strip_colors_t *out)
 {
     for (int i = 0; i < STRIP_ANCHORS; i++) {
-        for (int k = 0; k < 3; k++) {
-            out->rgb[i][k] = (uint16_t)strip_lerp(a->rgb[i][k], b->rgb[i][k], mix, STRIP_MIX_ONE);
+        for (int k = 0; k < 4; k++) {
+            out->d[i][k] = (uint16_t)strip_lerp(a->d[i][k], b->d[i][k], mix, STRIP_MIX_ONE);
         }
     }
 }
@@ -823,83 +868,444 @@ static void strip_order(uint8_t order, uint8_t at[3])
     memcpy(at, ORDER[order < ZBC_STRIP_ORDER_COUNT ? order : 0], 3);
 }
 
+/* Where pixel i sits on the colours, in 256ths of a step: 0 is the first
+ * colour and STRIP_POS_END the far end - the last colour along a strip or out
+ * from the first on a mirrored ring, and the first again round a loop.
+ * Reversed goes the other way: from the far end of a strip, and round a ring
+ * the other way from its first pixel. */
+static uint32_t strip_pos(const strip_geom_t *g, uint32_t i)
+{
+    const uint32_t n = g->pixels;
+    if (n == 0) {
+        return 0;
+    }
+    if (g->flags & (ZBC_STRIP_F_LOOP | ZBC_STRIP_F_MIRROR)) {
+        uint32_t rel = (i + n - g->first % n) % n;    /* pixels on from the first colour */
+        if ((g->flags & ZBC_STRIP_F_REVERSED) && rel) {
+            rel = n - rel;
+        }
+        if (g->flags & ZBC_STRIP_F_MIRROR) {
+            /* The shorter way round: halfway is the far end. */
+            const uint32_t d = rel <= n - rel ? rel : n - rel;
+            return d * 2u * STRIP_POS_END / n;
+        }
+        return rel * STRIP_POS_END / n;
+    }
+    const uint32_t p = (g->flags & ZBC_STRIP_F_REVERSED) ? n - 1 - i : i;
+    return n > 1 ? p * STRIP_POS_END / (n - 1u) : STRIP_POS_END / 2;
+}
+
+/* The light of the four LEDs at `pos`, `mix` of STRIP_MIX_ONE of the way
+ * across from `from` to `to`. */
+static void strip_light_at(const strip_colors_t *from, const strip_colors_t *to, uint32_t mix, uint32_t pos,
+                           uint32_t c[4])
+{
+    uint32_t a = pos >> 8, f = pos & 0xFF;
+    if (a >= STRIP_STEPS) {
+        a = STRIP_STEPS - 1;
+        f = 256;
+    }
+    const bool arrived = from == to || mix >= STRIP_MIX_ONE;
+    for (int k = 0; k < 4; k++) {
+        const uint32_t ct = strip_lerp(to->d[a][k], to->d[a + 1][k], f, 256);
+        if (arrived) {
+            c[k] = ct;
+        } else {
+            const uint32_t cf = strip_lerp(from->d[a][k], from->d[a + 1][k], f, 256);
+            c[k] = strip_lerp(cf, ct, mix, STRIP_MIX_ONE);
+        }
+    }
+}
+
+/* A pixel's bytes: the light of its four LEDs `c` (each at most STRIP_ONE),
+ * the strongest brought to full and the others in proportion, then the
+ * brightness, `duty` of STRIP_DUTY_ONE: STRIP_ONE at a duty of STRIP_DUTY_ONE
+ * is 255. Lit, no pixel is dark: the dimmest levels round every LED of a pixel
+ * to nothing, and its strongest then gets one count, as a PWM light's duty
+ * does. */
+static void strip_put(const uint32_t c[4], uint32_t duty, bool lit, const uint8_t at[3], bool rgbw, uint8_t *px)
+{
+    uint32_t top = 0;
+    int      strongest = 0;
+    for (int k = 0; k < 4; k++) {
+        if (c[k] > top) {
+            top       = c[k];
+            strongest = k;
+        }
+    }
+    uint32_t v[4];
+    for (int k = 0; k < 4; k++) {
+        const uint32_t full = top ? (c[k] * (uint32_t)STRIP_ONE + top / 2) / top : 0;
+        v[k] = (uint32_t)(((uint64_t)full * duty * 255u + (uint64_t)STRIP_ONE * STRIP_DUTY_ONE / 2) /
+                          ((uint64_t)STRIP_ONE * STRIP_DUTY_ONE));
+    }
+    if (lit && top && !v[0] && !v[1] && !v[2] && !v[3]) {
+        v[strongest] = 1;
+    }
+    px[at[0]] = (uint8_t)v[0];
+    px[at[1]] = (uint8_t)v[1];
+    px[at[2]] = (uint8_t)v[2];
+    if (rgbw) {
+        px[3] = (uint8_t)v[3];
+    }
+}
+
 /* One frame: every pixel's bytes for a cross-fade `mix` of STRIP_MIX_ONE of the
  * way from `from` to `to` (`from` may be NULL once it has arrived), at `duty`
  * of STRIP_DUTY_ONE - the light the level gives, zbc_level_to_duty's. Dark is
- * all zeros. Lit, no pixel is: the dimmest levels round every LED of a pixel to
- * nothing, and its strongest then gets one count, as a PWM light's duty does.
- *
- * An RGBW strip's white LED takes what the three have in common, which is the
- * white in the colour. That is right for a white LED the colour of the three
- * together, and close for the usual ones. */
+ * all zeros. */
 static void strip_render(const strip_colors_t *from, const strip_colors_t *to, uint32_t mix, uint32_t duty,
-                         uint16_t pixels, uint8_t order, uint8_t flags, uint8_t *buf)
+                         const strip_geom_t *g, uint8_t *buf)
 {
-    const size_t bpp = strip_bpp(flags);
+    const bool   rgbw = (g->flags & ZBC_STRIP_F_RGBW) != 0;
+    const size_t bpp  = strip_bpp(g->flags);
     if (duty == 0) {
-        memset(buf, 0, (size_t)pixels * bpp);
+        memset(buf, 0, (size_t)g->pixels * bpp);
         return;
     }
     uint8_t at[3];
-    strip_order(order, at);
-    if (!from || mix >= STRIP_MIX_ONE) {
-        from = to;
-        mix  = STRIP_MIX_ONE;
+    strip_order(g->order, at);
+    for (uint32_t i = 0; i < g->pixels; i++) {
+        uint32_t c[4];
+        strip_light_at(from ? from : to, to, mix, strip_pos(g, i), c);
+        strip_put(c, duty, true, at, rgbw, &buf[i * bpp]);
     }
-    for (uint32_t i = 0; i < pixels; i++) {
-        /* Where the pixel is along the strip, in 256ths of a step. */
-        const uint32_t p   = (flags & ZBC_STRIP_F_REVERSED) ? pixels - 1 - i : i;
-        const uint32_t pos = pixels > 1 ? p * (STRIP_STEPS * 256u) / (pixels - 1u) : STRIP_STEPS * 128u;
-        uint32_t       a   = pos >> 8, f = pos & 0xFF;
-        if (a >= STRIP_STEPS) {
-            a = STRIP_STEPS - 1;
-            f = 256;
+}
+
+/* Calibrating an RGBW strip (led_mix.h): the two halves at full, as bytes -
+ * the white LED alone, and the model's match of it from the other three. */
+static void strip_compare_bytes(const zbc_led_model_t *m, uint8_t w_half[4], uint8_t rgb_half[4])
+{
+    float w[4], c[4];
+    zbc_led_compare(m, w, c);
+    for (int k = 0; k < 4; k++) {
+        w_half[k]   = (uint8_t)(w[k] * 255.0f + 0.5f);
+        rgb_half[k] = (uint8_t)(c[k] * 255.0f + 0.5f);
+    }
+}
+
+/* The first half of the strip in the one, the rest in the other, whatever it
+ * was showing. */
+static void strip_render_compare(const uint8_t w_half[4], const uint8_t rgb_half[4], const strip_geom_t *g,
+                                 uint8_t *buf)
+{
+    const size_t bpp = strip_bpp(g->flags);
+    uint8_t      at[3];
+    strip_order(g->order, at);
+    for (uint32_t i = 0; i < g->pixels; i++) {
+        const uint8_t *v  = i < (g->pixels + 1u) / 2u ? w_half : rgb_half;
+        uint8_t       *px = &buf[i * bpp];
+        px[at[0]] = v[0];
+        px[at[1]] = v[1];
+        px[at[2]] = v[2];
+        if (bpp == 4) {
+            px[3] = v[3];
         }
-        uint32_t c[3], v[3], top = 0;
-        int      strongest = 0;
-        for (int k = 0; k < 3; k++) {
-            const uint32_t ct = strip_lerp(to->rgb[a][k], to->rgb[a + 1][k], f, 256);
-            const uint32_t cf = strip_lerp(from->rgb[a][k], from->rgb[a + 1][k], f, 256);
-            c[k] = strip_lerp(cf, ct, mix, STRIP_MIX_ONE);
-            if (c[k] > top) {
-                top       = c[k];
-                strongest = k;
-            }
-        }
-        for (int k = 0; k < 3; k++) {
-            /* The strongest LED at full, the others in proportion; then the
-             * brightness: STRIP_ONE at a duty of STRIP_DUTY_ONE is 255. */
-            const uint32_t full = top ? (c[k] * (uint32_t)STRIP_ONE + top / 2) / top : 0;
-            v[k] = (uint32_t)(((uint64_t)full * duty * 255u + (uint64_t)STRIP_ONE * STRIP_DUTY_ONE / 2) /
-                              ((uint64_t)STRIP_ONE * STRIP_DUTY_ONE));
-        }
-        if (v[0] == 0 && v[1] == 0 && v[2] == 0) {
-            v[strongest] = 1;
-        }
-        uint8_t *px = &buf[i * bpp];
-        if (flags & ZBC_STRIP_F_RGBW) {
-            const uint32_t w = v[0] < v[1] ? (v[0] < v[2] ? v[0] : v[2]) : (v[1] < v[2] ? v[1] : v[2]);
-            v[0] -= w;
-            v[1] -= w;
-            v[2] -= w;
-            px[3] = (uint8_t)w;
-        }
-        px[at[0]] = (uint8_t)v[0];
-        px[at[1]] = (uint8_t)v[1];
-        px[at[2]] = (uint8_t)v[2];
     }
 }
 /* >>> end host-test region: strip <<< */
 
+/* ------------------------------------------------------------ effects
+ *
+ * What a strip runs on its own once told to (gradient.h): a rainbow turning,
+ * an aurora's drifting curtains, a candle, a fire, sparkles. Each is drawn
+ * over the strip's own colours and level, which go on as they were - a colour
+ * sent while one runs becomes its colour, and the level dims it - so an effect
+ * is one more step between the colours and the pixels, nothing the light's
+ * state knows about.
+ *
+ * Integer arithmetic a frame, as a plain frame is: what takes floating point,
+ * a rainbow's colours through the strip's LEDs or an aurora's, is worked out
+ * once when the effect or its colours change. Nothing is kept from one frame to
+ * the next either: what looks random is a hash of the pixel and the moment, the
+ * same every time it is asked, which is what makes the frames testable
+ * (test_effects) and costs no memory a pixel.
+ *
+ * Speed is Philips' byte, 0 the slowest and 255 the fastest, spread over each
+ * effect's range on a log scale: every step the same factor faster. */
+
+/* >>> host-test region: effects <<< */
+#define FX_FRAME_US         20000     /* fifty frames a second */
+#define FX_SPARKLE_WINDOW   800       /* ms: a pixel flashes at most once in each */
+#define FX_SPARKLE_FLASH    400       /* ms: and a flash takes this to fade */
+#define FX_AURORA_CELLS     3         /* the aurora's colours, round the strip */
+#define FX_AURORA_SHADES    5         /* and its bright and dim stretches */
+
+typedef struct {
+    uint8_t        effect;            /* zbc_effect_t; ZBC_EFFECT_NONE: none */
+    uint8_t        speed;
+    /* One cycle of the effect, in ms: a rainbow's turn, the time an aurora
+     * takes to drift one stretch, a flicker of a candle or a fire, and between
+     * two sparkles anywhere on the strip. */
+    uint32_t       period_ms;
+    strip_colors_t table;             /* a rainbow's colour wheel; an aurora's colours round a loop */
+    uint16_t       amber[4];          /* a fire's embers */
+    uint16_t       white[4];          /* a sparkle */
+} strip_fx_t;
+
+/* `lo` at speed 0 to `hi` at 255, the same factor each step. */
+static float fx_by_speed(float lo, float hi, uint8_t speed)
+{
+    return lo * powf(hi / lo, (float)speed / 255.0f);
+}
+
+/* Floating point, so once, when the effect, its speed, the strip's LEDs or the
+ * colours an aurora takes change. `shown` is the gradient the strip shows,
+ * NULL for a colour temperature. */
+static void strip_fx_setup(strip_fx_t *fx, const strip_model_t *m, int effect, uint8_t speed,
+                           const zbc_gradient_t *shown)
+{
+    fx->effect    = (uint8_t)effect;
+    fx->speed     = speed;
+    fx->period_ms = 1000;
+    switch (effect) {
+    case ZBC_EFFECT_RAINBOW:
+        fx->period_ms = (uint32_t)(fx_by_speed(120000.0f, 2000.0f, speed) + 0.5f);
+        for (int a = 0; a < STRIP_ANCHORS; a++) {
+            float x, y;
+            zbc_hs_to_xy(a * 360 / STRIP_STEPS, 100, &x, &y);
+            strip_anchor(m, x, y, fx->table.d[a]);
+        }
+        break;
+    case ZBC_EFFECT_AURORA: {
+        fx->period_ms = (uint32_t)(fx_by_speed(60000.0f, 3000.0f, speed) + 0.5f);
+        /* The gradient's colours, or an aurora's own: green, teal, violet and
+         * back by a bluer teal, each next to one near it, so no blend between
+         * two passes through white. */
+        zbc_gradient_t pal = { .n = 4 };
+        if (shown && zbc_gradient_valid(shown) && shown->n >= 2) {
+            pal = *shown;
+        } else {
+            static const int16_t OWN[4][2] = { { 130, 95 }, { 170, 90 }, { 265, 80 }, { 195, 90 } };
+            for (int i = 0; i < 4; i++) {
+                float x, y;
+                zbc_hs_to_xy(OWN[i][0], OWN[i][1], &x, &y);
+                pal.x[i] = (uint16_t)(x * 65536.0f);
+                pal.y[i] = (uint16_t)(y * 65536.0f);
+            }
+        }
+        strip_colors_gradient(m, &pal, true, &fx->table);
+        break;
+    }
+    case ZBC_EFFECT_CANDLE:
+        fx->period_ms = (uint32_t)(1000.0f / fx_by_speed(1.0f, 8.0f, speed) + 0.5f);
+        break;
+    case ZBC_EFFECT_FIREPLACE:
+        fx->period_ms = (uint32_t)(1000.0f / fx_by_speed(2.0f, 12.0f, speed) + 0.5f);
+        strip_anchor(m, 0.58f, 0.39f, fx->amber);
+        break;
+    case ZBC_EFFECT_SPARKLE:
+        fx->period_ms = (uint32_t)(1000.0f / fx_by_speed(0.5f, 30.0f, speed) + 0.5f);
+        if (m->rgbw) {
+            const uint16_t w[4] = { 0, 0, 0, STRIP_ONE };
+            memcpy(fx->white, w, sizeof(w));
+        } else {
+            const uint16_t w[4] = { STRIP_ONE, STRIP_ONE, STRIP_ONE, 0 };
+            memcpy(fx->white, w, sizeof(w));
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* The time `t_ms` into an effect that keeps it where it is when its speed
+ * changes from `was` to `now`: the same point of the same cycle, so a speed
+ * slider moves nothing but the speed. */
+static uint32_t strip_fx_retime(const strip_fx_t *was, const strip_fx_t *now, uint32_t t_ms)
+{
+    return was->period_ms ? (uint32_t)((uint64_t)t_ms * now->period_ms / was->period_ms) : t_ms;
+}
+
+/* A well-mixed 32 bits of two numbers. */
+static uint32_t fx_hash(uint32_t a, uint32_t b)
+{
+    uint32_t h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u) * 0x85EBCA77u;
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h;
+}
+
+/* 0-65536 to 0-65536 along 3f^2 - 2f^3, which joins two values with no corner. */
+static uint32_t fx_smooth(uint32_t f)
+{
+    return (uint32_t)(((uint64_t)f * f * (3u * 65536u - 2u * f)) >> 32);
+}
+
+/* Value noise, 0-65535: a random value at every whole `x` and `t`, both
+ * 16.16 fixed point, joined smoothly between. `x` repeats every `wrap`
+ * whole steps, so noise round a ring has no seam. */
+static uint32_t fx_noise(uint32_t seed, uint32_t x, uint32_t wrap, uint32_t t)
+{
+    const uint32_t x0 = (x >> 16) % wrap, x1 = (x0 + 1) % wrap;
+    const uint32_t t0 = t >> 16, t1 = t0 + 1;
+    const uint32_t fx = fx_smooth(x & 0xFFFF), ft = fx_smooth(t & 0xFFFF);
+    const uint32_t a = fx_hash(seed + x0 * 0x632BE5ABu, t0) >> 16, b = fx_hash(seed + x1 * 0x632BE5ABu, t0) >> 16;
+    const uint32_t c = fx_hash(seed + x0 * 0x632BE5ABu, t1) >> 16, d = fx_hash(seed + x1 * 0x632BE5ABu, t1) >> 16;
+    const uint32_t ab = (a * (65536u - fx) + b * fx) >> 16;
+    const uint32_t cd = (c * (65536u - fx) + d * fx) >> 16;
+    return (ab * (65536u - ft) + cd * ft) >> 16;
+}
+
+/* `t_ms` in whole cycles of the effect, 16.16. */
+static uint32_t fx_cycles(const strip_fx_t *fx, uint32_t t_ms, uint32_t num, uint32_t den)
+{
+    return (uint32_t)((uint64_t)t_ms * 65536u * num / ((uint64_t)fx->period_ms * den));
+}
+
+/* How far through a sparkle pixel i is at `t_ms`: 65536 as it flashes, down to
+ * 0 as it fades, 0 between. In each window a pixel flashes at most once, at a
+ * moment of its own, with the chance that makes one flash a period over the
+ * strip: `chance` in 65536ths. */
+static uint32_t fx_flash(uint32_t i, uint32_t t_ms, uint32_t chance)
+{
+    const uint32_t w = t_ms / FX_SPARKLE_WINDOW, in = t_ms % FX_SPARKLE_WINDOW;
+    const uint32_t h = fx_hash(0x5A4C3B2Au ^ (i * 0x9E3779B9u), w);
+    if ((h & 0xFFFF) >= chance) {
+        return 0;
+    }
+    const uint32_t start = (h >> 16) % (FX_SPARKLE_WINDOW - FX_SPARKLE_FLASH);
+    if (in < start || in >= start + FX_SPARKLE_FLASH) {
+        return 0;
+    }
+    /* Falls off as the square of what is left: a glint, not a ramp. */
+    const uint32_t s = (FX_SPARKLE_FLASH - (in - start)) * 65536u / FX_SPARKLE_FLASH;
+    return (uint32_t)(((uint64_t)s * s) >> 16);
+}
+
+static void fx_toward(const uint32_t a[4], const uint16_t b[4], uint32_t t, uint32_t c[4])
+{
+    for (int k = 0; k < 4; k++) {
+        c[k] = (uint32_t)(((uint64_t)a[k] * (65536u - t) + (uint64_t)b[k] * t) >> 16);
+    }
+}
+
+/* One frame of the effect, `t_ms` after it began, over the strip's own colours
+ * (`from`, `to` and `mix`, as strip_render takes them) at `duty`. Dark is all
+ * zeros, as a plain frame is. */
+static void strip_fx_render(const strip_fx_t *fx, const strip_colors_t *from, const strip_colors_t *to,
+                            uint32_t mix, uint32_t duty, uint32_t t_ms, const strip_geom_t *g, uint8_t *buf)
+{
+    const bool   rgbw = (g->flags & ZBC_STRIP_F_RGBW) != 0;
+    const size_t bpp  = strip_bpp(g->flags);
+    if (duty == 0) {
+        memset(buf, 0, (size_t)g->pixels * bpp);
+        return;
+    }
+    uint8_t at[3];
+    strip_order(g->order, at);
+    if (!from) {
+        from = to;
+    }
+    /* What the whole frame shares. */
+    uint32_t phase = 0, t1 = 0, t2 = 0, all = 0, chance = 0;
+    switch (fx->effect) {
+    case ZBC_EFFECT_RAINBOW:
+        phase = (uint32_t)((uint64_t)(t_ms % fx->period_ms) * STRIP_POS_END / fx->period_ms);
+        break;
+    case ZBC_EFFECT_AURORA:
+        t1 = fx_cycles(fx, t_ms, 1, 2);
+        t2 = fx_cycles(fx, t_ms, 5, 4);
+        break;
+    case ZBC_EFFECT_CANDLE:
+    case ZBC_EFFECT_FIREPLACE:
+        t1  = fx_cycles(fx, t_ms, 1, 1);
+        t2  = fx_cycles(fx, t_ms, 17, 10);
+        all = fx_noise(0x11C4F1E5u, 0, 1, t1);
+        break;
+    case ZBC_EFFECT_SPARKLE: {
+        /* One flash a period over the strip: a pixel's chance in a window. */
+        const uint64_t c = (uint64_t)FX_SPARKLE_WINDOW * 65536u / ((uint64_t)fx->period_ms * g->pixels);
+        chance = c > 65536u ? 65536u : (uint32_t)c;
+        break;
+    }
+    default:
+        break;
+    }
+
+    for (uint32_t i = 0; i < g->pixels; i++) {
+        const uint32_t pos = strip_pos(g, i);
+        uint32_t       base[4], c[4];
+        uint32_t       b = 65536;           /* of the level's light */
+        strip_light_at(from, to, mix, pos, base);
+        memcpy(c, base, sizeof(c));
+        switch (fx->effect) {
+        case ZBC_EFFECT_RAINBOW:
+            /* The wheel turns along the strip, one turn a period. */
+            strip_light_at(&fx->table, &fx->table, STRIP_MIX_ONE, (pos + STRIP_POS_END - phase) % STRIP_POS_END, c);
+            break;
+        case ZBC_EFFECT_AURORA: {
+            /* Where along its colours a pixel is, and how bright: two noises,
+             * the colours drifting slower than the light. They also turn round
+             * slowly, so none is left out where the noise seldom goes. */
+            const uint32_t xc  = pos * FX_AURORA_CELLS * 64u / 15u;   /* 65536 / STRIP_POS_END = 64 / 15 */
+            const uint32_t xs  = pos * FX_AURORA_SHADES * 64u / 15u;
+            const uint32_t n1  = fx_noise(0xA0B1C2D3u, xc, FX_AURORA_CELLS, t1);
+            const uint32_t n2  = fx_noise(0x3C2B1A09u, xs, FX_AURORA_SHADES, t2);
+            const uint32_t at1 = (n1 / 2u + (t1 >> 2)) & 0xFFFF;
+            strip_light_at(&fx->table, &fx->table, STRIP_MIX_ONE, at1 * STRIP_POS_END >> 16, c);
+            b = 16384u + n2 * 3u / 4u;                                  /* 25 to 100 % */
+            break;
+        }
+        case ZBC_EFFECT_CANDLE: {
+            const uint32_t own = fx_noise(0x7E57C0DEu + i * 0x9E3779B9u, 0, 1, t2);
+            const uint32_t n   = (all * 6u + own * 4u) / 10u;
+            b = 45875u + (n * 19661u >> 16);                            /* 70 to 100 % */
+            break;
+        }
+        case ZBC_EFFECT_FIREPLACE: {
+            /* Deeper, and darker turns redder: towards the embers. */
+            const uint32_t own = fx_noise(0xF12EF12Eu + i * 0x9E3779B9u, 0, 1, t2);
+            const uint32_t n   = (all + own) / 2u;
+            b = 26214u + (n * 39322u >> 16);                            /* 40 to 100 % */
+            fx_toward(base, fx->amber, (65535u - n) * 4u / 5u, c);
+            break;
+        }
+        case ZBC_EFFECT_SPARKLE: {
+            const uint32_t s = fx_flash(i, t_ms, chance);
+            fx_toward(base, fx->white, s, c);
+            b = 29491u + (s * 36045u >> 16);                            /* 45 to 100 % */
+            break;
+        }
+        default:
+            break;
+        }
+        strip_put(c, (uint32_t)(((uint64_t)duty * b) >> 16), true, at, rgbw, &buf[i * bpp]);
+    }
+}
+
+/* `w` of STRIP_MIX_ONE of the way from frame `a` to frame `b`, into `b`: an
+ * effect comes in, or goes, from whatever the strip showed. */
+static void strip_bytes_blend(const uint8_t *a, uint8_t *b, size_t len, uint32_t w)
+{
+    if (w >= STRIP_MIX_ONE) {
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        b[i] = (uint8_t)strip_lerp(a[i], b[i], w, STRIP_MIX_ONE);
+    }
+}
+/* >>> end host-test region: effects <<< */
+
 /* How often a lit strip is sent the frame it already shows - see led_strip_out.h. */
 #define STRIP_REFRESH_US  1000000LL
+/* A comparison for calibration (local_light_compare) ends on its own after this. */
+#define STRIP_COMPARE_US  (5 * 60 * 1000000LL)
+/* An effect comes in, goes, or gives way to another over this. */
+#define FX_BLEND_DS       8
 
 /* What a strip is, beyond a light: only a strip pays for it. */
 typedef struct {
     led_strip_out_t *out;             /* NULL: no channel, the strip stays dark */
-    uint16_t         pixels;
-    uint8_t          order, flags;
+    strip_geom_t     geom;
     uint8_t          symbols;         /* of channel memory, in 48s */
+    /* The LEDs' colours (led_mix.h), and what they were worked out from. */
+    strip_model_t    model;
+    uint16_t         white_k;
+    uint8_t          gain[3];
     /* A colour temperature: `to` follows the light's `mireds` ramp, as a tunable
      * white light's channels do. Otherwise `shown` is the gradient asked for. */
     bool             ct;
@@ -907,12 +1313,25 @@ typedef struct {
     zbc_gradient_t   shown;
     strip_colors_t   from, to;
     ramp_t           mix;             /* 0 to STRIP_MIX_ONE, from `from` to `to` */
+    /* An effect over the colours; fx.effect ZBC_EFFECT_NONE is none. Its clock
+     * starts at fx_t0. One starting, ending or giving way to another blends in
+     * from the frame the strip showed, kept in `snap`. */
+    strip_fx_t       fx;
+    int64_t          fx_t0;
+    ramp_t           fx_blend;        /* 0 to STRIP_MIX_ONE, from `snap` to the frames */
+    /* Calibrating (local_light_compare): the two halves until then; 0, not. */
+    int64_t          compare_until;
+    uint8_t          cmp_w[4], cmp_rgb[4];
     bool             stale;           /* the strip does not show what it should */
+    bool             animating;       /* an effect runs lit, or blends: a frame every FX_FRAME_US */
+    bool             sent_lit;        /* the last frame lit anything: sent again every second */
+    bool             sent_blend;      /* the last frame was blended: one more once the blend is over */
     uint32_t         sent_duty, sent_mix;
     int64_t          sent_us;
-    int64_t          save_due;        /* 0: the colour is as stored */
+    int64_t          save_due;        /* 0: the colour and the effect are as stored */
+    uint8_t         *snap;            /* `len` bytes, after the frame */
     size_t           len;
-    uint8_t          buf[];           /* the frame, while it goes out */
+    uint8_t          buf[];           /* the frame, while it goes out, then `snap` */
 } strip_t;
 
 _Static_assert(RAMP_GLIDE_POINTS == LOCAL_LIGHT_GLIDE_POINTS, "a glide's points are counted in two places");
@@ -1201,14 +1620,78 @@ static void strip_refade_locked(live_light_t *l, int64_t now, uint16_t transitio
     s->save_due = now + SAVE_AFTER_US;
 }
 
+/* An effect starts, ends or gives way to another: the strip blends over from
+ * the frame it shows now. From dark there is nothing to blend from. */
+static void strip_fx_blend_locked(strip_t *s, int64_t now)
+{
+    if (s->sent_lit && !s->compare_until) {
+        memcpy(s->snap, s->buf, s->len);
+        ramp_start(&s->fx_blend, 0, STRIP_MIX_ONE, FX_BLEND_DS, now, RAMP_LINEAR);
+    } else {
+        ramp_settle(&s->fx_blend, STRIP_MIX_ONE);
+    }
+    s->stale = true;
+}
+
+/* An aurora takes the colours the strip shows: given others, it draws its
+ * curtains in those. The other effects read the colours as they draw. */
+static void strip_fx_recolor_locked(strip_t *s, int64_t now)
+{
+    if (s->fx.effect == ZBC_EFFECT_AURORA) {
+        strip_fx_blend_locked(s, now);
+        strip_fx_setup(&s->fx, &s->model, s->fx.effect, s->fx.speed, s->ct ? NULL : &s->shown);
+    }
+}
+
+/* The strip's settings as the table has them: the order of its bytes, its
+ * layout, its LEDs' colours. Whatever of the colours and the effect those
+ * change is worked out again; the channel and the frame's length stay. */
+static void strip_restyle_locked(strip_t *s, const zbc_light_t *c)
+{
+    const uint16_t white_k = c->neutral_k ? c->neutral_k : ZBC_LIGHT_DEFAULT_NEUTRAL_K;
+    const bool     rgbw    = (c->strip_flags & ZBC_STRIP_F_RGBW) != 0;
+    const bool     model   = s->white_k != white_k || s->model.rgbw != rgbw ||
+                             memcmp(s->gain, c->strip_gain, sizeof(s->gain)) != 0;
+    const bool     loop    = ((s->geom.flags ^ c->strip_flags) & ZBC_STRIP_F_LOOP) != 0;
+    s->geom.pixels = c->strip_pixels;
+    s->geom.order  = c->strip_order;
+    s->geom.flags  = c->strip_flags;
+    s->geom.first  = zbc_strip_first_led(c->strip_turn, c->strip_pixels);
+    if (model) {
+        strip_model_init(&s->model, rgbw, white_k, c->strip_gain);
+        s->white_k = white_k;
+        memcpy(s->gain, c->strip_gain, sizeof(s->gain));
+    }
+    if (model || loop) {
+        /* At once: a cross-fade from colours worked out for other LEDs, or laid
+         * out another way, would pass through neither. */
+        if (!s->ct) {
+            strip_colors_gradient(&s->model, &s->shown, (s->geom.flags & ZBC_STRIP_F_LOOP) != 0, &s->to);
+        }
+        s->to_m = 0;                    /* a colour temperature: the next frame works it out */
+        s->from = s->to;
+        ramp_settle(&s->mix, STRIP_MIX_ONE);
+        if (s->fx.effect != ZBC_EFFECT_NONE) {
+            strip_fx_setup(&s->fx, &s->model, s->fx.effect, s->fx.speed, s->ct ? NULL : &s->shown);
+        }
+    }
+    s->compare_until = 0;               /* saving the calibration ends the comparison */
+    s->stale         = true;
+}
+
 /* Sends the strip the frame for where it is now, when that is not the one it
- * has - or, lit, when it has had it for a second. A frame still going out is
- * left to finish; the strip stays stale and the next tick tries again. */
+ * has - or, lit, when it has had it for a second, or an effect's next frame is
+ * due. A frame still going out is left to finish; the strip stays stale and the
+ * next tick tries again. */
 static void apply_strip_locked(live_light_t *l, int64_t now)
 {
     strip_t *s = l->strip;
     if (!s || !s->out || !l->configured) {
         return;
+    }
+    if (s->compare_until && now >= s->compare_until) {
+        s->compare_until = 0;           /* back to what it showed before */
+        s->stale         = true;
     }
     const int64_t  lvl  = l->on ? ramp_now(&l->level, now) : 0;
     const uint32_t duty = zbc_level_to_duty(lvl > 0 ? (uint32_t)lvl : 0, STRIP_DUTY_ONE);
@@ -1217,7 +1700,7 @@ static void apply_strip_locked(live_light_t *l, int64_t now)
         if (m != s->to_m && m > 0) {
             float x, y;
             zbc_kelvin_to_xy((int)(1000000u / m), &x, &y);
-            strip_colors_xy(x, y, &s->to);
+            strip_colors_xy(&s->model, x, y, &s->to);
             s->to_m  = m;
             s->stale = true;
         }
@@ -1226,8 +1709,15 @@ static void apply_strip_locked(live_light_t *l, int64_t now)
     if (mix > STRIP_MIX_ONE) {
         mix = STRIP_MIX_ONE;
     }
-    const bool changed = s->stale || duty != s->sent_duty || mix != s->sent_mix;
-    const bool refresh = duty > 0 && now - s->sent_us >= STRIP_REFRESH_US;
+    const bool comparing = s->compare_until != 0;
+    const bool effect    = !comparing && s->fx.effect != ZBC_EFFECT_NONE;
+    const bool blending  = !comparing && ramp_active(&s->fx_blend, now);
+    const bool lit       = comparing || duty > 0;
+    s->animating = blending || (effect && duty > 0);
+    const bool changed = s->stale || (s->sent_blend && !blending) ||
+                         (!comparing && (duty != s->sent_duty || mix != s->sent_mix ||
+                                         (s->animating && now - s->sent_us >= FX_FRAME_US)));
+    const bool refresh = lit && now - s->sent_us >= STRIP_REFRESH_US;
     if (!changed && !refresh) {
         return;
     }
@@ -1235,15 +1725,27 @@ static void apply_strip_locked(live_light_t *l, int64_t now)
         s->stale = true;
         return;
     }
-    strip_render(&s->from, &s->to, mix, duty, s->pixels, s->order, s->flags, s->buf);
+    if (comparing) {
+        strip_render_compare(s->cmp_w, s->cmp_rgb, &s->geom, s->buf);
+    } else if (effect) {
+        strip_fx_render(&s->fx, &s->from, &s->to, mix, duty, (uint32_t)((now - s->fx_t0) / 1000), &s->geom,
+                        s->buf);
+    } else {
+        strip_render(&s->from, &s->to, mix, duty, &s->geom, s->buf);
+    }
+    if (blending) {
+        strip_bytes_blend(s->snap, s->buf, s->len, (uint32_t)ramp_now(&s->fx_blend, now));
+    }
     if (led_strip_out_send(s->out, s->buf, s->len) != ESP_OK) {
         s->stale = true;
         return;
     }
-    s->stale     = false;
-    s->sent_duty = duty;
-    s->sent_mix  = mix;
-    s->sent_us   = now;
+    s->stale      = false;
+    s->sent_lit   = lit;
+    s->sent_blend = blending;
+    s->sent_duty  = duty;
+    s->sent_mix   = mix;
+    s->sent_us    = now;
 }
 
 /* The light's outputs for where it is now, whichever kind drives them. */
@@ -1272,6 +1774,7 @@ static void fade_task(void *arg)
         zbc_light_state_t states[CONFIG_ZBC_MAX_LIGHTS];
         uint16_t          gids[LED_STRIP_OUT_MAX];
         zbc_gradient_t    grads[LED_STRIP_OUT_MAX];
+        uint8_t           gfx[LED_STRIP_OUT_MAX][2];
         int               saves    = 0;
         int               gsaves   = 0;
         bool              active   = false;
@@ -1305,17 +1808,22 @@ static void fade_task(void *arg)
 
             if (l->strip) {
                 strip_t *s = l->strip;
-                if (s->stale) {
-                    active = true;      /* a frame was still going out: again next tick */
-                } else if (s->sent_duty > 0) {
+                if (s->stale || s->animating) {
+                    active = true;      /* a frame was still going out, or an effect runs: again next tick */
+                } else if (s->sent_lit) {
                     const int64_t due = s->sent_us + STRIP_REFRESH_US;
                     if (!next_due || due < next_due) {
                         next_due = due;
                     }
                 }
+                if (s->compare_until && (!next_due || s->compare_until < next_due)) {
+                    next_due = s->compare_until;
+                }
                 if (s->save_due && s->save_due <= now && gsaves < LED_STRIP_OUT_MAX) {
-                    gids[gsaves]  = l->id;
-                    grads[gsaves] = s->ct ? (zbc_gradient_t){ 0 } : s->shown;
+                    gids[gsaves]   = l->id;
+                    grads[gsaves]  = s->ct ? (zbc_gradient_t){ 0 } : s->shown;
+                    gfx[gsaves][0] = s->fx.effect;
+                    gfx[gsaves][1] = s->fx.speed;
                     gsaves++;
                     s->save_due = 0;
                 } else if (s->save_due && (!next_due || s->save_due < next_due)) {
@@ -1366,6 +1874,7 @@ static void fade_task(void *arg)
         }
         for (int s = 0; s < gsaves; s++) {
             light_db_save_gradient(gids[s], &grads[s]);
+            light_db_save_effect(gids[s], gfx[s][0], gfx[s][1]);
         }
 
         TickType_t wait = portMAX_DELAY;
@@ -1740,8 +2249,8 @@ void local_lights_reload(void)
         l->boot       = c->boot;
         l->mix        = c->mix;
         l->pwm_hz     = pwm ? c->pwm_hz : 0;
-        l->cold_m     = 1000000u / (strip ? ZBC_STRIP_COLD_K : c->cold_k);
-        l->warm_m     = 1000000u / (strip ? ZBC_STRIP_WARM_K : c->warm_k);
+        l->cold_m     = 1000000u / c->cold_k;
+        l->warm_m     = 1000000u / c->warm_k;
         /* A two-channel light has no neutral; the midpoint keeps the three in order. */
         l->neutral_m  = c->kind == ZBC_LIGHT_CNW && c->neutral_k ? 1000000u / c->neutral_k
                                                                  : (l->cold_m + l->warm_m) / 2;
@@ -1784,41 +2293,49 @@ void local_lights_reload(void)
         if (strip) {
             const uint8_t symbols = (uint8_t)(led_strip_out_symbols(strips_seen, strips) / 48);
             strips_seen++;
-            strip_t *was = same_wiring ? old->strip : NULL;
-            if (was && was->out && was->pixels == c->strip_pixels && was->flags == c->strip_flags &&
-                was->order == c->strip_order && was->symbols == symbols && old->active_low == c->active_low) {
-                l->strip      = was;       /* as it is: saving the editor does not flash it */
+            strip_t   *was  = same_wiring ? old->strip : NULL;
+            const bool rgbw = (c->strip_flags & ZBC_STRIP_F_RGBW) != 0;
+            if (was && was->out && was->geom.pixels == c->strip_pixels && was->model.rgbw == rgbw &&
+                was->symbols == symbols && old->active_low == c->active_low) {
+                /* The same channel and the same frame: saving the editor does not
+                 * flash it, and whatever else changed is redrawn in place. */
+                l->strip      = was;
                 l->configured = true;
+                strip_restyle_locked(was, c);
             } else {
                 const size_t len = strip_bytes(c->strip_pixels, c->strip_flags);
-                strip_t     *s   = calloc(1, sizeof(*s) + len);
+                strip_t     *s   = calloc(1, sizeof(*s) + 2 * len);
                 if (!s) {
                     ESP_LOGW(TAG, "Wired light %u left dark: no memory for %u pixels", (unsigned)c->id,
                              (unsigned)c->strip_pixels);
                     l->used = false;
                     continue;
                 }
-                s->pixels  = c->strip_pixels;
-                s->order   = c->strip_order;
-                s->flags   = c->strip_flags;
                 s->symbols = symbols;
                 s->len     = len;
-                s->stale   = true;
+                s->snap    = s->buf + len;
+                s->geom    = (strip_geom_t){ .pixels = c->strip_pixels, .flags = c->strip_flags };
                 ramp_settle(&s->mix, STRIP_MIX_ONE);
+                ramp_settle(&s->fx_blend, STRIP_MIX_ONE);
                 if (was) {
-                    /* The same strip with another length or order: its colour stays. */
-                    s->ct       = was->ct;
-                    s->shown    = was->shown;
-                    s->from     = was->from;
-                    s->to       = was->to;
-                    s->mix      = was->mix;
-                    s->save_due = was->save_due;
-                    s->to_m     = 0;
-                } else if (light_db_load_gradient(c->id, &s->shown)) {
-                    strip_colors_gradient(&s->shown, &s->to);
+                    /* The same strip with another length or another kind of LED:
+                     * its colour and its effect stay. */
+                    s->ct        = was->ct;
+                    s->shown     = was->shown;
+                    s->save_due  = was->save_due;
+                    s->fx.effect = was->fx.effect;
+                    s->fx.speed  = was->fx.speed;
+                    s->fx_t0     = was->fx_t0;
                 } else {
-                    s->ct = true;          /* the white boot_state gave it */
+                    s->ct = !light_db_load_gradient(c->id, &s->shown);   /* none: the white boot_state gave it */
+                    uint8_t effect, speed;
+                    if (light_db_load_effect(c->id, &effect, &speed)) {
+                        s->fx.effect = effect;
+                        s->fx.speed  = speed;
+                        s->fx_t0     = now;
+                    }
                 }
+                strip_restyle_locked(s, c);    /* white_k 0: the LEDs and the colours worked out */
                 l->strip = s;
             }
         }
@@ -2018,13 +2535,16 @@ void local_lights_save_all(void)
     zbc_light_state_t states[CONFIG_ZBC_MAX_LIGHTS];
     uint16_t          gids[LED_STRIP_OUT_MAX];
     zbc_gradient_t    grads[LED_STRIP_OUT_MAX];
+    uint8_t           gfx[LED_STRIP_OUT_MAX][2];
     int               n = 0, gn = 0;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < CONFIG_ZBC_MAX_LIGHTS; i++) {
         live_light_t *l = &s_live[i];
         if (l->used && l->strip && gn < LED_STRIP_OUT_MAX) {
-            gids[gn]  = l->id;
-            grads[gn] = l->strip->ct ? (zbc_gradient_t){ 0 } : l->strip->shown;
+            gids[gn]   = l->id;
+            grads[gn]  = l->strip->ct ? (zbc_gradient_t){ 0 } : l->strip->shown;
+            gfx[gn][0] = l->strip->fx.effect;
+            gfx[gn][1] = l->strip->fx.speed;
             gn++;
             l->strip->save_due = 0;
         }
@@ -2042,6 +2562,7 @@ void local_lights_save_all(void)
     }
     for (int i = 0; i < gn; i++) {
         light_db_save_gradient(gids[i], &grads[i]);
+        light_db_save_effect(gids[i], gfx[i][0], gfx[i][1]);
     }
 }
 
@@ -2158,6 +2679,10 @@ static esp_err_t lock_light(uint16_t id, need_t need, live_light_t **out)
 
 static void unlock_changed(live_light_t *l, int64_t now)
 {
+    if (l->strip && l->strip->compare_until) {
+        l->strip->compare_until = 0;    /* a command ends a comparison */
+        l->strip->stale         = true;
+    }
     mark_dirty(l, now);
     xSemaphoreGive(s_lock);
     zbc_state_bump();                 /* a wired light is a device the page shows */
@@ -2372,6 +2897,7 @@ esp_err_t local_light_glide(uint16_t id, const uint8_t *level, const uint16_t *m
         strip_refade_locked(l, now, transition_ds);
         l->strip->ct   = true;
         l->strip->to_m = 0;
+        strip_fx_recolor_locked(l->strip, now);
     }
     if (mireds && (zbc_light_tunable(l->kind) || l->strip)) {
         for (int i = 0; i < n; i++) {
@@ -2409,6 +2935,7 @@ esp_err_t local_light_set_ct(uint16_t id, uint16_t mireds, uint16_t transition_d
         l->strip->ct   = true;
         l->strip->to_m = 0;
         ramp_settle(&l->mireds, m);
+        strip_fx_recolor_locked(l->strip, now);
         unlock_changed(l, now);
         return ESP_OK;
     }
@@ -2443,12 +2970,16 @@ esp_err_t local_light_set_gradient(uint16_t id, const zbc_gradient_t *g, uint16_
     if (err != ESP_OK) {
         return err;
     }
-    const int64_t now = esp_timer_get_time();
-    strip_t      *s   = l->strip;
+    const int64_t now  = esp_timer_get_time();
+    strip_t      *s    = l->strip;
+    const bool    same = !s->ct && zbc_gradient_near(&s->shown, g, 0);
     strip_refade_locked(l, now, transition_ds);
-    strip_colors_gradient(g, &s->to);
+    strip_colors_gradient(&s->model, g, (s->geom.flags & ZBC_STRIP_F_LOOP) != 0, &s->to);
     s->ct    = false;
     s->shown = *g;
+    if (!same) {
+        strip_fx_recolor_locked(s, now);
+    }
     unlock_changed(l, now);
     return ESP_OK;
 }
@@ -2472,6 +3003,85 @@ bool local_light_gradient(uint16_t id, zbc_gradient_t *out)
     }
     xSemaphoreGive(s_lock);
     return have;
+}
+
+esp_err_t local_light_set_effect(uint16_t id, int effect, uint8_t speed)
+{
+    if (effect < 0 || effect >= ZBC_EFFECT_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    live_light_t   *l;
+    const esp_err_t err = lock_light(id, NEED_COLOR, &l);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (effect != ZBC_EFFECT_NONE && !(ZBC_EFFECTS_STRIP & ZBC_EFFECT_BIT(effect))) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    const int64_t now = esp_timer_get_time();
+    strip_t      *s   = l->strip;
+    if (effect != s->fx.effect) {
+        strip_fx_blend_locked(s, now);
+        strip_fx_setup(&s->fx, &s->model, effect, speed, s->ct ? NULL : &s->shown);
+        s->fx_t0 = now;
+    } else if (speed != s->fx.speed) {
+        /* The same point of its cycle at the new speed: no jump to blend over. */
+        const strip_fx_t was = s->fx;
+        strip_fx_setup(&s->fx, &s->model, effect, speed, s->ct ? NULL : &s->shown);
+        s->fx_t0 = now - (int64_t)strip_fx_retime(&was, &s->fx, (uint32_t)((now - s->fx_t0) / 1000)) * 1000;
+    }
+    s->stale    = true;
+    s->save_due = now + SAVE_AFTER_US;
+    unlock_changed(l, now);
+    return ESP_OK;
+}
+
+bool local_light_effect(uint16_t id, uint8_t *effect, uint8_t *speed)
+{
+    if (!s_lock) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const live_light_t *l    = find_locked(id);
+    const bool          have = l && l->strip && l->configured;
+    if (have && effect) {
+        *effect = l->strip->fx.effect;
+    }
+    if (have && speed) {
+        *speed = l->strip->fx.speed;
+    }
+    xSemaphoreGive(s_lock);
+    return have;
+}
+
+esp_err_t local_light_compare(uint16_t id, const uint8_t gain_pct[3], bool on)
+{
+    live_light_t   *l;
+    const esp_err_t err = lock_light(id, NEED_COLOR, &l);
+    if (err != ESP_OK) {
+        return err;
+    }
+    strip_t *s = l->strip;
+    if (!s->model.rgbw) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (on) {
+        zbc_led_model_t m;
+        zbc_led_model_init(&m, s->white_k, gain_pct);
+        strip_compare_bytes(&m, s->cmp_w, s->cmp_rgb);
+        s->compare_until = esp_timer_get_time() + STRIP_COMPARE_US;
+        if (!s->compare_until) {
+            s->compare_until = 1;
+        }
+    } else {
+        s->compare_until = 0;
+    }
+    s->stale = true;
+    xSemaphoreGive(s_lock);
+    wake();
+    return ESP_OK;
 }
 
 esp_err_t local_light_stop(uint16_t id)

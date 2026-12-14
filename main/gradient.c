@@ -49,6 +49,29 @@ void zbc_gradient_at(const zbc_gradient_t *g, float pos, float *x, float *y)
     blend_at(xs, ys, n, pos, x, y);
 }
 
+void zbc_gradient_loop_at(const zbc_gradient_t *g, float pos, float *x, float *y)
+{
+    const int n = zbc_gradient_valid(g) ? g->n : 0;
+    if (n <= 1) {
+        zbc_gradient_at(g, 0.0f, x, y);
+        return;
+    }
+    float f = pos - (float)(int)pos;  /* no floorf: no math.h */
+    if (f < 0.0f) {
+        f += 1.0f;
+    }
+    const float s = f * (float)n;
+    int         i = (int)s;
+    if (i >= n) {
+        i = n - 1;
+    }
+    const int   j = (i + 1) % n;
+    const float t = s - (float)i;
+    const float x0 = (float)g->x[i] / 65536.0f, y0 = (float)g->y[i] / 65536.0f;
+    *x = x0 + ((float)g->x[j] / 65536.0f - x0) * t;
+    *y = y0 + ((float)g->y[j] / 65536.0f - y0) * t;
+}
+
 float zbc_gradient_pixel_pos(int i, int n)
 {
     if (n <= 1) {
@@ -156,18 +179,7 @@ static size_t put_params(const zbc_gradient_t *g, uint8_t *out)
 
 size_t zbc_hue_gradient_encode(const zbc_gradient_t *g, uint16_t fade, uint8_t *out, size_t cap)
 {
-    if (!zbc_gradient_valid(g) || !out || cap < (size_t)(2 + 2 + 5 + 3 * g->n + 2)) {
-        return 0;
-    }
-    const uint16_t flags = ZBC_HUE_F_FADE | ZBC_HUE_F_COLORS | ZBC_HUE_F_PARAMS;
-    size_t at = 0;
-    out[at++] = (uint8_t)flags;
-    out[at++] = (uint8_t)(flags >> 8);
-    out[at++] = (uint8_t)fade;
-    out[at++] = (uint8_t)(fade >> 8);
-    at += put_colors(g, &out[at]);
-    at += put_params(g, &out[at]);
-    return at;
+    return g ? zbc_hue_command_encode(g, fade, -1, 0, out, cap) : 0;
 }
 
 bool zbc_hue_state_decode(const uint8_t *buf, size_t len, zbc_hue_state_t *out)
@@ -260,7 +272,8 @@ size_t zbc_hue_state_encode(const zbc_hue_state_t *st, uint8_t *out, size_t cap)
         return 0;
     }
     const bool gradient = (st->flags & ZBC_HUE_F_COLORS) && zbc_gradient_valid(&st->gradient);
-    uint16_t   flags    = st->flags & (ZBC_HUE_F_ON | ZBC_HUE_F_BRIGHTNESS | ZBC_HUE_F_XY);
+    uint16_t   flags    = st->flags & (ZBC_HUE_F_ON | ZBC_HUE_F_BRIGHTNESS | ZBC_HUE_F_XY | ZBC_HUE_F_EFFECT |
+                                       ZBC_HUE_F_EFFECT_SPEED);
     if (gradient) {
         flags |= ZBC_HUE_F_COLORS | ZBC_HUE_F_PARAMS;
     }
@@ -268,7 +281,9 @@ size_t zbc_hue_state_encode(const zbc_hue_state_t *st, uint8_t *out, size_t cap)
     need += (flags & ZBC_HUE_F_ON) ? 1 : 0;
     need += (flags & ZBC_HUE_F_BRIGHTNESS) ? 1 : 0;
     need += (flags & ZBC_HUE_F_XY) ? 4 : 0;
+    need += (flags & ZBC_HUE_F_EFFECT) ? 1 : 0;
     need += gradient ? (size_t)(5 + 3 * st->gradient.n + 2) : 0;
+    need += (flags & ZBC_HUE_F_EFFECT_SPEED) ? 1 : 0;
     if (cap < need) {
         return 0;
     }
@@ -287,8 +302,18 @@ size_t zbc_hue_state_encode(const zbc_hue_state_t *st, uint8_t *out, size_t cap)
         out[at++] = (uint8_t)st->y;
         out[at++] = (uint8_t)(st->y >> 8);
     }
+    /* In the decoder's order, which is not the order of the bits: the effect
+     * after the fade, its speed after the colours. */
+    if (flags & ZBC_HUE_F_EFFECT) {
+        out[at++] = st->effect;
+    }
     if (gradient) {
         at += put_colors(&st->gradient, &out[at]);
+    }
+    if (flags & ZBC_HUE_F_EFFECT_SPEED) {
+        out[at++] = st->effect_speed;
+    }
+    if (gradient) {
         at += put_params(&st->gradient, &out[at]);
     }
     return at;
@@ -297,4 +322,99 @@ size_t zbc_hue_state_encode(const zbc_hue_state_t *st, uint8_t *out, size_t cap)
 uint16_t zbc_hue_fade_from_ds(uint16_t transition_ds)
 {
     return transition_ds;
+}
+
+/* ---------------------------------------------------------------- effects */
+
+static const struct {
+    const char *name;
+    uint8_t     code;
+} EFFECTS[ZBC_EFFECT_COUNT] = {
+    [ZBC_EFFECT_NONE]       = { "none", 0x00 },
+    [ZBC_EFFECT_RAINBOW]    = { "rainbow", 0x03 },
+    [ZBC_EFFECT_AURORA]     = { "aurora", 0x80 },
+    [ZBC_EFFECT_CANDLE]     = { "candle", 0x01 },
+    [ZBC_EFFECT_FIREPLACE]  = { "fireplace", 0x02 },
+    [ZBC_EFFECT_SPARKLE]    = { "sparkle", 0x0a },
+    [ZBC_EFFECT_OPAL]       = { "opal", 0x0b },
+    [ZBC_EFFECT_GLISTEN]    = { "glisten", 0x0c },
+    [ZBC_EFFECT_UNDERWATER] = { "underwater", 0x0e },
+    [ZBC_EFFECT_COSMOS]     = { "cosmos", 0x0f },
+    [ZBC_EFFECT_SUNBEAM]    = { "sunbeam", 0x10 },
+    [ZBC_EFFECT_ENCHANT]    = { "enchant", 0x11 },
+};
+
+const char *zbc_effect_name(int effect)
+{
+    return effect >= 0 && effect < ZBC_EFFECT_COUNT ? EFFECTS[effect].name : NULL;
+}
+
+int zbc_effect_from_name(const char *name)
+{
+    for (int e = 0; name && e < ZBC_EFFECT_COUNT; e++) {
+        if (strcmp(name, EFFECTS[e].name) == 0) {
+            return e;
+        }
+    }
+    return -1;
+}
+
+uint8_t zbc_effect_code(int effect)
+{
+    return effect >= 0 && effect < ZBC_EFFECT_COUNT ? EFFECTS[effect].code : 0;
+}
+
+int zbc_effect_from_code(uint8_t code)
+{
+    for (int e = 0; e < ZBC_EFFECT_COUNT; e++) {
+        if (EFFECTS[e].code == code) {
+            return e;
+        }
+    }
+    return -1;
+}
+
+size_t zbc_hue_effect_encode(int effect, uint8_t speed, uint8_t *out, size_t cap)
+{
+    return effect >= 0 ? zbc_hue_command_encode(NULL, 0, effect, speed, out, cap) : 0;
+}
+
+size_t zbc_hue_command_encode(const zbc_gradient_t *g, uint16_t fade, int effect, uint8_t speed, uint8_t *out,
+                              size_t cap)
+{
+    const bool colours = g != NULL;
+    const bool fx      = effect >= 0;
+    if (!out || (!colours && !fx) || (colours && !zbc_gradient_valid(g)) || effect >= ZBC_EFFECT_COUNT) {
+        return 0;
+    }
+    /* Ending an effect is the effect byte alone: a speed for nothing is a
+     * field a lamp might take for a malformed frame. */
+    const bool     run   = fx && effect != ZBC_EFFECT_NONE;
+    const uint16_t flags = (uint16_t)((colours ? ZBC_HUE_F_FADE | ZBC_HUE_F_COLORS | ZBC_HUE_F_PARAMS : 0) |
+                                      (fx ? ZBC_HUE_F_EFFECT : 0) | (run ? ZBC_HUE_F_EFFECT_SPEED : 0));
+    const size_t   need  = 2 + (colours ? (size_t)(2 + 5 + 3 * g->n + 2) : 0) + (fx ? 1 : 0) + (run ? 1 : 0);
+    if (cap < need) {
+        return 0;
+    }
+    /* The decoder's order: fade, effect, colours, speed, the layout. */
+    size_t at = 0;
+    out[at++] = (uint8_t)flags;
+    out[at++] = (uint8_t)(flags >> 8);
+    if (colours) {
+        out[at++] = (uint8_t)fade;
+        out[at++] = (uint8_t)(fade >> 8);
+    }
+    if (fx) {
+        out[at++] = EFFECTS[effect].code;
+    }
+    if (colours) {
+        at += put_colors(g, &out[at]);
+    }
+    if (run) {
+        out[at++] = speed;
+    }
+    if (colours) {
+        at += put_params(g, &out[at]);
+    }
+    return at;
 }

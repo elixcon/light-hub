@@ -140,6 +140,7 @@ static cJSON *light_to_json(const zbc_light_t *l)
     if (strip) {
         cJSON_AddItemToArray(feat, cJSON_CreateString("color"));
         cJSON_AddItemToArray(feat, cJSON_CreateString("gradient"));
+        cJSON_AddItemToArray(feat, cJSON_CreateString("effects"));
     }
     if (st.on < 0) {
         cJSON_AddNullToObject(ep, "on");
@@ -153,8 +154,8 @@ static cJSON *light_to_json(const zbc_light_t *l)
     }
     if (tunable) {
         add_kelvin(ep, "kelvin", st.mireds > 0 ? st.mireds : ZBC_UNKNOWN);
-        cJSON_AddNumberToObject(ep, "min_kelvin", strip ? ZBC_STRIP_WARM_K : l->warm_k);
-        cJSON_AddNumberToObject(ep, "max_kelvin", strip ? ZBC_STRIP_COLD_K : l->cold_k);
+        cJSON_AddNumberToObject(ep, "min_kelvin", l->warm_k);
+        cJSON_AddNumberToObject(ep, "max_kelvin", l->cold_k);
         cJSON_AddStringToObject(ep, "color_mode", colour ? "color" : "color_temp");
     } else {
         cJSON_AddNullToObject(ep, "kelvin");
@@ -168,6 +169,11 @@ static cJSON *light_to_json(const zbc_light_t *l)
         gradient_to_json(ep, &g, "shown");
     } else if (strip) {
         cJSON_AddNullToObject(ep, "gradient");
+    }
+    if (strip) {
+        uint8_t effect = ZBC_EFFECT_NONE, speed = 0;
+        local_light_effect(l->id, &effect, &speed);
+        effects_to_json(ep, ZBC_EFFECTS_STRIP, effect, speed, NULL);
     }
     cJSON *curves = cJSON_AddObjectToObject(ep, "curves");
     cJSON_AddBoolToObject(curves, "level", false);
@@ -220,7 +226,7 @@ static esp_err_t light_result(httpd_req_t *req, esp_err_t err)
     return send_error(req, "404 Not Found", "unknown light");
 }
 
-/* /api/devices/{ieee}[/ep/1/{onoff,level,color_temp,gradient}]: the wired lights, as the hub's
+/* /api/devices/{ieee}[/ep/1/{onoff,level,color_temp,gradient,effect}]: the wired lights, as the hub's
  * editor reaches them. Curves and rooms are the hub's, so they are not here. */
 static esp_err_t device_dispatch(httpd_req_t *req)
 {
@@ -297,6 +303,16 @@ static esp_err_t device_dispatch(httpd_req_t *req)
         if (!gradient_from_json(json, &g)) {
             err = local_light_set_gradient(id, &g, ds);
         }
+    } else if (strcmp(tail, "effect") == 0) {
+        /* An LED strip's effect, over its colours. */
+        int         effect = ZBC_EFFECT_NONE;
+        uint8_t     speed  = 0;
+        const char *why    = effect_from_json(json, &effect, &speed);
+        if (why) {
+            cJSON_Delete(json);
+            return send_error(req, "400 Bad Request", why);
+        }
+        err = local_light_set_effect(id, effect, speed);
     }
     cJSON_Delete(json);
     return light_result(req, err);

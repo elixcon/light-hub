@@ -96,6 +96,22 @@ esp_err_t local_light_set_xy(uint16_t id, uint16_t x, uint16_t y, uint16_t trans
 /* The colours a strip was last given, one or more. False for a strip showing a
  * colour temperature, and for any other light. `out` may be NULL. */
 bool      local_light_gradient(uint16_t id, zbc_gradient_t *out);
+/* An effect on a strip (gradient.h), over its colours and at its level, which
+ * go on as they were: a colour sent while one runs becomes its colour, and off
+ * is dark until on again brings it back. ZBC_EFFECT_NONE ends it. Stored, so
+ * a power-on that brings the light back brings its effect. ESP_ERR_NOT_SUPPORTED
+ * for any light but a strip, and for an effect a strip does not run
+ * (ZBC_EFFECTS_STRIP). */
+esp_err_t local_light_set_effect(uint16_t id, int effect, uint8_t speed);
+/* The effect a strip runs, ZBC_EFFECT_NONE for none. False for any other
+ * light. Either pointer may be NULL. */
+bool      local_light_effect(uint16_t id, uint8_t *effect, uint8_t *speed);
+/* Calibrating an RGBW strip (led_mix.h): the first half of it shows the white
+ * LED alone and the rest the same light from red, green and blue at
+ * `gain_pct` (percent, 0 is 100), whatever it showed, until this is called
+ * with `on` false, five minutes pass, the light is saved or any command
+ * reaches it. ESP_ERR_NOT_SUPPORTED for a light that is not an RGBW strip. */
+esp_err_t local_light_compare(uint16_t id, const uint8_t gain_pct[3], bool on);
 /* Ends a level ramp where it has got to. A fade out is left to finish. */
 esp_err_t local_light_stop(uint16_t id);
 

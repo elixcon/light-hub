@@ -143,9 +143,14 @@ with `arg`, a percentage. `sun_down` holds between sunset and sunrise at the loc
 [Adaptive Lighting](lighting.md#adaptive-lighting), and needs no room or light. Without a location,
 or before the clock is set, it holds: a room is lit rather than left dark.
 
-`do` is one of `none`, `on`, `off`, `toggle`, `set`, `dim_up`, `dim_down`, `dim_cycle` or
-`adaptive`. `adaptive` (start [Adaptive Lighting](lighting.md#adaptive-lighting)) works on rooms
-only.
+`do` is one of `none`, `on`, `off`, `toggle`, `set`, `dim_up`, `dim_down`, `dim_cycle`,
+`adaptive` or `effect`. `adaptive` (start [Adaptive Lighting](lighting.md#adaptive-lighting)) works
+on rooms only. `effect` starts an [effect](lighting.md#effects), named in `effect`, at `speed` (0 the
+slowest to 255, 128 when left out), or ends one with `"effect":"none"`:
+`{"group":1,"when":"always","do":"effect","effect":"candle","speed":68}`. A rule keeps the speed in
+sixteen steps, rounded down to a multiple of 17. On a room the effect goes to each light that offers
+it, and the others are left as they are; a rule for one light that does not offer it is refused.
+The page offers the action only where a light runs effects.
 
 ## Delayed actions
 

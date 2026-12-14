@@ -46,7 +46,7 @@ static inline bool zbc_short_known(uint16_t short_addr)
 #define ZBC_FEAT_COLOR_XY   (1u << 4)  /* colour, CIE xy only */
 #define ZBC_FEAT_ANY_COLOR  (ZBC_FEAT_COLOR_HS | ZBC_FEAT_COLOR_XY)
 /* This endpoint sends us button presses - a wireless remote, or a wall switch
- * with no lamp behind it. Bits 11..15 are still free; a bit is stored with the
+ * with no lamp behind it. Bits 12..15 are still free; a bit is stored with the
  * features word, where a new field of zbc_endpoint_t would need a place in the
  * stored record (device_db.c, dr_encode) as well. */
 #define ZBC_FEAT_SWITCH     (1u << 5)
@@ -75,6 +75,12 @@ static inline bool zbc_short_known(uint16_t short_addr)
  * list tells them apart; which it is shows when a gradient is sent
  * (zb_coordinator.h, zb_set_gradient). A wired LED strip has it as well. */
 #define ZBC_FEAT_GRADIENT      (1u << 10)
+/* A lamp that may run an effect (gradient.h): Philips' state cluster on any
+ * light, white ambiance included. A Light Node's strip is offered the strip's
+ * effects (ZBC_EFFECTS_STRIP), any other lamp Hue's; whether it takes one
+ * shows when one is sent (zb_coordinator.h, zb_set_effect). A wired LED strip
+ * has it as well. */
+#define ZBC_FEAT_EFFECTS       (1u << 11)
 
 /* Attributes we track per endpoint, addressed by this enum so one setter serves
  * every ZCL attribute we care about. */

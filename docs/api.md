@@ -48,10 +48,13 @@ Every command answers `202`, and the lamp's own report decides the final state. 
 device that has stopped answering gets `503`.
 
 Each endpoint in `/api/devices` has a `features` list (`onoff`, `brightness`, `color_temp`, `color`,
-`gradient`) and the lamp's physical `min_kelvin` and `max_kelvin`, so a client never has to guess
-what a light can do. An endpoint with `gradient` also has a `gradient` member: `null`, or its
-`colors` (`[{"hue","sat"}, ...]`, from the strip's start to its end) and a `state` of `pending`,
-`shown` or `not_taken` (see [Gradients](lighting.md#gradients)). With a level curve active, bind a slider to `input_pct`, not `brightness_pct` (see [Response
+`gradient`, `effects`) and the lamp's physical `min_kelvin` and `max_kelvin`, so a client never has
+to guess what a light can do. An endpoint with `gradient` also has a `gradient` member: `null`, or
+its `colors` (`[{"hue","sat"}, ...]`, from the strip's start to its end) and a `state` of `pending`,
+`shown` or `not_taken` (see [Gradients](lighting.md#gradients)). One with `effects` has `effects`,
+the names of those it offers, and `effect`: `null` while it runs none, or its `name`, `speed` and
+`state` as for a gradient. `"name":"none"` is an effect being ended (see
+[Effects](lighting.md#effects)). With a level curve active, bind a slider to `input_pct`, not `brightness_pct` (see [Response
 curves](lighting.md#setting-curves-from-a-script)). A remote's endpoint has `switch` and a motion
 sensor's `motion`, with `reports_clear` saying whether the sensor reports the end of motion itself
 (see [motion sensors](buttons-and-remotes.md#motion-sensors)). An endpoint shown in Matter on its
@@ -92,6 +95,7 @@ polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tab
 | `POST` | `/api/devices/{ieee}/ep/{ep}/color_temp` | `{"kelvin":2700}` |
 | `POST` | `/api/devices/{ieee}/ep/{ep}/color` | `{"hue":280,"sat":90}`: degrees and percent |
 | `POST` | `/api/devices/{ieee}/ep/{ep}/gradient` | `{"colors":[{"hue":28,"sat":88},{"kelvin":2700}, ...]}`: one to five colours along a strip, each a hue and saturation or a kelvin. One colour is a plain colour, which any colour lamp takes; more need the `gradient` feature, `409` without it |
+| `POST` | `/api/devices/{ieee}/ep/{ep}/effect` | `{"effect":"aurora","speed":128}` starts one of the endpoint's `effects`, speed 0-255 (128 when left out); `{"effect":"none"}` ends it. `409` for an effect the light does not offer, `400` for a name nobody knows |
 | `PATCH` | `/api/devices/{ieee}` | `{"name":"Desk lamp"}` |
 | `POST` | `/api/devices/{ieee}/wifi` | `{"minutes":15}`, optional: asks a [Light Node](light-node.md) to open Wi-Fi until that many minutes without a request. Answers `202`, and `409` for any other device. Its control endpoint then shows `node_wifi` (`off`, `joining`, `station` or `hotspot`) and `node_ip` |
 | `DELETE` | `/api/devices/{ieee}` | asks a lamp to leave and forgets the device (a sleepy remote or sensor is only forgotten); a wired light gives its pin back; a Matter lamp is forgotten, and its device is told to forget the coordinator (RemoveFabric) when it was the device's last lamp |
@@ -100,7 +104,8 @@ polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tab
 | `POST` | `/api/devices/{ieee}/ep/{ep}/curves` | replaces them: `level` points, `chroma` stops; a `null` member clears that part |
 | `DELETE` | `/api/devices/{ieee}/ep/{ep}/curves` | back to passing the brightness straight through |
 | `POST` | `/api/lights` | `{"name":"Porch"}` creates a wired light, answers `id`, `ieee` and `ep` |
-| `PATCH` | `/api/lights/{id}` | its wiring, any subset: `name`, `gpio`, `active_low`, `power_on` (`off`/`on`/`last`), `kind` (`onoff`/`dim`/`cwww`/`cwnwww`/`strip`), for an [LED strip](wired-lights.md#led-strips) `pixels` (1-300), `order` (`grb`/`rgb`/`brg`/`rbg`/`gbr`/`bgr`), `rgbw` and `reversed`, `pwm_hz` (100-19531) for a dimmable or tunable-white light, and for tunable white `gpio_warm`, `cold_kelvin`, `warm_kelvin`, `mix` (`constant`/`full`/`custom`) and `mix_curves` (`{"cold"|"neutral"|"warm": {"points": [[x, y], ...]} \| null}`, x 1 = warm LEDs to 100 = cold, y percent, see [wired lights](wired-lights.md#mixing)), plus `gpio_neutral` and `neutral_kelvin` for three channels; switched and removed through `/api/devices` like any lamp |
+| `POST` | `/api/lights/{id}/compare` | for an RGBW strip's [calibration](wired-lights.md#calibration): `{"red":100,"green":92,"blue":105}` shows the white LED on the first half and the same white from red, green and blue at those values on the second, for five minutes or until any command to the light; `{"off":true}` ends it. Saving `calibration` ends it too. Answers `202`; `409` for any other light or a strip with no data pin |
+| `PATCH` | `/api/lights/{id}` | its wiring, any subset: `name`, `gpio`, `active_low`, `power_on` (`off`/`on`/`last`), `kind` (`onoff`/`dim`/`cwww`/`cwnwww`/`strip`), for an [LED strip](wired-lights.md#led-strips) `pixels` (1-300), `order` (`grb`/`rgb`/`brg`/`rbg`/`gbr`/`bgr`), `rgbw`, `reversed`, `layout` (`line`/`loop`/`mirrored`, see [rings](wired-lights.md#rings)), `first_led` (0 to `pixels` - 1, the LED a ring's first colour is at), `cold_kelvin` and `warm_kelvin` (its range), `white_kelvin` (an RGBW strip's white LED, 1000-10000) and `calibration` (`{"red","green","blue"}`, per cent 25-255, see [calibration](wired-lights.md#calibration)), `pwm_hz` (100-19531) for a dimmable or tunable-white light, and for tunable white `gpio_warm`, `cold_kelvin`, `warm_kelvin`, `mix` (`constant`/`full`/`custom`) and `mix_curves` (`{"cold"|"neutral"|"warm": {"points": [[x, y], ...]} \| null}`, x 1 = warm LEDs to 100 = cold, y percent, see [wired lights](wired-lights.md#mixing)), plus `gpio_neutral` and `neutral_kelvin` for three channels; switched and removed through `/api/devices` like any lamp |
 
 ## Rooms
 

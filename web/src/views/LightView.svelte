@@ -15,13 +15,16 @@
 	import SwitchPointEditor from "$lib/components/SwitchPointEditor.svelte";
 	import MixCurves from "$lib/components/MixCurves.svelte";
 	import GradientCard from "$lib/components/GradientCard.svelte";
+	import EffectCard from "$lib/components/EffectCard.svelte";
+	import StripCalibration from "$lib/components/StripCalibration.svelte";
+	import CtSlider from "$lib/components/CtSlider.svelte";
 	import FirmwareRow from "$lib/components/FirmwareRow.svelte";
 	import ThreadFirmwareRow from "$lib/components/ThreadFirmwareRow.svelte";
 	import NodeWifiCard from "$lib/components/NodeWifiCard.svelte";
 	import MatterExposeRow from "$lib/components/MatterExposeRow.svelte";
 	import { isNode } from "$lib/utils.ts";
 	import { data, pending, key, value, epPct, isRemoteEp, findEp, findGroup, refresh, schedule, seenIeee,
-		setOnOff, setLevel, sendCommand, getOffEpoch } from "$lib/state.svelte.ts";
+		setOnOff, setLevel, sendCommand, sendThrottled, setPending, getOffEpoch } from "$lib/state.svelte.ts";
 	import { api, post, patch, del } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
@@ -38,7 +41,7 @@
 		return parts.length ? parts.join(" · ") : "not measured yet";
 	};
 	import { PINS, PIN_NOTE } from "$lib/buttons.ts";
-	import type { Device, LightKind, LightMix, PowerOn, StripOrder } from "$lib/types.ts";
+	import type { Device, LightKind, LightMix, PowerOn, StripLayout, StripOrder } from "$lib/types.ts";
 	import { curveAt, PRESETS, chromaPresetsFor, clonePoints, clonePath, defaultLevel, defaultPath,
 		switchPoints, switchPointOf, DEFAULT_MIN_K, DEFAULT_MAX_K, type Point, type Stop } from "$lib/curves.ts";
 	import { pathAt, colourOf, rgbCss, isKelvinStop } from "$lib/colorspace.ts";
@@ -61,6 +64,12 @@
 	const maxK = $derived(e?.max_kelvin || DEFAULT_MAX_K);
 
 	const on = $derived(e ? value(ieee, ep, "on", e.on) : null);
+	/* The node's "Try it" colour temperature, straight to the light. */
+	const ctK = $derived(e ? value(ieee, ep, "kelvin", e.kelvin ?? Math.round((minK + maxK) / 2)) : minK);
+	function setCt(k: number) {
+		setPending(key(ieee, ep, "kelvin"), k);
+		sendThrottled(`/api/devices/${ieee}/ep/${ep}/color_temp`, { kelvin: k });
+	}
 	/* The "Try it" slider of a light that can only switch sends nothing, so its
 	 * value stays here rather than in `pending`, which only a command clears. */
 	let tryPct = $state<number | null>(null);
@@ -197,12 +206,14 @@
 	const pwm = $derived(tunable || d?.kind === "dim");
 	/* Addressable LEDs on a data pin: they dim themselves. */
 	const strip = $derived(d?.kind === "strip");
+	const ring = $derived(strip && (d?.layout ?? "line") !== "line");
+	const LAYOUTS: [StripLayout, string][] = [["line", "Strip, end to end"], ["loop", "Ring, closed loop"], ["mirrored", "Ring, mirrored"]];
 	const ORDERS: [StripOrder, string][] = [["grb", "GRB — WS2812B, SK6812"], ["rgb", "RGB — WS2811"], ["brg", "BRG"],
 		["rbg", "RBG"], ["gbr", "GBR"], ["bgr", "BGR"]];
 	type Wiring = Partial<{ kind: LightKind; gpio: number | null; gpio_warm: number | null; gpio_neutral: number | null;
 		active_low: boolean; power_on: PowerOn; pwm_hz: number; cold_kelvin: number; warm_kelvin: number;
 		neutral_kelvin: number; mix: LightMix; mix_curves: MixCurvesJson; pixels: number; order: StripOrder;
-		rgbw: boolean; reversed: boolean }>;
+		rgbw: boolean; reversed: boolean; layout: StripLayout; first_led: number; white_kelvin: number }>;
 	async function saveWiring(body: Wiring, revert?: () => void) {
 		if (!d || d.id == null) return;
 		try { await patch(`/api/lights/${d.id}`, body); }
@@ -327,6 +338,12 @@
 			<Card.Root class="mt-4"><Card.Content>
 				<Label class="mb-2 block">Try it</Label>
 				<LevelSlider {pct} {on} label="Test brightness" onsend={(v) => setLevel(ieee, ep, v)} />
+				{#if canCt}
+					<div class="mt-4"><CtSlider kelvin={ctK} {minK} {maxK} label="Test colour temperature" onpick={setCt} onend={() => schedule(900)} /></div>
+				{/if}
+				{#if f.includes("effects")}
+					<EffectCard {ieee} {ep} {e} bare />
+				{/if}
 			</Card.Content></Card.Root>
 		{/if}
 		{#if f.includes("gradient")}
@@ -429,6 +446,9 @@
 	{#if !node && !remote && f.includes("gradient")}
 		<GradientCard {ieee} {ep} {e} />
 	{/if}
+	{#if !node && !remote && f.includes("effects") && e.effects?.length}
+		<EffectCard {ieee} {ep} {e} />
+	{/if}
 
 	{#if wired}
 		{#snippet pinSelect(id: string, label: string, current: number | null | undefined, save: (pin: number | null) => Wiring)}
@@ -520,10 +540,45 @@
 							</select>
 						</div>
 					</div>
+					<div class="grid gap-4 sm:grid-cols-2">
+						<div>
+							<Label for="llayout" class="mb-2 block">Shape</Label>
+							<select id="llayout" class="sel w-full" value={d.layout ?? "line"}
+								onchange={(ev) => {
+									const el = ev.currentTarget, was = d.layout ?? "line";
+									saveWiring({ layout: el.value as StripLayout }, () => { el.value = was; });
+								}}>
+								{#each LAYOUTS as [v, label] (v)}<option value={v}>{label}</option>{/each}
+							</select>
+						</div>
+						{#if ring}
+							<div>
+								<Label for="lfirst" class="mb-2 block">First colour at LED</Label>
+								<Input id="lfirst" type="number" min={0} max={(d.pixels ?? 30) - 1} step={1} value={d.first_led ?? 0}
+									onchange={(ev) => {
+										const el = ev.currentTarget as HTMLInputElement, was = String(d.first_led ?? 0);
+										saveWiring({ first_led: Number(el.value) }, () => { el.value = was; });
+									}} />
+							</div>
+						{/if}
+					</div>
 					<div class="flex flex-col gap-2 text-sm">
 						<label class="flex items-center gap-2"><input type="checkbox" class="accent-primary" checked={!!d.rgbw} onchange={(ev) => saveWiring({ rgbw: ev.currentTarget.checked })} /> RGBW — each pixel has a white LED as well (SK6812 RGBW)</label>
-						<label class="flex items-center gap-2"><input type="checkbox" class="accent-primary" checked={!!d.reversed} onchange={(ev) => saveWiring({ reversed: ev.currentTarget.checked })} /> A gradient's first colour is at the far end of the strip</label>
+						<label class="flex items-center gap-2"><input type="checkbox" class="accent-primary" checked={!!d.reversed} onchange={(ev) => saveWiring({ reversed: ev.currentTarget.checked })} /> {ring ? "The colours go round the other way" : "A gradient's first colour is at the far end of the strip"}</label>
 					</div>
+					<div class="grid gap-4 {d.rgbw ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}">
+						{@render kelvinInput("lwarmest", "Warmest white, kelvin", d.warm_kelvin ?? 2700, (k) => ({ warm_kelvin: k }))}
+						{@render kelvinInput("lcoolest", "Coolest white, kelvin", d.cold_kelvin ?? 6500, (k) => ({ cold_kelvin: k }))}
+						{#if d.rgbw}
+							{@render kelvinInput("lwhite", "White LED, kelvin", d.white_kelvin ?? 4000, (k) => ({ white_kelvin: k }))}
+						{/if}
+					</div>
+					{#if ring}
+						<div class="text-muted-foreground text-xs">{d.layout === "mirrored"
+							? "A gradient starts at the first LED and goes both ways round, its last colour opposite."
+							: "A gradient goes round once from the first LED, its last colour blending back into the first."} Effects follow the same shape.</div>
+					{/if}
+					<div class="text-muted-foreground text-xs">The strip's colour temperatures run from the warmest white to the coolest.{d.rgbw ? " The white LED's own is on the strip's label - warm white is usually 2700 or 3000 K, neutral 4000 K. Each white is that LED with as little red, green and blue as it takes to shift it, and is brightest at the white LED's own temperature." : ""}{node ? " A new range reaches the hub when this node restarts." : ""}</div>
 					<div class="text-muted-foreground text-xs">1–300 LEDs; for a strip whose chips each drive three LEDs, count the chips. If red and green are swapped, the order is wrong. The strip needs a supply of its own, and most want a 5 V data signal: a level shifter between the pin and the strip. The chip drives two strips.</div>
 				{/if}
 
@@ -586,5 +641,8 @@
 				</div>
 			</Card.Content>
 		</Card.Root>
+		{#if strip && d.rgbw && d.id != null}
+			<StripCalibration id={d.id} cal={d.calibration} />
+		{/if}
 	{/if}
 {/if}

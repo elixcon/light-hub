@@ -28,6 +28,16 @@ const char *gradient_from_json(const cJSON *json, zbc_gradient_t *out);
 /* Adds "gradient": {"colors": [{"hue", "sat"}, ...], "state"} to an endpoint. */
 void gradient_to_json(cJSON *ep, const zbc_gradient_t *g, const char *state);
 
+/* An effect as the API spells it (gradient.h): {"effect": "aurora", "speed":
+ * 0-255}, speed 128 when left out, or {"effect": "none"}. Returns NULL, or why
+ * not. */
+const char *effect_from_json(const cJSON *json, int *effect, uint8_t *speed);
+/* Adds "effects", the names of those in `offered` (ZBC_EFFECT_BIT), and
+ * "effect": null while the lamp runs none, an end it has confirmed included,
+ * else {"name", "speed"} with "state" when it is given: "none" only while one
+ * is being ended. */
+void effects_to_json(cJSON *ep, uint32_t offered, int effect, uint8_t speed, const char *state);
+
 /* {"points":[[x,y],...]} or null (empty). Only the shape is checked. */
 bool curve_from_json(const cJSON *obj, zbc_curve_t *out);
 

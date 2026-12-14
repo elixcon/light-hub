@@ -18,6 +18,7 @@
 
 #include "esp_err.h"
 #include "gradient.h"
+#include "led_mix.h"
 #include "light_math.h"
 
 #ifdef __cplusplus
@@ -80,14 +81,22 @@ typedef struct {
     /* An LED strip. In what was reserved and zero, so a table stored before
      * strips loads as it is: order GRB, and pixels 0, which light_db_set makes
      * the default when a light first becomes a strip. Kept while the light is
-     * another kind. */
+     * another kind. A strip's colour temperatures are `cold_k` and `warm_k`, and
+     * an RGBW strip's white LED is `neutral_k` (led_mix.h). */
     uint8_t  strip_order;             /* zbc_strip_order_t */
     uint16_t strip_pixels;            /* 1..ZBC_STRIP_PIXELS_MAX */
     uint8_t  strip_flags;             /* ZBC_STRIP_F_* */
-    /* Zero. A field added in here later changes nothing stored, where one added
-     * after it would bump LIGHT_BLOB_VERSION. */
-    uint8_t  reserved[4];
+    /* An RGBW strip's calibration: how hard red, green and blue are driven
+     * against the model's figures, in percent, ZBC_LED_GAIN_MIN to MAX; 0 is
+     * 100. */
+    uint8_t  strip_gain[3];
+    /* A ring's first colour: where it sits, in 256ths of the way round from the
+     * first LED, so it stays where it was when the number of LEDs changes. */
+    uint8_t  strip_turn;
+    /* These were the last bytes reserved. A field added after them changes the
+     * size, which bumps LIGHT_BLOB_VERSION. */
 } zbc_light_t;
+
 
 /* What a light was last doing, for its power-on setting. `level` means something
  * only for a light that dims, `mireds` only for a tunable white one; 0 is "not
@@ -125,7 +134,11 @@ void      light_db_save_state(uint16_t id, const zbc_light_state_t *st);
  * erases it. */
 bool      light_db_load_gradient(uint16_t id, zbc_gradient_t *out);
 void      light_db_save_gradient(uint16_t id, const zbc_gradient_t *g);
-/* Whether an NVS key is one of those states, of any light: "lstate12", "lgrad12",
+/* The effect a strip runs (gradient.h) and its speed, under a key of its own
+ * too. ZBC_EFFECT_NONE erases it. */
+bool      light_db_load_effect(uint16_t id, uint8_t *effect, uint8_t *speed);
+void      light_db_save_effect(uint16_t id, uint8_t effect, uint8_t speed);
+/* Whether an NVS key is one of those states, of any light: "lstate12", "lgrad12", "lfx12",
  * or the older "light12" - never "lights", the table itself. */
 bool      light_db_is_state_key(const char *key);
 

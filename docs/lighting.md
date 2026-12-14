@@ -185,8 +185,9 @@ A gradient strip shows several colours along its length and blends between them.
 light take one:
 
 - a Philips Hue gradient lamp (lightstrip, Signe, Play gradient tube);
-- an [LED strip wired to the board](wired-lights.md#led-strips);
-- an LED strip on a [Light Node](light-node.md).
+- an [LED strip wired to the board](wired-lights.md#led-strips), or a [ring](wired-lights.md#rings) of
+  them;
+- an LED strip or ring on a [Light Node](light-node.md).
 
 Such a light's page has a *Gradient* card. It opens with three colours, for the left, middle and
 right of the strip. Tap one and set it on the wheel. *Add colour* and *Remove colour* give two to
@@ -224,6 +225,60 @@ out of Philips' format, and the host tests check them against the examples those
 Three things are open until a gradient lamp is on the network: which end of a strip the first colour
 lands on (use *Flip*), how long the lamp's fade is for a given fade time, and what an ordinary bulb
 does with the command.
+
+## Effects
+
+A light that takes a gradient can also run an effect, which keeps changing the light by itself until
+it is told to stop. Its page has an *Effect* card: a button for each effect the light offers, *None*
+to end one, and its speed, slow to fast.
+
+| Effect | What it does | Speed, slowest to fastest | Strip or ring | Hue lamp |
+|---|---|---|---|---|
+| Rainbow | the whole colour wheel along the strip or round the ring, turning | a turn in two minutes to a turn in 2 s | yes | yes, as *Prism* |
+| Aurora | curtains of colour drifting along it, never below a quarter of the level | a minute to 3 s a stretch | yes | no |
+| Candle | each LED flickers gently, 70 to 100 % of the level | 1 to 8 flickers a second | yes | yes |
+| Fireplace | a deeper flicker, 40 to 100 %, turning redder as it dims | 2 to 12 a second | yes | yes |
+| Sparkle | LEDs flash towards white and fade, over the light at half its level | a flash every 2 s to 30 a second, over the whole strip | yes | yes |
+| Opal, Glisten, Underwater, Cosmos, Sunbeam, Enchant | Philips' own | the lamp's | no | yes |
+
+How an effect behaves on a strip or ring, wired to the board or on a Light Node:
+
+- **The light's colour becomes the effect's.** A colour, a colour temperature or a gradient sent
+  while an effect runs is what it runs in: a candle in the room's warm white, a fireplace in purple.
+  Aurora drifts through the gradient's colours when the strip shows one, and through greens, teal
+  and violet when it does not. Rainbow uses all colours.
+- **Brightness is separate.** The light's level, the room's slider and a level curve dim the effect
+  as they dim the light.
+- **Adaptive Lighting goes on.** Starting an effect does not stop it, so a candle warms through the
+  evening with the room.
+- **Off pauses it.** Switching the light off darkens it and keeps the effect; switching it on brings
+  the effect back. Only *None* ends it. It is stored, so a strip that comes back on after a
+  restart (power-on *On* or *As it was*) runs it again.
+- **It blends.** An effect fades in from what the light showed, and out to it, over 0.8 s.
+
+A button or a motion sensor can start or end an effect too: see the `effect` action under
+[Rules](buttons-and-remotes.md#rules). On a room it goes to each light that offers that effect and
+leaves the others as they are. Matter has no effects, so Apple Home, Google Home and Alexa see only
+the light's colour and brightness.
+
+**Hue lamps.** The effects are offered to every lamp that lists Philips' cluster 0xFC03, which white
+ambiance bulbs do too. Whether a given lamp runs one is its own word: after sending an effect the
+coordinator reads the lamp's state, as it does for a gradient. The card says *waiting* until the
+lamp reports the effect. A lamp that reports another one or none is sent it twice more and then
+marked as not taking it. Aurora is this project's own and goes only to its strips.
+
+From a script:
+
+```sh
+curl -X POST http://zigbee.local/api/devices/0x00124b0001abcdef/ep/1/effect \
+  -d '{"effect":"aurora","speed":60}'
+curl -X POST http://zigbee.local/api/devices/0x00124b0001abcdef/ep/1/effect -d '{"effect":"none"}'
+```
+
+**Untested on hardware.** The frames a strip shows are checked in the host tests (`test_effects`),
+and the Hue codes are the ones Bifrost has worked out of Philips' format. Until a Hue lamp has run
+one with this firmware it is not known whether it reports its effect in its state, nor whether it
+keeps the effect when Adaptive Lighting, a curve or *Warm while off* sends it a colour temperature.
 
 ## Adaptive Lighting
 

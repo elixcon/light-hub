@@ -38,7 +38,11 @@ typedef enum {
     NODE_ZCL_HS,            /* MoveToHueAndSaturation: an LED strip's colour */
     NODE_ZCL_XY,            /* MoveToColor, or Philips' command with one colour */
     NODE_ZCL_GRADIENT,      /* Philips' command with two colours or more */
+    NODE_ZCL_EFFECT,        /* Philips' command with an effect and no colour */
 } node_zcl_kind_t;
+
+/* An effect code that is no effect known here (gradient.h). */
+#define NODE_ZCL_EFFECT_UNKNOWN 0xFFu
 
 typedef struct {
     uint8_t  kind;          /* node_zcl_kind_t */
@@ -48,6 +52,13 @@ typedef struct {
     uint8_t  hue, sat;      /* 0-254 */
     uint16_t x, y;          /* CIE xy in 65536ths */
     zbc_gradient_t gradient;
+    /* Philips' command can carry an effect as well as colours, which become
+     * its colours: the colours are taken first. `effect` is a zbc_effect_t,
+     * ZBC_EFFECT_NONE to end one, or NODE_ZCL_EFFECT_UNKNOWN; `speed` is the
+     * frame's, or ZBC_EFFECT_SPEED_DEFAULT when it has none. */
+    bool     has_effect;
+    uint8_t  effect;
+    uint8_t  speed;
 } node_zcl_cmd_t;
 
 /* False for anything else, a frame too short to carry its fields included: it is
@@ -69,8 +80,10 @@ size_t node_zcl_state_rsp(uint8_t tsn, const zbc_hue_state_t *st, uint8_t *out, 
 
 /* What an LED strip says it shows. `gradient` is its colours, NULL or empty
  * while it shows a colour temperature: two or more are reported as a gradient,
- * one as a plain colour. */
-zbc_hue_state_t node_zcl_strip_state(bool on, uint8_t level, const zbc_gradient_t *gradient);
+ * one as a plain colour. `effect` is the effect it runs, at `speed`, and is
+ * reported when it is one. */
+zbc_hue_state_t node_zcl_strip_state(bool on, uint8_t level, const zbc_gradient_t *gradient, uint8_t effect,
+                                     uint8_t speed);
 
 /* What a light's attributes say, from what it is doing. A fade-out reads as the off it
  * is about to be, at the level it will come back to, as a lamp switched off with

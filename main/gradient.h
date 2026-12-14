@@ -44,6 +44,11 @@ bool zbc_gradient_valid(const zbc_gradient_t *g);
  * colorspace.h describes. Out as fractions, 0-1. */
 void zbc_gradient_at(const zbc_gradient_t *g, float pos, float *x, float *y);
 
+/* The same colours round a ring: colour k of n at k/n of the way round, and
+ * the last blending back into the first, so the ring has no seam. `pos` is
+ * taken modulo 1. */
+void zbc_gradient_loop_at(const zbc_gradient_t *g, float pos, float *x, float *y);
+
 /* Where pixel i of n sits: 0 for the first, 1 for the last, the middle for a
  * strip of one. */
 float zbc_gradient_pixel_pos(int i, int n);
@@ -91,7 +96,7 @@ void zbc_hue_unpack_xy(const uint8_t in[3], float *x, float *y);
 /* The longest command zbc_hue_gradient_encode writes, and the longest state
  * zbc_hue_state_encode does. */
 #define ZBC_HUE_GRADIENT_LEN_MAX (2 + 2 + 5 + 3 * ZBC_GRADIENT_MAX + 2)
-#define ZBC_HUE_STATE_LEN_MAX    (2 + 1 + 1 + 4 + 5 + 3 * ZBC_GRADIENT_MAX + 2)
+#define ZBC_HUE_STATE_LEN_MAX    (2 + 1 + 1 + 4 + 1 + 5 + 3 * ZBC_GRADIENT_MAX + 1 + 2)
 
 /* The body of command 0 that shows this gradient: fade speed, the colours, and
  * how they are laid out - linear, one colour per stretch of the strip, starting
@@ -123,16 +128,79 @@ typedef struct {
  * nine colours - which is what a lamp rejects too. */
 bool   zbc_hue_state_decode(const uint8_t *buf, size_t len, zbc_hue_state_t *out);
 
-/* What a lamp answers a read of its state with: on, brightness, and its
- * gradient when it shows one of two colours or more, or its plain colour. The
- * fields taken are the ones `st->flags` names among those. Returns the length,
- * 0 when `cap` is too small. */
+/* What a lamp answers a read of its state with: on, brightness, its gradient
+ * when it shows one of two colours or more, or its plain colour, and the effect
+ * it runs with its speed. The fields taken are the ones `st->flags` names among
+ * those. Returns the length, 0 when `cap` is too small. */
 size_t zbc_hue_state_encode(const zbc_hue_state_t *st, uint8_t *out, size_t cap);
 
 /* How long a fade speed takes, and the fade speed for a transition, as far as
  * anyone knows: zigbee2mqtt hands a transition in tenths of a second straight
  * through, so that is what is done here, with 0 left as "at once". */
 uint16_t zbc_hue_fade_from_ds(uint16_t transition_ds);
+
+/* --------------------------------------------------------------- effects
+ *
+ * What a lamp runs on its own once told to: the effect byte of command 0 and
+ * of the state, with a speed byte beside it, 0 the slowest and 255 the
+ * fastest. The codes are Philips', from Bifrost's hue-zigbee-format.md, and
+ * the names the API's. Hue calls the rainbow Prism. Aurora is ours, with a
+ * code from the top half, which no Hue lamp has been seen to use; it goes only
+ * to a strip of ours. Hue's Sunrise and Sunset are left out: they are timed
+ * changes of the light, not something it keeps doing.
+ *
+ * An effect takes the lamp's colours, a plain colour, a colour temperature or
+ * a gradient, as its own where it has any use for them: a candle in the colour
+ * of the light, an aurora in the gradient's. Numbered for good: a button rule
+ * stores the number (button_db.h). */
+typedef enum {
+    ZBC_EFFECT_NONE = 0,
+    ZBC_EFFECT_RAINBOW,
+    ZBC_EFFECT_AURORA,
+    ZBC_EFFECT_CANDLE,
+    ZBC_EFFECT_FIREPLACE,
+    ZBC_EFFECT_SPARKLE,
+    ZBC_EFFECT_OPAL,
+    ZBC_EFFECT_GLISTEN,
+    ZBC_EFFECT_UNDERWATER,
+    ZBC_EFFECT_COSMOS,
+    ZBC_EFFECT_SUNBEAM,
+    ZBC_EFFECT_ENCHANT,
+    ZBC_EFFECT_COUNT,
+} zbc_effect_t;
+
+#define ZBC_EFFECT_SPEED_DEFAULT 128
+
+/* Sets of effects, by bit 1 << zbc_effect_t: what a strip of ours runs, and
+ * what a Hue lamp is offered. Whether a given lamp takes one is its own word,
+ * read back from its state. */
+#define ZBC_EFFECT_BIT(e)   (1u << (e))
+#define ZBC_EFFECTS_STRIP   (ZBC_EFFECT_BIT(ZBC_EFFECT_RAINBOW) | ZBC_EFFECT_BIT(ZBC_EFFECT_AURORA) |       \
+                             ZBC_EFFECT_BIT(ZBC_EFFECT_CANDLE) | ZBC_EFFECT_BIT(ZBC_EFFECT_FIREPLACE) |    \
+                             ZBC_EFFECT_BIT(ZBC_EFFECT_SPARKLE))
+#define ZBC_EFFECTS_HUE     (((1u << ZBC_EFFECT_COUNT) - 1u) & ~ZBC_EFFECT_BIT(ZBC_EFFECT_NONE) &           \
+                             ~ZBC_EFFECT_BIT(ZBC_EFFECT_AURORA))
+
+/* The API's name, NULL for a number that is no effect. */
+const char *zbc_effect_name(int effect);
+/* The effect of that name, -1 for none known. */
+int         zbc_effect_from_name(const char *name);
+/* The byte on the wire, and back: -1 for a code that is no effect known here. */
+uint8_t     zbc_effect_code(int effect);
+int         zbc_effect_from_code(uint8_t code);
+
+/* The body of command 0 that starts an effect at `speed`, or with
+ * ZBC_EFFECT_NONE ends the one running. Returns the length, 0 when `cap` is
+ * too small or the effect is not one. */
+#define ZBC_HUE_EFFECT_LEN_MAX 4
+size_t zbc_hue_effect_encode(int effect, uint8_t speed, uint8_t *out, size_t cap);
+
+/* Both in one: the gradient `g` (NULL for none) with its fade, and `effect`
+ * (-1 for none) at `speed`. The lamp takes the colours, then the effect over
+ * them. What a gradient or an effect alone is sent as too. */
+#define ZBC_HUE_COMMAND_LEN_MAX (ZBC_HUE_GRADIENT_LEN_MAX + 2)
+size_t zbc_hue_command_encode(const zbc_gradient_t *g, uint16_t fade, int effect, uint8_t speed, uint8_t *out,
+                              size_t cap);
 
 #ifdef __cplusplus
 }

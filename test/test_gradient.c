@@ -236,6 +236,88 @@ static void test_frames(void)
     ok(zbc_hue_state_encode(&mine, sb, 7) == 0, "a state buffer too small is refused");
 }
 
+/* Effects: the names the API takes, the bytes a lamp is sent, and a state that
+ * says which one runs. The codes are Bifrost's; a lamp that reads a byte out of
+ * place rejects the whole frame. */
+static void test_effects(void)
+{
+    for (int e = 0; e < ZBC_EFFECT_COUNT; e++) {
+        const char *name = zbc_effect_name(e);
+        ok(name && zbc_effect_from_name(name) == e, "an effect's name names it");
+        ok(zbc_effect_from_code(zbc_effect_code(e)) == e, "and so does its code");
+        for (int f = 0; f < e; f++) {
+            ok(zbc_effect_code(f) != zbc_effect_code(e), "no two effects share a code");
+        }
+    }
+    ok(!zbc_effect_name(ZBC_EFFECT_COUNT) && !zbc_effect_name(-1), "a number past the list is no effect");
+    ok(zbc_effect_from_name("sunrise") == -1 && zbc_effect_from_name(NULL) == -1, "nor a name nobody knows");
+    ok(zbc_effect_from_code(0x55) == -1, "nor a code");
+    ok(zbc_effect_code(ZBC_EFFECT_NONE) == 0x00 && zbc_effect_code(ZBC_EFFECT_CANDLE) == 0x01 &&
+       zbc_effect_code(ZBC_EFFECT_FIREPLACE) == 0x02 && zbc_effect_code(ZBC_EFFECT_RAINBOW) == 0x03 &&
+       zbc_effect_code(ZBC_EFFECT_SPARKLE) == 0x0a && zbc_effect_code(ZBC_EFFECT_OPAL) == 0x0b &&
+       zbc_effect_code(ZBC_EFFECT_GLISTEN) == 0x0c && zbc_effect_code(ZBC_EFFECT_UNDERWATER) == 0x0e &&
+       zbc_effect_code(ZBC_EFFECT_COSMOS) == 0x0f && zbc_effect_code(ZBC_EFFECT_SUNBEAM) == 0x10 &&
+       zbc_effect_code(ZBC_EFFECT_ENCHANT) == 0x11,
+       "the codes are Philips'");
+    ok(zbc_effect_code(ZBC_EFFECT_AURORA) >= 0x80, "and ours is in the top half");
+    ok((ZBC_EFFECTS_HUE & ZBC_EFFECT_BIT(ZBC_EFFECT_ENCHANT)) && !(ZBC_EFFECTS_HUE & ZBC_EFFECT_BIT(ZBC_EFFECT_AURORA)) &&
+       !(ZBC_EFFECTS_HUE & ZBC_EFFECT_BIT(ZBC_EFFECT_NONE)),
+       "a Hue lamp is offered Hue's");
+    ok((ZBC_EFFECTS_STRIP & ZBC_EFFECT_BIT(ZBC_EFFECT_AURORA)) && !(ZBC_EFFECTS_STRIP & ZBC_EFFECT_BIT(ZBC_EFFECT_OPAL)) &&
+       !(ZBC_EFFECTS_STRIP & ZBC_EFFECT_BIT(ZBC_EFFECT_NONE)),
+       "and a strip of ours its own");
+
+    uint8_t         out[ZBC_HUE_COMMAND_LEN_MAX];
+    zbc_hue_state_t st;
+    size_t          n = zbc_hue_effect_encode(ZBC_EFFECT_CANDLE, 200, out, sizeof(out));
+    ok(n == 4 && out[0] == 0xA0 && out[1] == 0x00 && out[2] == 0x01 && out[3] == 200, "a candle is A0 00 01 and its speed");
+    ok(zbc_hue_state_decode(out, n, &st) && st.flags == (ZBC_HUE_F_EFFECT | ZBC_HUE_F_EFFECT_SPEED) && st.effect == 0x01 &&
+       st.effect_speed == 200,
+       "and parses");
+    n = zbc_hue_effect_encode(ZBC_EFFECT_NONE, 200, out, sizeof(out));
+    ok(n == 3 && out[0] == 0x20 && out[1] == 0x00 && out[2] == 0x00, "ending one is 20 00 00, with no speed");
+    ok(zbc_hue_state_decode(out, n, &st) && st.flags == ZBC_HUE_F_EFFECT && st.effect == 0x00, "and parses");
+    ok(zbc_hue_effect_encode(ZBC_EFFECT_CANDLE, 0, out, 3) == 0, "a buffer too small is refused");
+    ok(zbc_hue_effect_encode(ZBC_EFFECT_COUNT, 0, out, sizeof(out)) == 0 && zbc_hue_effect_encode(-1, 0, out, sizeof(out)) == 0,
+       "no effect is no command");
+
+    /* Both in one frame: the colours, and the effect over them. */
+    const zbc_gradient_t g = three();
+    n = zbc_hue_command_encode(&g, 4, ZBC_EFFECT_FIREPLACE, 77, out, sizeof(out));
+    ok(n == 2 + 2 + 1 + 5 + 9 + 1 + 2, "a gradient with an effect is one frame");
+    ok(out[0] == 0xF0 && out[1] == 0x01 && out[2] == 4 && out[3] == 0 && out[4] == 0x02,
+       "flagged fade, effect, layout, speed and colours, the effect after the fade");
+    ok(out[n - 3] == 77, "its speed after the colours, before the layout");
+    ok(zbc_hue_state_decode(out, n, &st) && st.fade == 4 && st.effect == 0x02 && st.effect_speed == 77 &&
+       (st.flags & ZBC_HUE_F_COLORS) && zbc_gradient_near(&g, &st.gradient, 16),
+       "and a lamp parses all of it");
+    ok(zbc_hue_command_encode(&g, 4, ZBC_EFFECT_FIREPLACE, 77, out, n - 1) == 0, "a buffer one short is refused");
+    uint8_t      alone[ZBC_HUE_GRADIENT_LEN_MAX];
+    const size_t an = zbc_hue_gradient_encode(&g, 4, alone, sizeof(alone));
+    ok(an == zbc_hue_command_encode(&g, 4, -1, 0, out, sizeof(out)) && memcmp(alone, out, an) == 0,
+       "a gradient alone is the frame it always was");
+    ok(zbc_hue_command_encode(NULL, 0, -1, 0, out, sizeof(out)) == 0, "nothing is no command");
+    zbc_gradient_t five = { .n = 5 };
+    for (int i = 0; i < 5; i++) {
+        five.x[i] = (uint16_t)(10000 + 6000 * i), five.y[i] = 20000;
+    }
+    ok(zbc_hue_command_encode(&five, 4, ZBC_EFFECT_SPARKLE, 255, out, sizeof(out)) == ZBC_HUE_COMMAND_LEN_MAX,
+       "the longest frame fits the buffer made for it");
+
+    /* A Light Node's state while its ring runs an aurora over a gradient. */
+    zbc_hue_state_t mine = { .flags = ZBC_HUE_F_ON | ZBC_HUE_F_BRIGHTNESS | ZBC_HUE_F_COLORS | ZBC_HUE_F_EFFECT |
+                                      ZBC_HUE_F_EFFECT_SPEED,
+                             .on = true, .brightness = 77, .effect = zbc_effect_code(ZBC_EFFECT_AURORA), .effect_speed = 30,
+                             .gradient = three() };
+    uint8_t      sb[ZBC_HUE_STATE_LEN_MAX];
+    const size_t sl = zbc_hue_state_encode(&mine, sb, sizeof(sb));
+    ok(sl == 2 + 1 + 1 + 1 + 5 + 9 + 1 + 2 && zbc_hue_state_decode(sb, sl, &st), "a state with an effect encodes and parses");
+    ok(zbc_effect_from_code(st.effect) == ZBC_EFFECT_AURORA && st.effect_speed == 30 && st.on && st.brightness == 77 &&
+       zbc_gradient_near(&mine.gradient, &st.gradient, 16),
+       "and says which effect runs, how fast, and over what");
+    ok(zbc_hue_state_encode(&mine, sb, sl - 1) == 0, "a state buffer one short is refused");
+}
+
 static void test_rgb(void)
 {
     float rgb[3];
@@ -263,6 +345,7 @@ int main(void)
     test_blend();
     test_pack();
     test_frames();
+    test_effects();
     test_rgb();
     printf("ok (%d checks)\n", s_checks);
     return 0;

@@ -225,7 +225,7 @@ static uint16_t transition_of(uint8_t ep, uint16_t asked)
     return ds;
 }
 
-static esp_err_t run_command(const node_ev_t *ev)
+static esp_err_t run_lamp_command(const node_ev_t *ev)
 {
     const uint16_t id = ev->dst_ep;
     if (!light_db_get(id, NULL)) {
@@ -272,6 +272,23 @@ static esp_err_t run_command(const node_ev_t *ev)
     }
 }
 
+/* A command, and then the effect Philips' command may carry: its colours become
+ * the effect's. ESP_ERR_INVALID_ARG for an effect the strip does not run, which
+ * the hub is told is an invalid value; the strip goes on with the one it had. */
+static esp_err_t run_command(const node_ev_t *ev)
+{
+    esp_err_t err = ev->cmd.kind == NODE_ZCL_EFFECT ? ESP_OK : run_lamp_command(ev);
+    if (err == ESP_OK && ev->cmd.has_effect) {
+        err = ev->cmd.effect == NODE_ZCL_EFFECT_UNKNOWN
+                  ? ESP_ERR_INVALID_ARG
+                  : local_light_set_effect(ev->dst_ep, ev->cmd.effect, ev->cmd.speed);
+        if (err == ESP_ERR_NOT_SUPPORTED && local_light_effect(ev->dst_ep, NULL, NULL)) {
+            err = ESP_ERR_INVALID_ARG;
+        }
+    }
+    return err;
+}
+
 static void send_default_rsp(const node_ev_t *ev, uint8_t status)
 {
     ezb_zcl_default_rsp_cmd_t rsp = {
@@ -302,9 +319,12 @@ static void send_state(const node_ev_t *ev)
         return;
     }
     zbc_gradient_t          g;
+    uint8_t                 effect = ZBC_EFFECT_NONE, speed = 0;
     const bool              colour = local_light_gradient(ev->dst_ep, &g);
+    local_light_effect(ev->dst_ep, &effect, &speed);
     const node_zcl_report_t r      = node_zcl_report(st.on, st.level, st.comes_back_to, st.fading_out);
-    const zbc_hue_state_t   state  = node_zcl_strip_state(r.on, r.has_level ? r.level : 1, colour ? &g : NULL);
+    const zbc_hue_state_t   state  = node_zcl_strip_state(r.on, r.has_level ? r.level : 1, colour ? &g : NULL,
+                                                          effect, speed);
     uint8_t                 asdu[NODE_ZCL_STATE_RSP_MAX];
     const size_t            len = node_zcl_state_rsp(ev->tsn, &state, asdu, sizeof(asdu));
     if (len == 0) {
@@ -538,7 +558,9 @@ static void node_task(void *arg)
                              esp_err_to_name(err));
                 }
                 if (ev.want_rsp) {
-                    send_default_rsp(&ev, err == ESP_OK ? EZB_ZCL_STATUS_SUCCESS : EZB_ZCL_STATUS_FAIL);
+                    send_default_rsp(&ev, err == ESP_OK              ? EZB_ZCL_STATUS_SUCCESS
+                                          : err == ESP_ERR_INVALID_ARG ? EZB_ZCL_STATUS_INVALID_VALUE
+                                                                       : EZB_ZCL_STATUS_FAIL);
                 }
                 __atomic_store_n(&s_sync_wanted, true, __ATOMIC_RELEASE);
                 break;
@@ -717,8 +739,8 @@ static ezb_af_ep_desc_t light_endpoint(const zbc_light_t *light)
 
         ezb_zcl_cluster_desc_t color = ezb_af_endpoint_get_cluster_desc(desc, EZB_ZCL_CLUSTER_ID_COLOR_CONTROL,
                                                                         EZB_ZCL_CLUSTER_SERVER);
-        uint16_t coolest = (uint16_t)(1000000u / ZBC_STRIP_COLD_K);
-        uint16_t warmest = (uint16_t)(1000000u / ZBC_STRIP_WARM_K);
+        uint16_t coolest = (uint16_t)(1000000u / (light->cold_k ? light->cold_k : ZBC_LIGHT_DEFAULT_COLD_K));
+        uint16_t warmest = (uint16_t)(1000000u / (light->warm_k ? light->warm_k : ZBC_LIGHT_DEFAULT_WARM_K));
         uint16_t mireds  = warmest;
         uint8_t  zero    = 0;
         ezb_zcl_color_control_cluster_desc_add_attr(color, EZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMPERATURE_MIREDS_ID, &mireds);
@@ -781,9 +803,15 @@ static esp_err_t create_endpoints(void)
         }
         ESP_RETURN_ON_ERROR(ezb_af_device_add_endpoint_desc(dev, light_endpoint(&lights[i])), TAG, "light endpoint");
         ESP_LOGI(TAG, "Endpoint %u: %s", lights[i].id, lights[i].name);
-        /* FNV-1a over what the simple descriptor says. */
+        /* FNV-1a over what the simple descriptor says, and the colour
+         * temperatures a light gives as its range: the hub reads a node's
+         * colour again when it announces (zb_coordinator.c), and this is
+         * what makes it announce. */
         const uint32_t part = ((uint32_t)lights[i].id << 8) | lights[i].kind;
         digest = (digest ^ part) * 16777619u;
+        if (lights[i].kind == ZBC_LIGHT_STRIP || zbc_light_tunable(lights[i].kind)) {
+            digest = (digest ^ (((uint32_t)lights[i].cold_k << 16) | lights[i].warm_k)) * 16777619u;
+        }
     }
     s_endpoints_digest = digest;
 

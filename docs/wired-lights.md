@@ -96,15 +96,19 @@ While the board runs its Wi-Fi setup hotspot, buttons do not switch wired lights
 
 A strip of addressable LEDs (WS2812B, SK6812, and WS2811 pixels) hangs on one data pin. Each pixel
 has its own colour, so the strip is a colour lamp: it dims, takes any colour or a colour temperature
-between 2000 and 6500 K, and shows a [gradient](lighting.md#gradients). You set:
+between its warmest and its coolest white, shows a [gradient](lighting.md#gradients) and runs
+[effects](lighting.md#effects). You set:
 
 - the data pin;
 - how many LEDs it has, 1 to 300. For a 12 V strip whose chips each drive three LEDs, count the chips;
 - the colour order, GRB for nearly every WS2812B and SK6812. If red and green are swapped, pick
   another;
-- *RGBW*, for SK6812 RGBW. The white LED then carries the white in a colour and the three colours
-  the rest;
-- whether a gradient's first colour is at the far end of the strip;
+- *RGBW*, for SK6812 RGBW, and *White LED, kelvin*, the colour temperature of its white LED. It is on
+  the strip's label: warm white is usually 2700 or 3000 K, neutral white 4000 to 4500 K;
+- its *Shape*: a strip, or a ring (see [Rings](#rings));
+- whether the colours run the other way;
+- the *Warmest* and *Coolest white* it is offered, 2700 and 6500 K unless you set them. A colour
+  temperature from a room, a curve, Adaptive Lighting or *Warm while off* is kept inside them;
 - whether the data line is inverted, for a level shifter made of one transistor.
 
 The strip needs its own supply, sized for its LEDs. Most strips want a 5 V data signal, and the pin
@@ -116,16 +120,73 @@ What to know about them:
   refused when you save it.
 - **Eight bits per LED.** The pixels dim themselves in 256 steps, so the bottom of the range is
   coarser than a PWM light's: below about 10 % the steps show in a slow fade. At 1 % each pixel has
-  one LED at its lowest step.
+  one LED at its lowest step. On an RGBW strip the small share of red, green or blue in a white
+  rounds away first, so a very dim white drifts towards the white LED's own colour.
 - **A lit strip is sent its frame again every second.** A frame goes out as pulses the chip's
   interrupt keeps supplying, with Wi-Fi and Zigbee wanting interrupts too. One served late cuts a
-  frame short and leaves wrong pixels, which the next frame puts right.
+  frame short and leaves wrong pixels, which the next frame puts right. While an effect runs, a
+  frame goes out every 20 ms anyway.
 - **A frame of 300 RGB pixels takes 9 ms**, one step of a fade. Longer RGBW strips fade at half the
   rate.
 - **Not tested on a strip.** The frames and the pulse timing are checked against the WS2812B and
-  SK6812 datasheets in the host tests (`test/test_strip.c`). No strip has been wired to a board yet.
+  SK6812 datasheets in the host tests (`test/test_strip.c`), the colour mixes in `test_ledmix.c`
+  and the effects in `test_effects.c`. No strip has been wired to a board yet.
 
 The driver is a build option, `CONFIG_ZBC_LED_STRIP`, on by default.
+
+### Whites on an RGBW strip
+
+An RGBW pixel's white LED has a phosphor and gives a full spectrum. Red, green and blue together
+make a white of three narrow peaks, which looks right on a wall and wrong on a face or a plant. So
+every white, and every pale colour, is the white LED with as little red, green and blue as it takes
+to move its colour where it is asked to be. A saturated colour, which the white LED cannot help
+with, is made of the three. At the white LED's own colour temperature the white LED is lit alone.
+
+Each colour is as bright as the strip can make it, with the strongest of its four LEDs at full, and
+the brightness level scales that. How much light that is changes with the colour temperature. For a
+2700 K white LED, by the LEDs' typical figures:
+
+| | 1800 K | 2000 K | 2200 K | 2400 K | 2700 K | 3000 K | 3500 K | 4000 K |
+|---|---|---|---|---|---|---|---|---|
+| Light at full, relative to the white LED alone | 47 % | 60 % | 83 % | 138 % | 100 % | 106 % | 115 % | 123 % |
+| The white LED's share of that light | 10 % | 26 % | 45 % | 66 % | 100 % | 94 % | 87 % | 82 % |
+
+Below about 2200 K most of the light is the red LED's: warm, but dimmer and with poorer colour
+rendering. Set the warmest white to suit.
+
+The figures behind the mixes are datasheet typicals for red, green and blue, and an estimate for the
+white LED, for which no datasheet gives one. A strip whose whites look pink or green against its
+white LED needs [calibrating](#calibration).
+
+### Rings
+
+On a strip a gradient runs from the first LED to the last. Laid in a ring, its two ends meet and
+show a seam, so a ring has two shapes of its own:
+
+- **Ring, closed loop**: the colours go round once, and the last blends back into the first.
+- **Ring, mirrored**: the colours go round both ways from the first and meet opposite it, at the
+  last. The ring is symmetric about the line between the two.
+
+*First colour at LED* turns the ring: count from the LED the data line enters, which is 0. *The
+colours go round the other way* turns the direction. [Effects](lighting.md#effects) follow the
+shape: a rainbow goes round the ring.
+
+### Calibration
+
+LEDs differ from batch to batch, so an RGBW strip's red, green and blue can be matched to its white
+LED by eye, on the light's page under *Calibration*:
+
+1. Press *Compare*. The first half of the strip shows the white LED alone, the second half the same
+   white made of red, green and blue.
+2. Move the sliders until the two halves look alike. Where the second half looks too red, lower
+   *Red*; too green, lower *Green*; pink is too little green. If it looks dimmer than the first
+   half, raise all three.
+3. Press *Save*.
+
+Each slider is how much harder that colour's LED is driven than the typical figures say, in per
+cent: 50 to 200 on the page, 25 to 255 by the API. Every white and every colour is worked out again
+from them. The comparison ends after five minutes, at the next command to the light, and when you
+leave the page. An RGB strip has nothing to compare with and no calibration.
 
 ## Mixing
 

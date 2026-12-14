@@ -125,7 +125,7 @@ int main(void)
     const uint8_t  *val  = NULL;
     size_t          vlen = 0;
     zbc_hue_state_t got;
-    zbc_hue_state_t st = node_zcl_strip_state(true, 180, &want);
+    zbc_hue_state_t st = node_zcl_strip_state(true, 180, &want, ZBC_EFFECT_NONE, 0);
     size_t          n  = node_zcl_state_rsp(0x5A, &st, asdu, sizeof(asdu));
     CHECK(n > 0 && asdu[3] == 0x5A);
     CHECK(grad_attr_frame(asdu, n, &val, &vlen) && zbc_hue_state_decode(val, vlen, &got));
@@ -136,9 +136,9 @@ int main(void)
     zbc_grad_t *slot = grad_claim(0x4321, 3);
     grad_begin(slot, &want, 7);
     CHECK(grad_confirmed(slot, slot->gen, true, 1000) == ZBC_GRAD_DO_NOTHING);
-    st = node_zcl_strip_state(true, 180, &c.gradient);     /* c: what the node decoded above */
+    st = node_zcl_strip_state(true, 180, &c.gradient, ZBC_EFFECT_NONE, 0);     /* c: what the node decoded above */
     CHECK(node_zcl_decode(NODE_ZCL_CLUSTER_HUE, ZBC_HUE_CMD_STATE, body, (uint16_t)blen, &c));
-    st = node_zcl_strip_state(true, 180, &c.gradient);
+    st = node_zcl_strip_state(true, 180, &c.gradient, ZBC_EFFECT_NONE, 0);
     n  = node_zcl_state_rsp(1, &st, asdu, sizeof(asdu));
     bool corrected = true;
     CHECK(grad_attr_frame(asdu, n, &val, &vlen) && zbc_hue_state_decode(val, vlen, &got));
@@ -146,17 +146,68 @@ int main(void)
     CHECK(slot->state == ZBC_GRAD_SHOWN);
     /* One colour is reported as a colour, and a white as neither. */
     const zbc_gradient_t one = { .n = 1, .x = { 20000 }, .y = { 21000 } };
-    st = node_zcl_strip_state(false, 0, &one);
+    st = node_zcl_strip_state(false, 0, &one, ZBC_EFFECT_NONE, 0);
     n  = node_zcl_state_rsp(2, &st, asdu, sizeof(asdu));
     CHECK(grad_attr_frame(asdu, n, &val, &vlen) && zbc_hue_state_decode(val, vlen, &got));
     CHECK(!got.on && got.brightness == 1 && !(got.flags & ZBC_HUE_F_COLORS) && got.x == 20000 && got.y == 21000);
-    st = node_zcl_strip_state(true, 254, NULL);
+    st = node_zcl_strip_state(true, 254, NULL, ZBC_EFFECT_NONE, 0);
     n  = node_zcl_state_rsp(3, &st, asdu, sizeof(asdu));
     CHECK(grad_attr_frame(asdu, n, &val, &vlen) && zbc_hue_state_decode(val, vlen, &got));
     CHECK(got.flags == (ZBC_HUE_F_ON | ZBC_HUE_F_BRIGHTNESS));
     /* A strip the hub knew to show a gradient, now white: the hub lets go of it. */
     CHECK(grad_reported(slot, &got, &corrected) == ZBC_GRAD_DO_NOTHING && slot->state == ZBC_GRAD_NONE);
     CHECK(node_zcl_state_rsp(4, &st, asdu, 5) == 0);
+
+    /* Effects. The hub's frame for one, alone: an effect and nothing else. */
+    uint8_t      fx[ZBC_HUE_EFFECT_LEN_MAX];
+    size_t       fxlen = zbc_hue_effect_encode(ZBC_EFFECT_AURORA, 77, fx, sizeof(fx));
+    CHECK(fxlen == 4 && node_zcl_decode(NODE_ZCL_CLUSTER_HUE, ZBC_HUE_CMD_STATE, fx, (uint16_t)fxlen, &c));
+    CHECK(c.kind == NODE_ZCL_EFFECT && c.has_effect && c.effect == ZBC_EFFECT_AURORA && c.speed == 77);
+    CHECK(c.transition_ds == NODE_ZCL_TT_DEFAULT);
+    /* None ends one; without a speed, the default. */
+    fxlen = zbc_hue_effect_encode(ZBC_EFFECT_NONE, 0, fx, sizeof(fx));
+    CHECK(fxlen == 3 && node_zcl_decode(NODE_ZCL_CLUSTER_HUE, ZBC_HUE_CMD_STATE, fx, (uint16_t)fxlen, &c));
+    CHECK(c.kind == NODE_ZCL_EFFECT && c.has_effect && c.effect == ZBC_EFFECT_NONE);
+    CHECK(c.speed == ZBC_EFFECT_SPEED_DEFAULT);
+    /* A code that is no effect here is decoded, to be refused as an invalid
+     * value rather than left unanswered. */
+    const uint8_t fx_odd[] = { 0xA0, 0x00, 0x55, 0x10 };
+    CHECK(node_zcl_decode(NODE_ZCL_CLUSTER_HUE, ZBC_HUE_CMD_STATE, fx_odd, 4, &c));
+    CHECK(c.kind == NODE_ZCL_EFFECT && c.has_effect && c.effect == NODE_ZCL_EFFECT_UNKNOWN);
+    /* With colours: the gradient, and the effect to run over it. */
+    zbc_hue_state_t both = { .flags = ZBC_HUE_F_COLORS | ZBC_HUE_F_EFFECT | ZBC_HUE_F_EFFECT_SPEED,
+                             .effect = zbc_effect_code(ZBC_EFFECT_CANDLE), .effect_speed = 200,
+                             .gradient = want };
+    uint8_t      bb[ZBC_HUE_STATE_LEN_MAX];
+    const size_t bblen = zbc_hue_state_encode(&both, bb, sizeof(bb));
+    CHECK(bblen > 0 && node_zcl_decode(NODE_ZCL_CLUSTER_HUE, ZBC_HUE_CMD_STATE, bb, (uint16_t)bblen, &c));
+    CHECK(c.kind == NODE_ZCL_GRADIENT && zbc_gradient_near(&c.gradient, &want, 16));
+    CHECK(c.has_effect && c.effect == ZBC_EFFECT_CANDLE && c.speed == 200);
+    /* A plain colour and an effect. */
+    const uint8_t xy_fx[] = { 0xA8, 0x00, 0x34, 0x12, 0x78, 0x56, 0x02, 0x40 };
+    CHECK(node_zcl_decode(NODE_ZCL_CLUSTER_HUE, ZBC_HUE_CMD_STATE, xy_fx, sizeof(xy_fx), &c));
+    CHECK(c.kind == NODE_ZCL_XY && c.x == 0x1234 && c.y == 0x5678);
+    CHECK(c.has_effect && c.effect == ZBC_EFFECT_FIREPLACE && c.speed == 0x40);
+    /* No effect in a frame says nothing of one. */
+    CHECK(node_zcl_decode(NODE_ZCL_CLUSTER_HUE, ZBC_HUE_CMD_STATE, hue_xy, 6, &c) && !c.has_effect);
+
+    /* The state answer carries the effect the strip runs, with its gradient,
+     * and none when it runs none. */
+    st = node_zcl_strip_state(true, 200, &want, ZBC_EFFECT_AURORA, 99);
+    n  = node_zcl_state_rsp(5, &st, asdu, sizeof(asdu));
+    CHECK(grad_attr_frame(asdu, n, &val, &vlen) && zbc_hue_state_decode(val, vlen, &got));
+    CHECK((got.flags & ZBC_HUE_F_EFFECT) && (got.flags & ZBC_HUE_F_EFFECT_SPEED));
+    CHECK(zbc_effect_from_code(got.effect) == ZBC_EFFECT_AURORA && got.effect_speed == 99);
+    CHECK((got.flags & ZBC_HUE_F_COLORS) && zbc_gradient_near(&got.gradient, &want, 16));
+    st = node_zcl_strip_state(true, 200, NULL, ZBC_EFFECT_SPARKLE, 5);
+    n  = node_zcl_state_rsp(6, &st, asdu, sizeof(asdu));
+    CHECK(grad_attr_frame(asdu, n, &val, &vlen) && zbc_hue_state_decode(val, vlen, &got));
+    CHECK(zbc_effect_from_code(got.effect) == ZBC_EFFECT_SPARKLE && got.effect_speed == 5);
+    CHECK(!(got.flags & (ZBC_HUE_F_COLORS | ZBC_HUE_F_XY)));
+    st = node_zcl_strip_state(true, 200, NULL, ZBC_EFFECT_NONE, 5);
+    CHECK(!(st.flags & (ZBC_HUE_F_EFFECT | ZBC_HUE_F_EFFECT_SPEED)));
+    st = node_zcl_strip_state(true, 200, NULL, 200, 5);      /* not an effect */
+    CHECK(!(st.flags & ZBC_HUE_F_EFFECT));
 
     /* What a light reports. Lit or dark, it is what it is. */
     node_zcl_report_t r = node_zcl_report(1, 200, 200, false);

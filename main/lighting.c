@@ -782,8 +782,8 @@ bool lighting_get_device(const uint8_t ieee[ZBC_IEEE_LEN], zbc_device_t *out)
     e->on_off        = live ? st.on : ZBC_UNKNOWN;
     e->level         = live && dims ? st.level : ZBC_UNKNOWN;
     e->ct_mireds     = live && tunable && st.mireds > 0 ? st.mireds : ZBC_UNKNOWN;
-    e->ct_min_mireds = strip ? 1000000 / ZBC_STRIP_COLD_K : tunable ? (int32_t)(1000000 / l.cold_k) : ZBC_UNKNOWN;
-    e->ct_max_mireds = strip ? 1000000 / ZBC_STRIP_WARM_K : tunable ? (int32_t)(1000000 / l.warm_k) : ZBC_UNKNOWN;
+    e->ct_min_mireds = strip || tunable ? (int32_t)(1000000 / l.cold_k) : ZBC_UNKNOWN;
+    e->ct_max_mireds = strip || tunable ? (int32_t)(1000000 / l.warm_k) : ZBC_UNKNOWN;
     e->hue           = ZBC_UNKNOWN;
     e->saturation    = ZBC_UNKNOWN;
     e->color_mode    = tunable ? 2 : ZBC_UNKNOWN;
@@ -791,7 +791,7 @@ bool lighting_get_device(const uint8_t ieee[ZBC_IEEE_LEN], zbc_device_t *out)
         /* A colour lamp's row: any colour, a colour temperature, and a gradient.
          * While it shows a colour, that is the first of its gradient's. */
         zbc_gradient_t g;
-        e->features |= ZBC_FEAT_COLOR_HS | ZBC_FEAT_COLOR_XY | ZBC_FEAT_GRADIENT;
+        e->features |= ZBC_FEAT_COLOR_HS | ZBC_FEAT_COLOR_XY | ZBC_FEAT_GRADIENT | ZBC_FEAT_EFFECTS;
         if (live && local_light_gradient(id, &g)) {
             float h, sat;
             zbc_xy_to_hs((float)g.x[0] / 65536.0f, (float)g.y[0] / 65536.0f, &h, &sat);
@@ -2328,6 +2328,30 @@ esp_err_t lighting_target_set_brightness(const lighting_target_t *t, int input_p
     return lighting_set_brightness(t->ieee, t->ep, input_pct, transition_ds);
 }
 
+esp_err_t lighting_target_effect(const lighting_target_t *t, int effect, uint8_t speed)
+{
+    if (t->ep != 0) {
+        return lighting_set_effect(t->ieee, t->ep, effect, speed);
+    }
+    zbc_group_t g;
+    if (!group_db_get(t->group_id, &g)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    /* Each member that offers it; the others are left as they are. */
+    esp_err_t result = ESP_ERR_NOT_SUPPORTED;
+    for (int m = 0; m < g.member_count; m++) {
+        const uint32_t offered = lighting_effects_offered(g.members[m].ieee, g.members[m].ep);
+        if (!offered || (effect != ZBC_EFFECT_NONE && !(offered & ZBC_EFFECT_BIT(effect)))) {
+            continue;
+        }
+        const esp_err_t err = lighting_set_effect(g.members[m].ieee, g.members[m].ep, effect, speed);
+        if (result != ESP_OK) {
+            result = err;
+        }
+    }
+    return result;
+}
+
 esp_err_t lighting_target_switch_on_to(const lighting_target_t *t, int input_pct, uint16_t transition_ds)
 {
     if (t->ep == 0) {
@@ -2427,6 +2451,58 @@ esp_err_t lighting_set_gradient(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, co
     return k == LIGHT_WIRED  ? local_light_set_gradient(id, g, transition_ds)
          : k == LIGHT_MATTER ? ESP_ERR_NOT_SUPPORTED
                              : zb_set_gradient(ieee, ep, g, transition_ds);
+}
+
+uint32_t lighting_effects_offered(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
+{
+    uint16_t           id = 0;
+    const light_kind_t k  = light_kind(ieee, &id);
+    if (k == LIGHT_WIRED) {
+        return local_light_effect(id, NULL, NULL) ? ZBC_EFFECTS_STRIP : 0;
+    }
+    return k == LIGHT_ZIGBEE ? zb_effects_offered(ieee, ep) : 0;
+}
+
+esp_err_t lighting_set_effect(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, int effect, uint8_t speed)
+{
+    if (effect < ZBC_EFFECT_NONE || effect >= ZBC_EFFECT_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const uint32_t offered = lighting_effects_offered(ieee, ep);
+    if (!offered || (effect != ZBC_EFFECT_NONE && !(offered & ZBC_EFFECT_BIT(effect)))) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    /* The light's colour and brightness are left alone, Adaptive Lighting's
+     * included: they become the effect's. */
+    stream_hand_endpoint(ieee, ep);
+    uint16_t           id = 0;
+    const light_kind_t k  = light_kind(ieee, &id);
+    return k == LIGHT_WIRED ? local_light_set_effect(id, effect, speed) : zb_set_effect(ieee, ep, effect, speed);
+}
+
+bool lighting_get_effect(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t *effect, uint8_t *speed,
+                         zb_gradient_state_t *state)
+{
+    uint16_t           id = 0;
+    const light_kind_t k  = light_kind(ieee, &id);
+    if (k == LIGHT_WIRED) {
+        /* What a strip was told is what it runs. */
+        uint8_t e = ZBC_EFFECT_NONE, sp = 0;
+        if (!local_light_effect(id, &e, &sp) || e == ZBC_EFFECT_NONE) {
+            return false;
+        }
+        if (effect) {
+            *effect = e;
+        }
+        if (speed) {
+            *speed = sp;
+        }
+        if (state) {
+            *state = ZB_GRADIENT_SHOWN;
+        }
+        return true;
+    }
+    return k == LIGHT_ZIGBEE && zb_effect_get(ieee, ep, effect, speed, state);
 }
 
 bool lighting_get_gradient(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zbc_gradient_t *out,
