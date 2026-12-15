@@ -36,7 +36,14 @@ const char *const BLE_TAG = "mble";
 SemaphoreHandle_t s_mtx      = nullptr;
 SemaphoreHandle_t s_sync_sem = nullptr;
 bool              s_active   = false;
-bool              s_stopping = false;
+
+/* A teardown asked for with matter_ble_stop_async, until matter_ble_service has
+ * done it. Under s_req_mux. */
+portMUX_TYPE         s_req_mux   = portMUX_INITIALIZER_UNLOCKED;
+bool                 s_stopping  = false;
+bool                 s_stop_asked = false;
+matter_ble_done_cb_t s_stop_cb   = nullptr;
+intptr_t             s_stop_arg  = 0;
 
 void ensure_mtx()
 {
@@ -119,27 +126,6 @@ void chip_barrier_work(intptr_t arg)
     }
 }
 
-struct StopJob {
-    matter_ble_done_cb_t cb;
-    intptr_t             arg;
-};
-
-void stop_task(void *param)
-{
-    StopJob job = { nullptr, 0 };
-    if (param) {
-        job = *static_cast<StopJob *>(param);
-        Platform::Delete(static_cast<StopJob *>(param));
-    }
-
-    matter_ble_stop();
-
-    if (job.cb) {
-        (void)PlatformMgr().ScheduleWork(job.cb, job.arg);
-    }
-    vTaskDelete(nullptr);
-}
-
 } // namespace
 
 void matter_ble_boot_quiesce(void)
@@ -175,6 +161,16 @@ void matter_ble_boot_quiesce(void)
 
 esp_err_t matter_ble_start(void)
 {
+    /* The last pairing's teardown first: run later, it would take this one's
+     * BLE down. */
+    for (int i = 0; i < 500 && s_stopping; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (s_stopping) {
+        ESP_LOGE(BLE_TAG, "The last BLE teardown has not finished");
+        return ESP_ERR_INVALID_STATE;
+    }
+
     ensure_mtx();
     xSemaphoreTake(s_mtx, portMAX_DELAY);
 
@@ -253,7 +249,6 @@ void matter_ble_stop(void)
     ensure_mtx();
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     if (!s_active && !ble_hs_is_enabled()) {
-        s_stopping = false;
         xSemaphoreGive(s_mtx);
         return;
     }
@@ -267,8 +262,7 @@ void matter_ble_stop(void)
     vTaskDelay(pdMS_TO_TICKS(30));
 
     stop_nimble_hw();
-    s_active   = false;
-    s_stopping = false;
+    s_active = false;
     ESP_LOGI(BLE_TAG, "On-demand CHIPoBLE Central stopped");
     xSemaphoreGive(s_mtx);
 }
@@ -288,22 +282,44 @@ void matter_ble_stop_async(matter_ble_done_cb_t done_cb, intptr_t arg)
         return;
     }
 
-    StopJob *job = Platform::New<StopJob>(StopJob{ done_cb, arg });
-    if (!job) {
-        ESP_LOGW(BLE_TAG, "No memory for async BLE stop job");
-        if (done_cb) {
-            (void)PlatformMgr().ScheduleWork(done_cb, arg);
-        }
+    /* Nothing is allocated from here on: a pairing that failed for want of heap
+     * is what most needs BLE's ~35 KB back, and a task's stack could not be had
+     * then, which left BLE up and the board unreachable until a restart. */
+    portENTER_CRITICAL(&s_req_mux);
+    s_stopping   = true;
+    s_stop_asked = true;
+    if (done_cb) {
+        s_stop_cb  = done_cb;
+        s_stop_arg = arg;
+    }
+    portEXIT_CRITICAL(&s_req_mux);
+}
+
+void matter_ble_service(void)
+{
+    portENTER_CRITICAL(&s_req_mux);
+    const bool asked = s_stop_asked;
+    s_stop_asked     = false;
+    portEXIT_CRITICAL(&s_req_mux);
+    if (!asked) {
         return;
     }
-    s_stopping = true;
-    if (xTaskCreate(stop_task, "mble_stop", 3072, job, 4, nullptr) != pdPASS) {
-        Platform::Delete(job);
+
+    matter_ble_stop();
+
+    /* Asked again meanwhile: the next call finds BLE down and ends it. */
+    matter_ble_done_cb_t cb  = nullptr;
+    intptr_t             arg = 0;
+    portENTER_CRITICAL(&s_req_mux);
+    if (!s_stop_asked) {
+        cb         = s_stop_cb;
+        arg        = s_stop_arg;
+        s_stop_cb  = nullptr;
         s_stopping = false;
-        ESP_LOGW(BLE_TAG, "Could not spawn mble_stop task");
-        if (done_cb) {
-            (void)PlatformMgr().ScheduleWork(done_cb, arg);
-        }
+    }
+    portEXIT_CRITICAL(&s_req_mux);
+    if (cb && PlatformMgr().ScheduleWork(cb, arg) != CHIP_NO_ERROR) {
+        ESP_LOGW(BLE_TAG, "The Matter task did not take the end of the BLE teardown");
     }
 }
 
@@ -328,6 +344,8 @@ void matter_ble_stop_async(matter_ble_done_cb_t done_cb, intptr_t arg)
     (void)done_cb;
     (void)arg;
 }
+
+void matter_ble_service(void) {}
 
 bool matter_ble_is_active(void)
 {

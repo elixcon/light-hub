@@ -31,11 +31,17 @@ esp_err_t matter_ble_start(void);
 /* Tear down NimBLE synchronously (call off the CHIP thread). */
 void matter_ble_stop(void);
 
-/* Tear down NimBLE asynchronously in a short-lived worker task (safe to call
- * from the CHIP thread, e.g. from on_connect_net or cleanup_work). When done,
- * `done_cb(arg)` is invoked on the CHIP thread via PlatformMgr::ScheduleWork. */
+/* Ask for NimBLE to be torn down (call on the CHIP thread, e.g. from
+ * on_connect_net or cleanup_work). matter_ble_service does it, and allocates
+ * nothing for it. When done, `done_cb(arg)` is invoked on the CHIP thread via
+ * PlatformMgr::ScheduleWork. */
 typedef void (*matter_ble_done_cb_t)(intptr_t arg);
 void matter_ble_stop_async(matter_ble_done_cb_t done_cb, intptr_t arg);
+
+/* Does a teardown matter_ble_stop_async asked for, which can take a second or
+ * two; otherwise returns at once. The bridge task calls it on every round, at
+ * least every 100 ms. */
+void matter_ble_service(void);
 
 /* True while NimBLE Central is active (or starting/stopping) for commissioning. */
 bool matter_ble_is_active(void);

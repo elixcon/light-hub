@@ -3009,6 +3009,7 @@ static void bridge_task(void *arg)
         if (xQueueReceive(s_queue, &in, wait) == pdTRUE) {
             run_intent(in);
         }
+        matter_ble_service();
         int64_t now = esp_timer_get_time();
         wait        = run_held_ons(now, pdMS_TO_TICKS(100));
         for (auto &s : s_slots) {

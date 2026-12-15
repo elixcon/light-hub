@@ -81,9 +81,14 @@ CONFIG_ESP_WIFI_ENABLE_SAE_PK=n
 # most of the default allowance of 32, which left 4.4 KB of heap free
 # (heap_watch tasks, 2026-10-03). At 16, UDP floods of 1,000 and 3,000
 # full-size frames both stopped at +30 KB on the dev board (~1.9 KB a buffer);
-# frames past it are dropped, and TCP and Matter's MRP send them again. Must
-# stay at least CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM (10).
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+# frames past it are dropped, and TCP and Matter's MRP send them again.
+# Since Matter devices are paired over BLE it is 8, about 15 KB: BLE takes some
+# 39 KB, which left 13 KB on the dev board with Zigbee, Thread and Matter up
+# (2026-12-15), less than a burst of 16. Must stay at least the static buffers,
+# 6 instead of 10: 1.7 KB each, always held, and no fewer than the block-ack
+# window (CONFIG_ESP_WIFI_RX_BA_WIN, 6).
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
 
 #
 # Wi-Fi code in IRAM
