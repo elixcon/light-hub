@@ -2841,8 +2841,12 @@ static bool zcl_raw_frame_handler(const ezb_zcl_raw_frame_t *raw)
         !EZB_ZCL_CMD_FC_IS_TO_CLI_DIRECTION(h->fc);
 
     /* Every frame, whatever it is: the one place the receiving side of the radio
-     * is measured. Ignore loopback frames from our own short address. */
-    if (saddr != ezb_nwk_get_short_address()) {
+     * is measured. Ignore loopback frames from our own short address (such as
+     * the RemoveAllGroups migration sent to our own gateway endpoint). */
+    if (saddr == ezb_nwk_get_short_address()) {
+        return false;
+    }
+    {
         const bool dup = frame_is_duplicate(saddr, h);
         if (!dup) {
             note_link(saddr, h);

@@ -5,6 +5,9 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
+#if CONFIG_ZBC_THREAD
+#include "esp_vfs_eventfd.h"
+#endif
 #include "nvs_flash.h"
 
 #include "al_db.h"
@@ -161,6 +164,17 @@ void app_main(void)
     if (esp_netif_sntp_init(&sntp) != ESP_OK) {
         ESP_LOGW(TAG, "SNTP did not start; Adaptive Lighting waits for a clock");
     }
+
+#if CONFIG_ZBC_THREAD
+    /* Register VFS eventfd BEFORE starting Zigbee: esp-zigbee-lib registers
+     * eventfd internally with a small max_fds that leaves no slots for
+     * OpenThread's radio, task queue and netif eventfds. */
+    const esp_vfs_eventfd_config_t eventfd_cfg = { .max_fds = 12 };
+    err = esp_vfs_eventfd_register(&eventfd_cfg);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "eventfd register failed: %s", esp_err_to_name(err));
+    }
+#endif
 
     zb_set_endpoint_gone_handler(lighting_forget_endpoint);
     ESP_ERROR_CHECK(zb_coordinator_start());
