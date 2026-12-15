@@ -155,7 +155,8 @@ typedef struct {
     mctl_node_status_t node[MCTL_STATUS_NODES];
     uint32_t commands_sent;
     uint32_t commands_failed;
-    uint32_t commands_dropped; /* waited past the stale limit for a session */
+    uint32_t commands_resent;  /* got no answer, and went again or gave way to a newer one */
+    uint32_t commands_dropped; /* could not be delivered within the stale limit */
     uint32_t gate_timeouts;
     /* The CHIP task's stack at its fullest since boot, as bytes never used: the
      * controller's callbacks all run on it, at the bottom of CHIP's own. */

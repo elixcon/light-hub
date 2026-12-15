@@ -119,8 +119,14 @@ other app) so the entry does not stay in its fabric table, which usually has roo
 A Matter device's state and button presses arrive over a subscription, one per node however many
 endpoints it has. Sleepy Thread remotes (ICD devices such as BILRESA) use an ICD-friendly
 subscription interval and deduplicate events by `EventNumber` so presses are never dropped or
-replayed across wake cycles. A lamp whose subscription has been down for 30 s answers commands with
-`503`, and the coordinator tries it again at least once a minute until it answers.
+replayed across wake cycles.
+
+A lamp that leaves a command unanswered for 6 s is shown as offline and gets a new connection at
+once. A bridge with several lamps gets one only if nothing else came from it in that time either.
+The command goes again unless a newer one has replaced it, until it is 15 s old; a toggle is not
+repeated, since it may have arrived. `controller` in `GET /api/matter` counts both:
+`commands_resent` and `commands_dropped`. A lamp whose subscription has been down for 30 s answers
+commands with `503`, and the coordinator tries it again at least once a minute until it answers.
 
 Re-pairing a device makes new lights or remotes, so its rooms, curves or button rules have to be set
 up again. A rescan adds endpoints that a hub has gained but does not remove ones it has dropped.

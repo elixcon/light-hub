@@ -173,16 +173,87 @@ static void test_waiting_for_a_session(void)
                c.kind == MCTL_CMD_LEVEL,
            "an answer that never came held the gate shut");
     EXPECT(timed_out == 1 && dropped == 0, "timed out %d, dropped %d", timed_out, dropped);
-    /* Behind a command that hangs until the timeout, anything asked for early is
-     * stale by the time the gate opens, and goes nowhere. */
+    /* Behind a command that hangs until the timeout, even one asked for right
+     * after it is not stale yet when the gate opens: it was lost that way on
+     * 2026-12-15, with the timeout longer than the stale limit. */
     mctl_gate_done(&h, 200 * S);
     mctl_gate_admit(&h, &on, 200 * S);
     mctl_gate_next(&h, 200 * S, true, &c, &dropped, &timed_out);
-    mctl_gate_admit(&h, &lvl, 201 * S);
+    mctl_gate_admit(&h, &lvl, 200 * S + 1);
     dropped = timed_out = 0;
-    EXPECT(!mctl_gate_next(&h, 200 * S + MCTL_GATE_TIMEOUT_US, true, &c, &dropped, &timed_out),
-           "a command 19 s old went out");
-    EXPECT(timed_out == 1 && dropped == 1 && !h.busy, "timed out %d, dropped %d", timed_out, dropped);
+    EXPECT(mctl_gate_next(&h, 200 * S + MCTL_GATE_TIMEOUT_US, true, &c, &dropped, &timed_out) &&
+               c.kind == MCTL_CMD_LEVEL,
+           "the command behind one that hung was lost");
+    EXPECT(timed_out == 1 && dropped == 0, "timed out %d, dropped %d", timed_out, dropped);
+    EXPECT(MCTL_ANSWER_MS * 1000LL < MCTL_GATE_TIMEOUT_US && MCTL_GATE_TIMEOUT_US < MCTL_STALE_US,
+           "the limits are out of order");
+}
+
+/* A command that got no answer goes again, unless a newer one took its place. */
+static void test_unanswered_goes_again(void)
+{
+    const int64_t A = MCTL_ANSWER_MS * 1000LL;
+    const mctl_cmd_t l1 = mk(MCTL_CMD_LEVEL, 50, 0), l2 = mk(MCTL_CMD_LEVEL, 200, 0), ct = mk(MCTL_CMD_CT, 370, 0);
+    mctl_gate_t g = { 0 };
+    mctl_cmd_t  c;
+    mctl_gate_admit(&g, &l1, 0);
+    next(&g, 0, true, &c);
+    mctl_gate_again(&g);
+    EXPECT(!next(&g, A, false, &c), "it went with no session");
+    EXPECT(next(&g, A + 1 * S, true, &c) && c.kind == MCTL_CMD_LEVEL && c.a == 50,
+           "the unanswered level did not go again");
+
+    /* A newer level wins; the colour that waited too still follows. */
+    mctl_gate_admit(&g, &ct, A + 2 * S);
+    mctl_gate_admit(&g, &l2, A + 3 * S);
+    mctl_gate_again(&g);
+    EXPECT(next(&g, 2 * A, true, &c) && c.kind == MCTL_CMD_LEVEL && c.a == 200, "the older level went again");
+    mctl_gate_done(&g, 2 * A);
+    EXPECT(next(&g, 2 * A, true, &c) && c.kind == MCTL_CMD_CT, "the colour was lost");
+
+    /* A colour is not replaced by a level: it goes again, then the level. */
+    mctl_gate_admit(&g, &l1, 2 * A);
+    mctl_gate_again(&g);
+    EXPECT(next(&g, 2 * A, true, &c) && c.kind == MCTL_CMD_CT, "the unanswered colour was lost to a level");
+    mctl_gate_done(&g, 2 * A);
+    EXPECT(next(&g, 2 * A, true, &c) && c.kind == MCTL_CMD_LEVEL && c.a == 50, "the level was lost");
+    mctl_gate_done(&g, 2 * A);
+    EXPECT(!g.busy, "the gate did not end idle");
+
+    /* The second step of a two-step command repeats that step, not the first. */
+    const mctl_cmd_t warm = mk(MCTL_CMD_WARM_OFF, 454, 0);
+    mctl_gate_admit(&g, &warm, 100 * S);
+    next(&g, 100 * S, true, &c);
+    mctl_gate_done(&g, 100 * S);
+    next(&g, 100 * S, true, &c);
+    mctl_gate_again(&g);
+    EXPECT(next(&g, 100 * S + A, true, &c) && c.kind == MCTL_CMD_WARM_OFF && c.step == 1, "the off was not repeated");
+    mctl_gate_done(&g, 100 * S + A);
+
+    /* Nobody ever answers: the tries end at the stale limit, counted from the press. */
+    int dropped = 0, timed_out = 0, tries = 0;
+    int64_t t = 200 * S;
+    mctl_gate_admit(&g, &l1, t);
+    while (tries < 10 && mctl_gate_next(&g, t, true, &c, &dropped, &timed_out)) {
+        tries++;
+        t += A;
+        mctl_gate_again(&g);
+    }
+    EXPECT(tries == 3 && dropped == 1 && !g.busy, "%d tries, %d dropped", tries, dropped);
+
+    /* Nothing on its way: nothing to repeat. */
+    mctl_gate_again(&g);
+    EXPECT(!g.busy && !next(&g, t, true, &c), "an idle gate sent something");
+}
+
+static void test_needs_session(void)
+{
+    EXPECT(mctl_needs_session(1, 0, 5 * S), "a lamp never heard kept its session");
+    EXPECT(mctl_needs_session(1, 4 * S, 5 * S), "a silent lamp kept its session");
+    /* 2026-12-15: the lamp's report came in after the command it never got. */
+    EXPECT(mctl_needs_session(1, 6 * S, 5 * S), "a lamp that only sends kept its session");
+    EXPECT(mctl_needs_session(3, 4 * S, 5 * S), "a silent bridge kept its session");
+    EXPECT(!mctl_needs_session(3, 6 * S, 5 * S), "a bridge slow with one lamp lost the others' session");
 }
 
 static void test_unreachable(void)
@@ -200,6 +271,8 @@ int main(void)
     test_warm_off_keeps_its_dim();
     test_fade_in_is_two_steps();
     test_waiting_for_a_session();
+    test_unanswered_goes_again();
+    test_needs_session();
     test_unreachable();
     if (failures) {
         printf("\n%d of %d checks failed\n", failures, checks);

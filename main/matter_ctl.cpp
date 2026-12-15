@@ -80,13 +80,19 @@ typedef struct {
 #define MCTL_CH_COLOR 1
 #define MCTL_CH_COUNT 2
 
+/* How long CHIP waits for a command's answer, which takes a lamp well under a
+ * second: time for three or four of its retransmissions. CHIP's own limit is 20 s
+ * for a Thread lamp, longer than MCTL_STALE_US, so whatever had queued behind a
+ * lost command was dropped as stale when the gate opened. */
+#define MCTL_ANSWER_MS       6000
 /* A command whose answer has not come after this long is given up on and the next
- * let out. CHIP's own invoke gives up well before, when the session's
- * retransmissions run out, so this only guards against an answer that never comes. */
-#define MCTL_GATE_TIMEOUT_US (20LL * 1000000)
-/* A command still waiting for its device's session after this long is dropped
- * rather than sent late: a lamp that comes on half a minute after the press is
- * worse than one that did not. */
+ * let out. CHIP reports a missing answer before, at MCTL_ANSWER_MS, so this only
+ * guards against a report that never comes. Below MCTL_STALE_US, for the same
+ * reason. */
+#define MCTL_GATE_TIMEOUT_US (10LL * 1000000)
+/* A command that could not be delivered for this long is dropped rather than sent
+ * late: a lamp that comes on half a minute after the press is worse than one that
+ * did not. */
 #define MCTL_STALE_US        (15LL * 1000000)
 /* How long a device's subscription may be down before its commands are refused
  * rather than held. */
@@ -202,6 +208,32 @@ static void mctl_gate_done(mctl_gate_t *g, int64_t now_us)
     mctl_gate_promote(g);
 }
 
+/* The command on its way got no answer. It may not have arrived, so it goes again,
+ * from the step it was at - unless a newer one waits on its channel, which is what
+ * is wanted now. Its age still counts from when it was asked for, so MCTL_STALE_US
+ * ends the tries. Not for a Toggle, which may have arrived: see answered(). */
+static void mctl_gate_again(mctl_gate_t *g)
+{
+    if (!g->busy || !g->sent) {
+        return;
+    }
+    if (g->pending[mctl_channel(g->inflight.kind)].kind != MCTL_CMD_NONE) {
+        mctl_gate_promote(g);
+        return;
+    }
+    g->sent = false;
+}
+
+/* Whether a device that left a command unanswered needs a new session. A single
+ * lamp always: hearing from it proves nothing, as it may still reach the hub on a
+ * session the hub no longer reaches it on (seen 2026-12-15: its report came in
+ * after the command that was lost). A bridge slow with one lamp keeps the session
+ * the others use, as long as anything came from it since the command went out. */
+static bool mctl_needs_session(int lamps, int64_t last_seen_us, int64_t sent_us)
+{
+    return lamps <= 1 || last_seen_us <= sent_us;
+}
+
 /* Whether a command to a device whose subscription is down is refused rather
  * than held. A device still connecting - at boot, or just after it dropped - is
  * waited for: a press in the first seconds after a restart must not be refused.
@@ -284,6 +316,7 @@ struct node_t {
     /* CHIP task only. */
     NodeSub *sub = nullptr;
     bool     sub_pending = false;  /* sent, neither established nor failed yet */
+    bool     silent = false;       /* left a command unanswered: service() reconnects it */
     uint8_t  retries = 0;
     uint8_t  lamps = 0;
     bool     colour = false;       /* any of its lamps does colour: subscribe Color Control */
@@ -307,7 +340,7 @@ lamp_t s_lamps[kLamps];
 node_t s_nodes[kNodes];
 
 struct {
-    uint32_t sent, failed, dropped, timeouts;
+    uint32_t sent, failed, resent, dropped, timeouts;
 } s_stats;
 
 bool s_kick_posted;
@@ -769,7 +802,8 @@ CHIP_ERROR invoke(int li, const SessionHandle & session, const Req & req, bool g
         [li, gen, gated, kind](const ConcreteCommandPath &, const StatusIB &, const typename Req::ResponseType &) {
             answered(li, gen, gated, kind, CHIP_NO_ERROR);
         },
-        [li, gen, gated, kind](CHIP_ERROR e) { answered(li, gen, gated, kind, e); });
+        [li, gen, gated, kind](CHIP_ERROR e) { answered(li, gen, gated, kind, e); },
+        NullOptional, MakeOptional(System::Clock::Timeout(System::Clock::Milliseconds32(MCTL_ANSWER_MS))));
 }
 
 CHIP_ERROR send_off(int li, const SessionHandle & s, bool plain, uint8_t kind)
@@ -857,28 +891,44 @@ void answered(int li, uint32_t gen, bool gated, uint8_t kind, CHIP_ERROR err)
     if (!l.used || l.gen != gen) {
         return;      /* removed meanwhile */
     }
+    node_t &      n   = s_nodes[l.node];
+    const int64_t now = now_us();
     portENTER_CRITICAL(&s_mux);
     if (err == CHIP_NO_ERROR) {
         s_stats.sent++;
     } else {
         s_stats.failed++;
     }
+    if (err == CHIP_NO_ERROR || err.IsIMStatus()) {
+        n.last_seen_us = now;      /* a refusal is an answer too */
+    }
     portEXIT_CRITICAL(&s_mux);
     if (!gated) {
         return;
     }
-    node_t & n = s_nodes[l.node];
     if (err != CHIP_NO_ERROR) {
         note_error(n, err);
         ESP_LOGW(TAG, "Lamp %u: command %u failed: %" CHIP_ERROR_FORMAT, l.id, kind, err.Format());
-        if (err == CHIP_ERROR_TIMEOUT) {
-            /* Nothing came back over this session; the next command sets a new
-             * one up rather than retransmitting into it. */
-            n.session.Release();
-        }
     }
 
-    const int64_t now = now_us();
+    if (err == CHIP_ERROR_TIMEOUT) {
+        portENTER_CRITICAL(&s_mux);
+        const bool toggle = l.gate.inflight.kind == MCTL_CMD_ONOFF && l.gate.inflight.a != ZB_ONOFF_ON &&
+                            l.gate.inflight.a != ZB_ONOFF_OFF;
+        if (l.gate.sent && mctl_needs_session(n.lamps, n.last_seen_us, l.gate.sent_us)) {
+            n.silent = true;
+        }
+        if (toggle) {
+            mctl_gate_done(&l.gate, now);
+        } else {
+            mctl_gate_again(&l.gate);
+            s_stats.resent += l.gate.busy && !l.gate.sent;
+        }
+        portEXIT_CRITICAL(&s_mux);
+        kick();
+        return;
+    }
+
     portENTER_CRITICAL(&s_mux);
     const bool off_step = (l.gate.inflight.kind == MCTL_CMD_FADE_OFF) ||
                           (l.gate.inflight.kind == MCTL_CMD_WARM_OFF && l.gate.inflight.step == 1 &&
@@ -965,6 +1015,23 @@ void hold_untried(int64_t now)
     portEXIT_CRITICAL(&s_mux);
 }
 
+/* A device that went silent: a new session and a new subscription, now. Asking
+ * CHIP for a session is not enough, as it may hand back the one that just went
+ * unanswered, and the subscription's liveness timeout is over a minute away. The
+ * lamp was back 1.5 s after that timeout on 2026-12-15, and 98 s after it had
+ * gone quiet. Commands still unanswered come back through answered() as their
+ * session goes, and wait in their gates for the next one. */
+void reconnect(node_t & n)
+{
+    ESP_LOGW(TAG, "Node 0x%016" PRIx64 " does not answer: setting up a new session", n.node_id);
+    stop_sub(n);
+    n.session.Release();
+    Server::GetInstance().GetSecureSessionManager().ExpireAllSessions(ScopedNodeId(n.node_id, mctl::fabric_index()));
+    n.silent          = false;     /* last: the line above sets it again */
+    n.next_connect_us = 0;
+    set_up(n, false);
+}
+
 /* Everything that sends, on the CHIP task: subscriptions to start, sessions to set
  * up, commands to put on air. Run from the tick and from every kick. */
 void service()
@@ -982,6 +1049,9 @@ void service()
     /* Subscriptions, a few at a time. */
     int pending = 0;
     for (auto & n : s_nodes) {
+        if (n.used && n.silent) {
+            reconnect(n);
+        }
         if (n.used && n.sub && n.sub->dead) {
             stop_sub(n);
         }
@@ -1055,7 +1125,7 @@ void service()
         s_stats.timeouts += timed_out;
         portEXIT_CRITICAL(&s_mux);
         if (dropped) {
-            ESP_LOGW(TAG, "%d command(s) dropped: no session to the lamp within %lld s", dropped,
+            ESP_LOGW(TAG, "%d command(s) dropped: not delivered within %lld s", dropped,
                      (long long)(MCTL_STALE_US / 1000000));
         }
     }
@@ -1107,6 +1177,7 @@ void drop_node(node_t & n)
     n.session.Release();
     n.connecting = false;
     n.rescan     = false;
+    n.silent     = false;
     n.gen++;
     portENTER_CRITICAL(&s_mux);
     n.used = false;
@@ -1134,6 +1205,7 @@ int node_for(uint64_t node_id, uint8_t lamp_fabric)
     n.gen++;
     n.connecting      = false;
     n.rescan          = false;
+    n.silent          = false;
     n.retries         = 0;
     n.next_connect_us = 0;
     n.lamps            = 0;
@@ -1753,6 +1825,7 @@ void mctl_get_status(mctl_status_t *out)
     strlcpy(out->fabric_error, mctl::fabric_error(), sizeof(out->fabric_error));
     out->commands_sent    = s_stats.sent;
     out->commands_failed  = s_stats.failed;
+    out->commands_resent  = s_stats.resent;
     out->commands_dropped = s_stats.dropped;
     out->gate_timeouts    = s_stats.timeouts;
     for (const auto & n : s_nodes) {

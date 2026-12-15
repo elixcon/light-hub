@@ -3883,6 +3883,7 @@ static cJSON *controller_json(void)
     cJSON_AddStringToObject(c, "node_id", cs.fabric_index ? hex : "");
     cJSON_AddNumberToObject(c, "commands_sent", cs.commands_sent);
     cJSON_AddNumberToObject(c, "commands_failed", cs.commands_failed);
+    cJSON_AddNumberToObject(c, "commands_resent", cs.commands_resent);
     cJSON_AddNumberToObject(c, "commands_dropped", cs.commands_dropped);
     cJSON_AddNumberToObject(c, "gate_timeouts", cs.gate_timeouts);
     cJSON_AddNumberToObject(c, "chip_stack_unused", cs.chip_stack_unused);
