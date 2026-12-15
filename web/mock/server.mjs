@@ -124,19 +124,20 @@ const curves = {
 let permit = 0, seq = 10, boot = Date.now();
 const remotes = [{ seq: 9, ieee: devices[3].ieee, ep: 1, key: 0, event: "click", ago_ms: 45000, name: "Hue button" }];
 const auth = { mode: "open", authorized: true, keys: 0, failsafe_left_s: 0, current: null };
-/* The one Zigbee device image. MOCK_LAYOUT=old shows a box whose updater has
- * not made room yet. A notified device "downloads" it over a minute. */
-const zota = { layout: process.env.MOCK_LAYOUT === "old" ? "old" : "current", image: null, target: null, transfer: null, queries: 3, refused: 3, error: null,
-  last_query: { ieee: devices[1].ieee, short_addr: 0xa2b4, manufacturer_code: 0x110c, image_type: 3, file_version: 0x01020509, s_ago: 3600, answer: "no image stored" } };
-const ROOM = 524288;
+/* The one Zigbee device firmware stream. MOCK_LAYOUT=old shows a box whose
+ * updater has not made room yet. A notified device "downloads" it over a minute. */
+const zota = { layout: process.env.MOCK_LAYOUT === "old" ? "old" : "current", source: null, fetching: false, image: null, target: null, transfer: null, queries: 3, refused: 3, error: null,
+  last_query: { ieee: devices[1].ieee, short_addr: 0xa2b4, manufacturer_code: 0x110c, image_type: 3, file_version: 0x01020509, s_ago: 3600, answer: "no image selected" } };
+const ROOM = 32768;
 function zotaStatus() {
   const t = zota.transfer, now = Date.now();
   if (t && t.status === null) {
     t.offset = Math.min(t.size, Math.round(((now - t.started) / 60000) * t.size));
     if (t.offset >= t.size) { t.status = 0; zota.target = null; const d = devices.find((x) => x.ieee === t.ieee); if (d?.ota) d.ota.file_version = t.to_version; }
   }
-  const state = zota.layout === "old" ? "no_partition" : t && t.status === null ? "serving" : !zota.image ? "idle" : t ? (t.status === 0 ? "finished" : "failed") : "ready";
-  return { state, room: zota.layout === "old" ? 0 : ROOM, image: zota.image, error: zota.error, target: zota.target,
+  const state = zota.layout === "old" ? "no_partition" : zota.fetching ? "fetching" : t && t.status === null ? "serving" : !zota.image ? "idle" : t ? (t.status === 0 ? "finished" : "failed") : "ready";
+  return { state, room: zota.layout === "old" ? 0 : ROOM, ring: zota.layout === "old" ? 0 : ROOM, buffered: zota.image ? Math.min(ROOM - 4096, zota.image.size) : 0, source: zota.source,
+    image: zota.image, error: zota.error, target: zota.target, need_offset: null, need_len: null, fetches: zota.image ? 1 : 0, fetch_errors: 0, wait_responses: 0,
     transfer: t && { ieee: t.ieee, short_addr: t.short_addr, from_version: t.from_version, to_version: t.to_version, device_version: devices.find((x) => x.ieee === t.ieee)?.ota?.file_version ?? null, offset: t.offset, size: t.size,
       started_s_ago: Math.round((now - t.started) / 1000), progress_s_ago: 0, status: t.status },
     queries: zota.queries, refused: zota.refused, last_query: zota.last_query };
@@ -381,18 +382,35 @@ http.createServer(async (req, res) => {
     if (m === "DELETE") { buttons.splice(buttons.indexOf(b), 1); return json(res, 200, { ok: true }); }
   }
   if (u.pathname === "/api/zigbee/ota" && m === "GET") return json(res, 200, zotaStatus());
-  if (u.pathname === "/api/zigbee/ota/image" && m === "POST") {
+  if (u.pathname === "/api/zigbee/ota/url" && m === "POST") {
     if (zota.layout === "old") return json(res, 409, { error: "this flash has no zb_ota partition yet - see Settings" });
-    const buf = await rawBody(req); const at = buf.indexOf(Buffer.from([0x1e, 0xf1, 0xee, 0x0b]));
-    if (at < 0) { zota.error = "not a Zigbee OTA file (no 0x0BEEF11E header)"; return json(res, 400, { error: zota.error }); }
-    const total = buf.readUInt32LE(at + 52);
-    if (total > ROOM) return json(res, 400, { error: `the image is ${Math.ceil(total / 1024)} KB, and the coordinator holds up to ${ROOM / 1024} KB` });
-    zota.image = { manufacturer_code: buf.readUInt16LE(at + 10), image_type: buf.readUInt16LE(at + 12), file_version: buf.readUInt32LE(at + 14), stack_version: 2, size: total,
-      header: buf.subarray(at + 20, at + 52).toString("latin1").replace(/\0.*$/s, ""), crc: "0badc0de" };
-    zota.error = null; if (zota.transfer?.status !== null) zota.transfer = null;
-    return json(res, 200, { ok: true, ota: zotaStatus() });
+    const b = await body(req);
+    zota.source = "url"; zota.fetching = true; zota.error = null; zota.target = b.ieee ?? null; zota.transfer = null;
+    setTimeout(() => {
+      zota.fetching = false;
+      zota.image = { manufacturer_code: b.manufacturer_code ?? 0x100b, image_type: b.image_type ?? 0x10f, file_version: b.file_version ?? 0x01001a02, stack_version: 2, size: b.file_size ?? 300000, header: "Mock URL stream" };
+      if (b.ieee) {
+        const d = devices.find((x) => x.ieee === b.ieee);
+        if (d?.ota) zota.transfer = { ieee: b.ieee, short_addr: d.short_addr, from_version: d.ota.file_version, to_version: zota.image.file_version, offset: 0, size: zota.image.size, started: Date.now(), status: null };
+      }
+    }, 1500);
+    return json(res, 202, zotaStatus());
   }
-  if (u.pathname === "/api/zigbee/ota/image" && m === "DELETE") { zota.image = null; zota.transfer = null; return json(res, 200, { ok: true }); }
+  if (u.pathname === "/api/zigbee/ota/stream" && m === "POST") {
+    if (zota.layout === "old") return json(res, 409, { error: "this flash has no zb_ota partition yet - see Settings" });
+    const b = await body(req);
+    const buf = Buffer.from(b.header_b64 || "", "base64");
+    if (buf.length < 56 || buf.readUInt32LE(0) !== 0x0beef11e) return json(res, 400, { error: "not a Zigbee OTA header" });
+    zota.source = "push"; zota.fetching = false; zota.error = null; zota.target = b.ieee ?? null; zota.transfer = null;
+    zota.image = { manufacturer_code: buf.readUInt16LE(10), image_type: buf.readUInt16LE(12), file_version: buf.readUInt32LE(14), stack_version: 2, size: buf.readUInt32LE(52),
+      header: buf.subarray(20, 52).toString("latin1").replace(/\0.*$/s, "") };
+    return json(res, 200, zotaStatus());
+  }
+  if (u.pathname === "/api/zigbee/ota/chunk" && m === "POST") {
+    await rawBody(req);
+    return json(res, 200, zotaStatus());
+  }
+  if (u.pathname === "/api/zigbee/ota/image" && m === "DELETE") { zota.image = null; zota.source = null; zota.fetching = false; zota.transfer = null; zota.target = null; return json(res, 200, { ok: true }); }
   if (u.pathname === "/api/zigbee/ota/target") { zota.target = (await body(req)).ieee ?? null; return json(res, 200, zotaStatus()); }
   if (u.pathname === "/api/zigbee/ota/notify") {
     const b = await body(req);

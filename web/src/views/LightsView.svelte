@@ -30,7 +30,7 @@
      which one is for what. -->
 <ListHeading title="Lights" items={[
 	{ title: "Pair a light", text: "A Zigbee bulb, plug or relay, put into pairing mode.", disabled: app.pairing, run: openPairing },
-	{ title: "Add a Matter lamp", text: "A lamp you already have in Apple Home or another app.", run: () => { matterOpen = true; } },
+	{ title: "Add a Matter light", text: "A factory-new Thread light (such as IKEA KAJPLATS) or a Matter lamp already in another app.", run: () => { matterOpen = true; } },
 	{ title: "Add a wired light", text: "A lamp or relay wired to a pin of this board.", placeholder: "Name this light", path: "/api/lights",
 		to: (l) => `/lights/${l.ieee}/${l.ep}` },
 ]} />
@@ -41,7 +41,7 @@
 		<p class="text-foreground text-base font-medium">No lights paired yet</p>
 		<p class="mt-2">Press <b>+</b> and <b>Pair a light</b>, then put the light into pairing mode — for most bulbs that means a power-cycle sequence, or a reset with the remote that came with it.</p>
 		<p class="mt-2">A lamp or relay wired to a pin of the board works too: press <b>+</b> and <b>Add a wired light</b>, and pick the pin.</p>
-		<p class="mt-2">A Matter lamp you already have in Apple Home or another app: press <b>+</b> and <b>Add a Matter lamp</b>.</p>
+		<p class="mt-2">A Matter-over-Thread light or a Matter lamp already in another app: press <b>+</b> and <b>Add a Matter light</b>.</p>
 	</div>
 {:else}
 	<div class="mt-4 grid gap-3 md:grid-cols-2">

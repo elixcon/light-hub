@@ -1,16 +1,18 @@
 # Buttons and remotes
 
 A button has a source and a set of rules. The source is a pin on the board, with a push button or a
-wall switch on it, or one key of a paired Zigbee remote. The rules say what each gesture does to a
-room or a light. A [motion sensor](#motion-sensors) is a button too, with motion and no motion in
-place of gestures.
+wall switch on it, or one key of a paired Zigbee or Matter-over-Thread remote. The rules say what
+each gesture does to a room or a light. A [motion sensor](#motion-sensors) is a button too, with
+motion and no motion in place of gestures.
 
 ## Pairing a remote
 
-Battery remotes pair from *Remotes → + → Pair a remote*, and each one then has a card on that page. For
-a remote the coordinator knows (IKEA BILRESA and SYMFONISK, Hue dimmer switch and Smart Button,
-Aqara mini switch, Tuya ZG-101ZL smart button), *Set up* asks for a room and creates all of its buttons with ready-made actions.
-For any other remote, use *Add a button* and press the button on the remote that you mean.
+Battery Zigbee remotes pair from *Remotes → + → Pair a remote*, and Matter-over-Thread remotes (such
+as IKEA BILRESA) pair from *Remotes → + → Pair a Matter remote*. Each paired remote then has a card
+on that page. For a remote the coordinator knows (IKEA BILRESA dual button and scroll wheel, IKEA
+SYMFONISK, Hue dimmer switch and Smart Button, Aqara mini switch, Tuya ZG-101ZL smart button),
+*Set up* asks for a room and creates its buttons with ready-made actions. For any other remote, use
+*Add a button* and press the button on the remote that you mean.
 
 <img src="images/remotes.jpg" width="320" alt="The Remotes page: a set-up Hue Smart Button, two remotes not set up yet, and the board's BOOT button with its rules">
 
@@ -18,12 +20,12 @@ Pair a remote while it is awake. The bindings it needs are set up while it joins
 device that misses them only gets them when a later neighbour scan catches it listening, so press it
 once after pairing.
 
-Neither IKEA remote needs Touchlink from the coordinator:
-
-- A SYMFONISK sound controller (E1744) joins after four presses of its button.
-- A BILRESA scroll wheel (E2490) has to be taken out of Matter first. Hold its pair button for about
-  10 s to factory reset it, press it 4 times (Touchlink mode), then 8 times (join; the LEDs go
-  dark).
+- A SYMFONISK sound controller (E1744) joins Zigbee without Touchlink after four presses of its
+  button.
+- A BILRESA remote (E2489 dual button or E2490 scroll wheel) pairs natively over Matter-over-Thread
+  using *Remotes → + → Pair a Matter remote* and its Matter QR or 11-digit pairing code (see
+  [Matter](matter.md#matter-lights-and-remotes)). Put a previously paired BILRESA back into factory
+  pairing mode by holding its pair button for about 10 s.
 
 A remote removed from the coordinator is not told to leave, because it would only hear that after
 being paired again. Reset the remote instead.
@@ -47,29 +49,36 @@ to read, and without it "pointed at the wrong key" and "nobody has pressed it" w
 
 ## IKEA remotes
 
-The two IKEA remotes use the same keys, so one set of buttons works with either:
+### SYMFONISK sound remote (E1744, Zigbee)
 
-| key | gesture | E1744 SYMFONISK sends | E2490 BILRESA sends |
-| --- | --- | --- | --- |
-| 0 | short | `Toggle` on a press | `On`/`Off`, alternating, on a wheel click |
-| 0 | double | `Step` up on a double press | IKEA Scenes command on a double click |
-| 0 | triple | `Step` down on a triple press | the same, on a triple click |
-| 2 | long | `Move` up while turning right, `Stop` after | `MoveToLevel` rising, every ~320 ms |
-| 1 | long | `Move` down while turning left | `MoveToLevel` falling |
+| key | gesture | E1744 SYMFONISK sends |
+| --- | --- | --- |
+| 0 | short | `Toggle` on a press |
+| 0 | double | `Step` up on a double press |
+| 0 | triple | `Step` down on a triple press |
+| 2 | long | `Move` up while turning right, `Stop` after |
+| 1 | long | `Move` down while turning left |
 
-*Set up* on the *Remotes* page creates exactly that: `toggle` on key 0's short press, 100 % and 20 %
-on its double and triple press, and `dim_up` / `dim_down` on the long press of keys 2 and 1.
+*Set up* on the *Remotes* page creates `toggle` on key 0's short press, 100 % and 20 % on its double
+and triple press, and `dim_up` / `dim_down` on the long press of keys 2 and 1.
+
+### BILRESA remotes (E2489 dual button & E2490 scroll wheel, Matter-over-Thread)
+
+BILRESA remotes expose standard Matter Generic Switch (`0x003B`) endpoints over the coordinator's
+local Thread network — each switch endpoint arrives as key `0` on its own endpoint number:
+
+- **E2489 dual button**: endpoint 1 is the top button and endpoint 2 is the bottom button. Both
+  report single click, double click, triple click and hold (`MultiPressComplete` / `LongPress` /
+  `LongRelease`).
+- **E2490 scroll wheel**: endpoints 1–3 are channel 1 (endpoint 1 wheel click, endpoint 2 turn up,
+  endpoint 3 turn down), with channels 2 and 3 on endpoints 4–6 and 7–9. Turning the wheel sends
+  repeated `InitialPress` / `MultiPressOngoing` ticks followed by `MultiPressComplete`, which the
+  coordinator turns into continuous hold-dimming that stops promptly when the wheel stops. *Set up*
+  creates channel 1's three buttons; additional wheel channels can be added with *Add a button*.
 
 The page shows the buttons of one remote as one card (`web/src/lib/remotes.ts` holds the table of
-known remotes). The API and the firmware still see one button per key, at most
+known remotes). The API and the firmware still see one button per key/endpoint, at most
 `CONFIG_ZBC_MAX_BUTTONS` (32) in all, motion sensors included.
-
-The BILRESA never says when the wheel stops. Its hold ends after one and a half times the gap it has
-been leaving between frames (0.35-1.5 s; about 0.5 s while turning). While it turns, the dimming
-commands go out at the same pace and aim only that far ahead, so the lights stop soon after the
-wheel does. Its channel button sends nothing the coordinator can see, so all three channels drive
-the same buttons. It also ignores bindings and always sends to Zigbee groups 21658-21660, which the
-coordinator joins at startup for that reason.
 
 ## Tuya smart button
 

@@ -15,8 +15,8 @@
 	let { button: b, known = null, editable = true, showEp = false }:
 		{ button: ButtonDef; known?: KnownRemote | null; editable?: boolean; showEp?: boolean } = $props();
 
-	const kname = $derived(keyName(b.key, known));
-	const texts = $derived(gesturesFor(b.key, known, b.events).map(([g, label]) => [label, eventText(b.events?.[g], data.groups, data.devices)] as const)
+	const kname = $derived(keyName(b.key, known, b.ep));
+	const texts = $derived(gesturesFor(b.key, known, b.events, b.ep).map(([g, label]) => [label, eventText(b.events?.[g], data.groups, data.devices)] as const)
 		.filter(([, text]) => text));
 </script>
 

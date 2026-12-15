@@ -8,12 +8,14 @@
 	import Pencil from "@lucide/svelte/icons/pencil";
 	import ListHeading from "$lib/components/ListHeading.svelte";
 	import ButtonRow from "$lib/components/ButtonRow.svelte";
+	import MatterPairDialog from "$lib/components/MatterPairDialog.svelte";
 	import { app, data, openPairing } from "$lib/state.svelte.ts";
 	import { navigate } from "$lib/router.svelte.ts";
 	import { remoteCards, remoteHeard, remoteKind, remotePath, remoteTitle, strayParent } from "$lib/remotes.ts";
 	import { ago } from "$lib/format.ts";
 	import type { ButtonDef } from "$lib/types.ts";
 
+	let matterPairOpen = $state(false);
 	const cards = $derived(remoteCards(data.devices, data.buttons));
 	const wired = $derived(data.buttons.filter((b) => b.source === "gpio"));
 	const unlinked = $derived(data.buttons.filter((b) => b.source === "zigbee" && !b.ieee));
@@ -23,9 +25,11 @@
 </script>
 
 <ListHeading title="Remotes" items={[
-	{ title: "Pair a remote", text: "A Zigbee remote or wall switch, put into pairing mode.", disabled: app.pairing, run: openPairing },
+	{ title: "Pair a Zigbee remote", text: "A Zigbee remote or wall switch, put into pairing mode.", disabled: app.pairing, run: openPairing },
+	{ title: "Pair a Matter remote", text: "A Matter-over-Thread remote such as IKEA BILRESA, using its pairing code.", run: () => (matterPairOpen = true) },
 	{ title: "Add a wired button", text: "A push button wired to a pin of this board.", placeholder: "Name this button", path: "/api/buttons", route: "/remotes" },
 ]} />
+<MatterPairDialog bind:open={matterPairOpen} />
 
 {#if !cards.length}
 	<div class="text-muted-foreground mt-6 text-center text-sm">

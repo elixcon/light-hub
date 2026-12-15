@@ -1,0 +1,337 @@
+/* See matter_ble.h. */
+#include "matter_ble.h"
+
+#include "sdkconfig.h"
+#include "esp_log.h"
+
+#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "host/ble_gap.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+
+#include <ble/Ble.h>
+#include <platform/CHIPDeviceLayer.h>
+#include <platform/ESP32/BLEManagerImpl.h>
+#include <platform/ESP32/ChipDeviceScanner.h>
+
+extern "C" void ble_store_config_init(void);
+
+using namespace chip;
+using namespace chip::DeviceLayer;
+using namespace chip::DeviceLayer::Internal;
+
+namespace {
+
+const char *const BLE_TAG = "mble";
+
+SemaphoreHandle_t s_mtx      = nullptr;
+SemaphoreHandle_t s_sync_sem = nullptr;
+bool              s_active   = false;
+bool              s_stopping = false;
+
+void ensure_mtx()
+{
+    if (!s_mtx) {
+        s_mtx = xSemaphoreCreateMutex();
+    }
+}
+
+void mble_on_reset(int reason)
+{
+    ESP_LOGW(BLE_TAG, "NimBLE host reset: reason=%d", reason);
+}
+
+void mble_on_sync(void)
+{
+    ESP_LOGI(BLE_TAG, "NimBLE host-controller synced");
+    if (s_sync_sem) {
+        xSemaphoreGive(s_sync_sem);
+    }
+}
+
+void mble_host_task(void *param)
+{
+    (void)param;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+void stop_nimble_hw(void)
+{
+    if (!ble_hs_is_enabled()) {
+        return;
+    }
+
+    /* Cancel any low-level NimBLE scan/connect cleanly before stopping the host
+     * (CHIP-level StopScan/delegate callbacks already ran under the CHIP lock). */
+    if (ble_gap_disc_active()) {
+        (void)ble_gap_disc_cancel();
+    }
+    if (ble_gap_conn_active()) {
+        (void)ble_gap_conn_cancel();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    int rc = nimble_port_stop();
+    if (rc != 0) {
+        ESP_LOGW(BLE_TAG, "nimble_port_stop returned %d", rc);
+    }
+
+    /* nimble_port_stop() wakes before nimble_host finishes nimble_port_freertos_deinit();
+     * wait briefly so the host task is completely gone before nimble_port_deinit(). */
+    for (int i = 0; i < 50 && xTaskGetHandle("nimble_host") != nullptr; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    esp_err_t derr = nimble_port_deinit();
+    if (derr != ESP_OK) {
+        ESP_LOGW(BLE_TAG, "nimble_port_deinit returned %s", esp_err_to_name(derr));
+    }
+}
+
+/* Must be called on the CHIP thread or with PlatformMgr().LockChipStack() held!
+ * Stops any CHIP BLE scanner (which synchronously invokes mDelegate->OnScanComplete
+ * and BleConnectionDelegate callbacks) and closes all CHIP BLE endpoints. */
+void close_chip_ble_endpoints(void)
+{
+    if (ChipDeviceScanner::GetInstance().mIsScanning) {
+        (void)ChipDeviceScanner::GetInstance().StopScan();
+    }
+    if (Ble::BleLayer *ble = BLEMgr().GetBleLayer()) {
+        ble->CloseAllBleConnections();
+    }
+}
+
+void chip_barrier_work(intptr_t arg)
+{
+    SemaphoreHandle_t sem = reinterpret_cast<SemaphoreHandle_t>(arg);
+    if (sem) {
+        xSemaphoreGive(sem);
+    }
+}
+
+struct StopJob {
+    matter_ble_done_cb_t cb;
+    intptr_t             arg;
+};
+
+void stop_task(void *param)
+{
+    StopJob job = { nullptr, 0 };
+    if (param) {
+        job = *static_cast<StopJob *>(param);
+        Platform::Delete(static_cast<StopJob *>(param));
+    }
+
+    matter_ble_stop();
+
+    if (job.cb) {
+        (void)PlatformMgr().ScheduleWork(job.cb, job.arg);
+    }
+    vTaskDelete(nullptr);
+}
+
+} // namespace
+
+void matter_ble_boot_quiesce(void)
+{
+    ensure_mtx();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+
+    /* Ensure CHIP's BLEManagerImpl has advertising disabled and any pending
+     * DriveBLEState() work flushed while NimBLE is still alive, so neither the
+     * 30 s BleAdvTimeoutHandler nor later Wi-Fi connectivity events will ever
+     * call NimBLE advertising APIs on a deinitialized host. */
+    {
+        PlatformMgr().LockChipStack();
+        (void)BLEMgr().SetAdvertisingEnabled(false);
+        PlatformMgr().UnlockChipStack();
+
+        SemaphoreHandle_t done = xSemaphoreCreateBinary();
+        if (done) {
+            if (PlatformMgr().ScheduleWork(chip_barrier_work, reinterpret_cast<intptr_t>(done)) == CHIP_NO_ERROR) {
+                (void)xSemaphoreTake(done, pdMS_TO_TICKS(1000));
+            }
+            vSemaphoreDelete(done);
+        }
+    }
+
+    if (ble_hs_is_enabled()) {
+        ESP_LOGI(BLE_TAG, "Quiescing NimBLE after Matter boot (on-demand mode)");
+        stop_nimble_hw();
+    }
+    s_active = false;
+    xSemaphoreGive(s_mtx);
+}
+
+esp_err_t matter_ble_start(void)
+{
+    ensure_mtx();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+
+    if (s_active && ble_hs_is_enabled()) {
+        xSemaphoreGive(s_mtx);
+        return ESP_OK;
+    }
+
+    /* If a previous async teardown left NimBLE stopped, bring it up fresh. */
+    if (!ble_hs_is_enabled()) {
+        s_sync_sem = xSemaphoreCreateBinary();
+        if (!s_sync_sem) {
+            xSemaphoreGive(s_mtx);
+            return ESP_ERR_NO_MEM;
+        }
+
+        esp_err_t err = nimble_port_init();
+        if (err != ESP_OK) {
+            ESP_LOGE(BLE_TAG, "nimble_port_init failed: %s", esp_err_to_name(err));
+            vSemaphoreDelete(s_sync_sem);
+            s_sync_sem = nullptr;
+            xSemaphoreGive(s_mtx);
+            return err;
+        }
+
+        ble_hs_cfg.reset_cb          = mble_on_reset;
+        ble_hs_cfg.sync_cb           = mble_on_sync;
+        ble_hs_cfg.store_status_cb   = ble_store_util_status_rr;
+        ble_hs_cfg.sm_bonding        = 0;
+
+        ble_svc_gap_init();
+        ble_svc_gatt_init();
+        ble_store_config_init();
+        nimble_port_freertos_init(mble_host_task);
+
+        const BaseType_t synced = xSemaphoreTake(s_sync_sem, pdMS_TO_TICKS(5000));
+        vSemaphoreDelete(s_sync_sem);
+        s_sync_sem = nullptr;
+
+        if (synced != pdTRUE) {
+            ESP_LOGE(BLE_TAG, "Timed out waiting for NimBLE host-controller sync");
+            stop_nimble_hw();
+            xSemaphoreGive(s_mtx);
+            return ESP_ERR_TIMEOUT;
+        }
+
+        /* Generate and program a random static address for Central scanning/connects. */
+        ble_addr_t rnd = {};
+        if (ble_hs_id_gen_rnd(0, &rnd) == 0) {
+            (void)ble_hs_id_set_rnd(rnd.val);
+        }
+        (void)ble_hs_util_ensure_addr(1);
+    }
+
+    CHIP_ERROR cerr;
+    {
+        PlatformMgr().LockChipStack();
+        cerr = BLEMgrImpl().ConfigureBle(0, true);
+        PlatformMgr().UnlockChipStack();
+    }
+    if (cerr != CHIP_NO_ERROR) {
+        ESP_LOGE(BLE_TAG, "ConfigureBle(central) failed: %" CHIP_ERROR_FORMAT, cerr.Format());
+        stop_nimble_hw();
+        xSemaphoreGive(s_mtx);
+        return ESP_FAIL;
+    }
+
+    s_active = true;
+    ESP_LOGI(BLE_TAG, "On-demand CHIPoBLE Central ready");
+    xSemaphoreGive(s_mtx);
+    return ESP_OK;
+}
+
+void matter_ble_stop(void)
+{
+    ensure_mtx();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (!s_active && !ble_hs_is_enabled()) {
+        s_stopping = false;
+        xSemaphoreGive(s_mtx);
+        return;
+    }
+
+    /* Close CHIP's BLEEndPoints under the CHIP stack lock before stopping NimBLE. */
+    PlatformMgr().LockChipStack();
+    close_chip_ble_endpoints();
+    PlatformMgr().UnlockChipStack();
+
+    /* Brief settle so any GATT terminate packets flush cleanly before host stop. */
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    stop_nimble_hw();
+    s_active   = false;
+    s_stopping = false;
+    ESP_LOGI(BLE_TAG, "On-demand CHIPoBLE Central stopped");
+    xSemaphoreGive(s_mtx);
+}
+
+void matter_ble_stop_async(matter_ble_done_cb_t done_cb, intptr_t arg)
+{
+    ensure_mtx();
+
+    /* Close CHIP BLE endpoints immediately on the calling CHIP thread if possible
+     * (caller is typically on the CHIP thread so the CHIP stack lock is held). */
+    close_chip_ble_endpoints();
+
+    if (!s_active && !ble_hs_is_enabled()) {
+        if (done_cb) {
+            (void)PlatformMgr().ScheduleWork(done_cb, arg);
+        }
+        return;
+    }
+
+    StopJob *job = Platform::New<StopJob>(StopJob{ done_cb, arg });
+    if (!job) {
+        ESP_LOGW(BLE_TAG, "No memory for async BLE stop job");
+        if (done_cb) {
+            (void)PlatformMgr().ScheduleWork(done_cb, arg);
+        }
+        return;
+    }
+    s_stopping = true;
+    if (xTaskCreate(stop_task, "mble_stop", 3072, job, 4, nullptr) != pdPASS) {
+        Platform::Delete(job);
+        s_stopping = false;
+        ESP_LOGW(BLE_TAG, "Could not spawn mble_stop task");
+        if (done_cb) {
+            (void)PlatformMgr().ScheduleWork(done_cb, arg);
+        }
+    }
+}
+
+bool matter_ble_is_active(void)
+{
+    return s_active || s_stopping;
+}
+
+#else
+
+void matter_ble_boot_quiesce(void) {}
+
+esp_err_t matter_ble_start(void)
+{
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+void matter_ble_stop(void) {}
+
+void matter_ble_stop_async(matter_ble_done_cb_t done_cb, intptr_t arg)
+{
+    (void)done_cb;
+    (void)arg;
+}
+
+bool matter_ble_is_active(void)
+{
+    return false;
+}
+
+#endif

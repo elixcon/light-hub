@@ -1,8 +1,29 @@
 # Radio and Wi-Fi
 
-The ESP32-C6 shares a single 2.4 GHz radio and antenna between Wi-Fi and Zigbee (802.15.4). Most of
-the surprises in this project come from that. When lamps misbehave, check the link before suspecting
+The ESP32-C6 shares a single 2.4 GHz radio and antenna between Wi-Fi, Zigbee and Thread (both
+802.15.4), plus on-demand Bluetooth LE during Matter-over-Thread commissioning. Most of the
+surprises in this project come from that. When lamps misbehave, check the link before suspecting
 anything else.
+
+## Zigbee and Thread on one radio
+
+Zigbee (`esp-zigbee-lib`) and Thread (OpenThread FTD Leader) run concurrently on the ESP32-C6's
+single 802.15.4 radio through a native Multi-PAN radio multiplexer (`components/ieee802154`):
+
+- OpenThread is assigned to hardware slot `ESP_IEEE802154_MULTIPAN_0` and Zigbee to
+  `ESP_IEEE802154_MULTIPAN_1`, with distinct PAN IDs.
+- Both networks are locked to the **same 802.15.4 channel** (Zigbee's active channel). Changing the
+  channel in *Settings → Zigbee network* schedules a matching Thread Pending Dataset transition so
+  Zigbee and Thread devices migrate together.
+- Incoming frames are routed by hardware PAN slot / destination PAN ID (with broadcast PAN `0xFFFF`
+  fanned out to both stacks via per-client refcounts); outgoing transmits are serialized with a
+  single-slot TX lock and one-deep pending queue so neither stack corrupts the other's TX state or
+  security registers.
+- During a Zigbee channel survey, the multiplexer temporarily unlocks channel switches and pauses
+  Thread TX/ED so the survey finishes cleanly before returning to the locked channel.
+- `GET /api/status` reports `thread` (network name, channel, PAN ID, role, children, SRP hosts) and
+  `thread.radio_mux` (per-client TX/RX counts, queued TX, broadcast fan-outs, and blocked channel
+  changes).
 
 ## Choosing the Zigbee channel
 
@@ -26,9 +47,10 @@ The default channel, 20 (2450 MHz), suits Wi-Fi on channels 1-6 and 12-13 but co
 ## Moving the network
 
 *Settings → Zigbee network* moves a formed network to another channel and keeps every pairing (`POST
-/api/settings` with `{"zigbee_channel":15}`). The coordinator tells the lamps and itself, and about
-nine seconds later, once the message has spread, they all change together. A lamp that changes a
-second or two early misses a command or two, which the coordinator sends again.
+/api/settings` with `{"zigbee_channel":15}`). The coordinator tells the Zigbee lamps and itself, and
+schedules a matching Thread Pending Dataset channel move (`delay ~8.5 s`), so both Zigbee and
+Thread networks migrate together about nine seconds later. A lamp that changes a second or two early
+misses a command or two, which the coordinator sends again.
 
 Sleepy remotes do not hear the announcement. They find the network again when a press goes
 unanswered, and one that does not (often an Aqara remote) has to be paired again. So does a lamp

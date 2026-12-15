@@ -13,6 +13,10 @@
 #include "esp_attr.h"
 #include "esp_bit_defs.h"
 #include "esp_ieee802154.h"
+#include "sdkconfig.h"
+#if CONFIG_IEEE802154_RADIO_MUX
+#include "esp_ieee802154_mux.h"
+#endif
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "hal/ieee802154_ll.h"
@@ -95,13 +99,27 @@ static IRAM_ATTR esp_err_t start_scan(uint32_t duration)
     s_refused    = false;
     s_live       = true;    /* before the driver sets its antenna bid for it */
     s_started_ms = now_ms();
+#if CONFIG_IEEE802154_RADIO_MUX
+    /* Under the radio mux, let the mux enable ED_ABORTS atomically inside its
+     * radio spinlock ONLY when a genuine hardware ED scan starts — never while
+     * OpenThread is running a TX with CCA (whose COEX_REJECT would assert). */
+    esp_ieee802154_mux_set_zb_ed_abort_mask(ED_ABORTS);
+#else
     aborts_enable(true);
+#endif
     const esp_err_t err = __real_esp_ieee802154_energy_detect(duration);
     if (err != ESP_OK) {
         s_live    = false;
         s_refused = true;
         aborts_enable(false);
     }
+#if CONFIG_IEEE802154_RADIO_MUX
+    else if (!esp_ieee802154_mux_ed_is_hw_active()) {
+        /* Virtualized off-channel scan: hardware is not running ED. */
+        s_live = false;
+        aborts_enable(false);
+    }
+#endif
     return err;
 }
 
@@ -112,6 +130,14 @@ IRAM_ATTR esp_err_t __wrap_esp_ieee802154_energy_detect(uint32_t duration)
     s_duration = duration;
     s_asked_ms = now_ms();
     const esp_err_t err = start_scan(duration);
+#if CONFIG_IEEE802154_RADIO_MUX
+    if (err == ESP_ERR_INVALID_STATE) {
+        /* Radio is momentarily busy with OpenThread TX: leave the scan
+         * outstanding with s_refused = true (ED_ABORTS off) so watch_cb
+         * retries a real hardware ED scan on the next tick. */
+        return ESP_OK;
+    }
+#endif
     if (err != ESP_OK) {
         scan_ended();   /* the stack has the error; nothing is outstanding */
     }

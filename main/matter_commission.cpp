@@ -49,9 +49,19 @@
 
 #include "device_db.h"
 #include "heap_watch.h"
+#include "matter_ble.h"
 #include "matter_priv.h"
 #include "mlight_db.h"
+#include "mremote_db.h"
+#include "sdkconfig.h"
 #include "settings.h"
+#include "thread_mgr.h"
+
+#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
+#include <ble/Ble.h>
+#include <lib/support/SetupDiscriminator.h>
+#include <platform/internal/BLEManager.h>
+#endif
 
 static const char *TAG = "mpair";
 
@@ -75,21 +85,30 @@ using namespace chip::app::Clusters;
 #define MCTL_DT_EXTENDED_COLOR_LIGHT 0x010Du
 /* An endpoint that stands for a device behind a hub. */
 #define MCTL_DT_BRIDGED_NODE         0x0013u
+/* A Matter Generic Switch (e.g. IKEA BILRESA dual button or scroll wheel). */
+#define MCTL_DT_GENERIC_SWITCH       0x000Fu
 
 /* Color Control's FeatureMap. */
 #define MCTL_CC_HUE_SAT (1u << 0)
 #define MCTL_CC_XY      (1u << 3)
 #define MCTL_CC_CT      (1u << 4)
 
-#define MCTL_DISC_STR 33
+#define MCTL_DISC_STR   33
+#define MCTL_SW_LBL_STR 24
 
 typedef struct {
     uint16_t ep;
     bool     light;           /* a light device type was listed */
+    bool     sw;              /* Generic Switch device type (0x000F) was listed */
     bool     bridged;         /* ...on an endpoint standing for a device behind a hub */
-    bool     onoff, level, color;   /* server clusters */
+    bool     onoff, level, color;   /* light server clusters */
+    bool     has_switch;      /* Switch server cluster (0x003B) */
     uint32_t cc_features;     /* Color Control FeatureMap, 0 until read */
     uint16_t ct_min, ct_max;  /* ColorTempPhysicalMin/MaxMireds, 0 until read */
+    uint32_t sw_features;     /* Switch cluster FeatureMap */
+    uint8_t  sw_positions;    /* Switch NumberOfPositions */
+    uint8_t  sw_multi_max;    /* Switch MultiPressMax */
+    char     sw_label[MCTL_SW_LBL_STR]; /* FixedLabel if advertised */
     /* Bridged Device Basic Information: what a hub says about the lamp. */
     char     label[MCTL_DISC_STR];
     char     vendor[MCTL_DISC_STR];
@@ -103,6 +122,7 @@ typedef struct {
     char     vendor[MCTL_DISC_STR];
     char     product[MCTL_DISC_STR];
     uint16_t vendor_id, product_id;
+    bool     is_icd;          /* ICDManagement (0x0046) in endpoint 0 ServerList */
 } mctl_disc_node_t;
 
 static bool mctl_disc_light_type(uint32_t type)
@@ -120,12 +140,23 @@ static bool mctl_disc_light_type(uint32_t type)
     }
 }
 
+static bool mctl_disc_switch_type(uint32_t type)
+{
+    return type == MCTL_DT_GENERIC_SWITCH;
+}
+
 /* A lamp is an endpoint that says it is a light and can be switched. A device
  * type alone is not enough: an endpoint that lists one without an On/Off server
  * has nothing to send a command to. */
 static bool mctl_disc_is_lamp(const mctl_disc_ep_t *e)
 {
     return e->light && e->onoff;
+}
+
+/* A switch endpoint must advertise Generic Switch and host Switch (0x003B). */
+static bool mctl_disc_is_switch(const mctl_disc_ep_t *e)
+{
+    return e->sw && e->has_switch;
 }
 
 /* What a lamp can do, in the feature bits every other light here carries. Colour
@@ -207,6 +238,14 @@ static void mctl_disc_identity(const mctl_disc_ep_t *e, const mctl_disc_node_t *
     *vendor_id  = e->bridged && e->vendor_id ? e->vendor_id : n->vendor_id;
     *product_id = e->bridged && e->product_id ? e->product_id : n->product_id;
 }
+static void mctl_disc_remote_name(const mctl_disc_node_t *n, char *out, size_t cap)
+{
+    const char *base = n->label[0] ? n->label : n->product;
+    if (!base[0]) {
+        base = "Matter remote";
+    }
+    mctl_disc_copy(out, cap, base);
+}
 /* >>> end host-test region: mctl-disc <<< */
 
 namespace {
@@ -216,11 +255,13 @@ namespace {
 enum step_t : uint8_t {
     ST_IDLE = 0,
     ST_FIND,        /* DNS-SD browse for the device in pairing mode */
+    ST_BLE,         /* on-demand BLE scan & connect (factory-new Thread devices) */
     ST_PASE,
     ST_ARM,         /* ArmFailSafe */
     ST_CSR,
     ST_ROOT,        /* AddTrustedRootCertificate */
     ST_NOC,         /* AddNOC */
+    ST_THREAD,      /* AddOrUpdateThreadNetwork + ConnectNetwork */
     ST_CASE,
     ST_COMPLETE,    /* CommissioningComplete */
     ST_READ,        /* endpoint discovery */
@@ -228,21 +269,30 @@ enum step_t : uint8_t {
     ST_FAILED,
 };
 
-const char *const STEP_NAMES[] = { "idle", "find", "pase", "arm", "csr", "root", "noc",
-                                   "case", "complete", "read", "done", "failed" };
+const char *const STEP_NAMES[] = { "idle", "find", "ble", "pase", "arm", "csr", "root", "noc",
+                                   "thread", "case", "complete", "read", "done", "failed" };
 static_assert(sizeof(STEP_NAMES) / sizeof(STEP_NAMES[0]) == MCTL_PAIR_STEPS, "a step without a name");
 
-/* How long a pairing may take, all steps together. PASE with a slow PBKDF on the
- * device, and a Thread device's first operational lookup, each take seconds. */
-constexpr uint32_t kPairTimeoutS  = 120;
-/* The lamp's fail-safe. Long enough for every step after PASE; should the box die
- * halfway, the lamp forgets the half-done pairing by itself after this long. */
-constexpr uint16_t kFailSafeS     = 90;
+/* How long a pairing may take, all steps together. BLE scan, PASE with a slow
+ * PBKDF, Thread attachment and SRP registration can take up to two minutes. */
+constexpr uint32_t kPairTimeoutS  = 150;
+/* The device's fail-safe. Long enough for every step after PASE, including
+ * Thread network attachment; should the box die halfway, the device forgets
+ * the half-done pairing by itself after this long. */
+constexpr uint16_t kFailSafeS     = 120;
 /* How long the browse keeps looking. Apple's pairing mode advertises within a
  * second or two; a Thread device's record comes through the border router's
- * advertising proxy, which can take longer. */
-constexpr int      kFindAttempts  = 5;
-constexpr uint32_t kFindWindowMs  = 3000;
+ * advertising proxy, which can take longer. Manual codes always keep the full
+ * 15 s DNS-SD browse (5 x 3 s) before falling back to BLE; only QR codes that
+ * explicitly indicate BLE-only rendezvous shorten the initial DNS-SD probe. */
+constexpr int      kFindAttempts       = 5;
+constexpr uint32_t kFindWindowMs       = 3000;
+constexpr int      kFindQrBleAttempts  = 2;
+constexpr uint32_t kFindQrBleWindowMs  = 2500;
+/* Wait window after ConnectNetwork for the Thread device to attach and
+ * register its operational `_matter._tcp` record with our local SRP Server. */
+constexpr int64_t  kSrpWaitMs          = 30000;
+constexpr uint32_t kSrpPollMs          = 500;
 
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -253,13 +303,18 @@ struct {
     char     error[96];
     uint64_t node;
     uint8_t  lamps;
+    uint8_t  remotes;
     int64_t  started_us;
     uint32_t gen;                /* bumps per pairing, so a late callback finds it gone */
     /* The code, and what the browse found. */
     uint32_t pin;
     bool     short_disc;
     uint16_t disc;
+    bool     try_ble;
+    bool     qr_ble_hint;
+    bool     via_ble;
     bool     found;
+    uint8_t  ext_pan_id[8];
     uint32_t heap_low[MCTL_PAIR_STEPS];
     uint8_t  addr[16];           /* IPv6, or IPv4-mapped */
     uint16_t port;
@@ -270,6 +325,7 @@ struct {
 PASESession  *s_pase;
 SessionHolder s_pase_session;
 SessionHolder s_case_session;
+int64_t       s_srp_deadline_us;
 /* CSRRequest's nonce is 32 bytes (Controller::kCSRNonceLength, in a header this
  * build does not otherwise pull in). */
 uint8_t       s_nonce[32];
@@ -321,6 +377,7 @@ uint32_t current_gen()
 }
 
 void timeout_cb(System::Layer *, void *);
+void srp_poll_cb(System::Layer *, void *);
 
 /* Releases everything the pairing holds. Deferred to its own event, never run
  * inside a PASE or invoke callback: the object calling us is still on the stack. */
@@ -340,6 +397,10 @@ void cleanup_work(intptr_t)
     s_on_case.Cancel();
     s_on_case_fail.Cancel();
     DeviceLayer::SystemLayer().CancelTimer(timeout_cb, nullptr);
+    DeviceLayer::SystemLayer().CancelTimer(srp_poll_cb, nullptr);
+    if (matter_ble_is_active()) {
+        matter_ble_stop_async(nullptr, 0);
+    }
 }
 
 void finish(mctl_pair_state_t state, const char *error)
@@ -404,7 +465,7 @@ void invoke(const SessionHandle & session, const Req & req, const char *what, On
 /* ------------------------------------------------ the commissioning steps */
 
 void on_complete(const GeneralCommissioning::Commands::CommissioningCompleteResponse::DecodableType & rsp);
-void on_discovered(NodeId node, CHIP_ERROR err, int lamps);
+void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes);
 
 /* Our name in the lamp's own list of who controls it - what Apple Home shows
  * under the lamp's connected services. A nicety: nothing waits for it. */
@@ -474,6 +535,141 @@ void on_complete(const GeneralCommissioning::Commands::CommissioningCompleteResp
     }
 }
 
+void start_case(NodeId node)
+{
+    set_step(ST_CASE);
+    Server::GetInstance().GetCASESessionManager()->FindOrEstablishSession(ScopedNodeId(node, mctl::fabric_index()),
+                                                                          &s_on_case, &s_on_case_fail);
+}
+
+void srp_poll_cb(System::Layer *, void *arg)
+{
+    const uint32_t gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    if (!pairing_live(gen)) {
+        return;
+    }
+
+    NodeId node;
+    portENTER_CRITICAL(&s_mux);
+    node = s_p.node;
+    portEXIT_CRITICAL(&s_mux);
+
+    const FabricInfo *fi = Server::GetInstance().GetFabricTable().FindFabricWithIndex(mctl::fabric_index());
+    bool srp_ready = false;
+    if (fi) {
+        char inst[40];
+        snprintf(inst, sizeof(inst), "%016" PRIX64 "-%016" PRIX64,
+                 fi->GetCompressedFabricId(), static_cast<uint64_t>(node));
+        srp_ready = (thread_mgr_srp_resolve(inst, nullptr, nullptr, nullptr, nullptr,
+                                            nullptr, 0, nullptr, nullptr) == ESP_OK);
+    }
+
+    if (srp_ready || esp_timer_get_time() >= s_srp_deadline_us) {
+        ESP_LOGI(TAG, "Thread SRP %s for node 0x%016" PRIx64 "; starting CASE",
+                 srp_ready ? "registered" : "wait elapsed", static_cast<uint64_t>(node));
+        start_case(node);
+        return;
+    }
+
+    DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32(kSrpPollMs), srp_poll_cb, arg);
+}
+
+void after_ble_stopped(intptr_t arg)
+{
+    const uint32_t gen = static_cast<uint32_t>(arg);
+    if (!pairing_live(gen)) {
+        return;
+    }
+    set_step(ST_CASE);
+    s_srp_deadline_us = esp_timer_get_time() + kSrpWaitMs * 1000LL;
+    srp_poll_cb(nullptr, reinterpret_cast<void *>(static_cast<uintptr_t>(gen)));
+}
+
+void finish_ble_and_case(uint32_t gen)
+{
+    if (!pairing_live(gen)) {
+        return;
+    }
+    if (s_pase_session) {
+        s_pase_session->AsSecureSession()->MarkForEviction();
+        s_pase_session.Release();
+    }
+    /* Tear down NimBLE asynchronously before CASE so 100% of the radio and
+     * ~35 KB of BLE heap return to Thread + Zigbee + Wi-Fi. */
+    matter_ble_stop_async(after_ble_stopped, static_cast<intptr_t>(gen));
+}
+
+void on_connect_net(const NetworkCommissioning::Commands::ConnectNetworkResponse::DecodableType & rsp)
+{
+    if (rsp.networkingStatus != NetworkCommissioning::NetworkCommissioningStatusEnum::kSuccess) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "the device could not join Thread (status %u)",
+                 static_cast<unsigned>(rsp.networkingStatus));
+        finish(MCTL_PAIR_FAILED, msg);
+        return;
+    }
+    ESP_LOGI(TAG, "Device joined local Thread network; tearing down BLE before CASE");
+    finish_ble_and_case(current_gen());
+}
+
+void on_add_thread_net(const NetworkCommissioning::Commands::NetworkConfigResponse::DecodableType & rsp)
+{
+    if (rsp.networkingStatus != NetworkCommissioning::NetworkCommissioningStatusEnum::kSuccess) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "the device refused Thread credentials (status %u)",
+                 static_cast<unsigned>(rsp.networkingStatus));
+        finish(MCTL_PAIR_FAILED, msg);
+        return;
+    }
+    auto pase = s_pase_session.Get();
+    if (!pase.HasValue()) {
+        finish(MCTL_PAIR_FAILED, "the BLE pairing session closed before ConnectNetwork");
+        return;
+    }
+
+    uint8_t ext_pan[8];
+    portENTER_CRITICAL(&s_mux);
+    memcpy(ext_pan, s_p.ext_pan_id, sizeof(ext_pan));
+    portEXIT_CRITICAL(&s_mux);
+
+    const uint32_t gen = current_gen();
+    NetworkCommissioning::Commands::ConnectNetwork::Type req;
+    req.networkID = ByteSpan(ext_pan, sizeof(ext_pan));
+    req.breadcrumb.SetValue(3);
+
+    /* Some single-radio Thread devices drop BLE immediately upon switching to
+     * 802.15.4 for Thread attach; if ConnectNetwork gets a transport disconnect
+     * rather than a cluster failure, still tear down BLE and poll SRP. */
+    CHIP_ERROR err = Controller::InvokeCommandRequest(
+        &Server::GetInstance().GetExchangeManager(), pase.Value(), kRootEndpointId, req,
+        [gen](const ConcreteCommandPath &, const StatusIB &,
+              const NetworkCommissioning::Commands::ConnectNetworkResponse::DecodableType & crsp) {
+            if (pairing_live(gen)) {
+                on_connect_net(crsp);
+            }
+        },
+        [gen](CHIP_ERROR e) {
+            if (!pairing_live(gen)) {
+                return;
+            }
+            bool ble_drop = (e == CHIP_ERROR_TIMEOUT || e == CHIP_ERROR_CONNECTION_ABORTED);
+#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
+            ble_drop = ble_drop || (e == BLE_ERROR_REMOTE_DEVICE_DISCONNECTED ||
+                                    e == BLE_ERROR_CHIPOBLE_PROTOCOL_ABORT);
+#endif
+            if (ble_drop) {
+                ESP_LOGW(TAG, "BLE closed during ConnectNetwork (%" CHIP_ERROR_FORMAT
+                              "); checking local Thread SRP anyway", e.Format());
+                finish_ble_and_case(gen);
+            } else {
+                fail("ConnectNetwork failed", e);
+            }
+        });
+    if (err != CHIP_NO_ERROR) {
+        fail("ConnectNetwork failed", err);
+    }
+}
+
 void on_noc(const OperationalCredentials::Commands::NOCResponse::DecodableType & rsp)
 {
     if (rsp.statusCode != OperationalCredentials::NodeOperationalCertStatusEnum::kOk) {
@@ -486,14 +682,42 @@ void on_noc(const OperationalCredentials::Commands::NOCResponse::DecodableType &
     }
     s_lamp_fabric = rsp.fabricIndex.HasValue() ? rsp.fabricIndex.Value() : 0;
     NodeId node;
+    bool   via_ble;
     portENTER_CRITICAL(&s_mux);
-    node = s_p.node;
+    node    = s_p.node;
+    via_ble = s_p.via_ble;
     portEXIT_CRITICAL(&s_mux);
-    /* The device now advertises itself on our fabric; CASE finds it by DNS-SD,
-     * which is also how every later session and resubscription will. */
-    set_step(ST_CASE);
-    Server::GetInstance().GetCASESessionManager()->FindOrEstablishSession(ScopedNodeId(node, mctl::fabric_index()),
-                                                                          &s_on_case, &s_on_case_fail);
+
+    if (!via_ble) {
+        /* On-network device already has IP connectivity; go straight to CASE. */
+        start_case(node);
+        return;
+    }
+
+    auto pase = s_pase_session.Get();
+    if (!pase.HasValue()) {
+        finish(MCTL_PAIR_FAILED, "the BLE pairing session closed before Thread provisioning");
+        return;
+    }
+
+    uint8_t ds_buf[254];
+    size_t  ds_len = sizeof(ds_buf);
+    thread_status_t ts;
+    thread_mgr_get_status(&ts);
+    if (!ts.running || thread_mgr_get_dataset_tlvs(ds_buf, &ds_len) != ESP_OK || ds_len == 0) {
+        finish(MCTL_PAIR_FAILED, "the local Thread network is not ready");
+        return;
+    }
+
+    portENTER_CRITICAL(&s_mux);
+    memcpy(s_p.ext_pan_id, ts.ext_pan_id, sizeof(s_p.ext_pan_id));
+    portEXIT_CRITICAL(&s_mux);
+
+    set_step(ST_THREAD);
+    NetworkCommissioning::Commands::AddOrUpdateThreadNetwork::Type req;
+    req.operationalDataset = ByteSpan(ds_buf, ds_len);
+    req.breadcrumb.SetValue(2);
+    invoke(pase.Value(), req, "AddOrUpdateThreadNetwork failed", on_add_thread_net);
 }
 
 void on_root(const DataModel::NullObjectType &)
@@ -635,26 +859,58 @@ public:
 
 PaseDelegate s_pase_delegate;
 
-/* On the CHIP thread, once the browse has found the device. */
-void pase_work(intptr_t gen)
+/* Shared PASE startup for both UDP (on-network) and CHIPoBLE transports. */
+void start_pase(const Transport::PeerAddress & peer, uint32_t pin)
 {
-    if (!pairing_live((uint32_t)gen)) {
+    set_step(ST_PASE);
+
+    SessionManager & sessions = Server::GetInstance().GetSecureSessionManager();
+    auto session = sessions.CreateUnauthenticatedSession(peer, GetDefaultMRPConfig());
+    if (!session.HasValue()) {
+        fail("no session slot for the pairing", CHIP_ERROR_NO_MEMORY);
         return;
     }
-    /* Our fabric has to exist before a lamp can be told to trust it. Made here,
-     * the first time, rather than at start: a box that never pairs a lamp never
-     * takes a controller's fabric slot. */
+    s_pase = Platform::New<PASESession>();
+    if (!s_pase) {
+        fail("no memory for the pairing", CHIP_ERROR_NO_MEMORY);
+        return;
+    }
+    /* The three calls DeviceCommissioner::EstablishPASEConnection makes, on the
+     * Server's objects. The exchange is made immediately before Pair, which takes
+     * it over and frees it on failure. */
+    Messaging::ExchangeContext * exch = Server::GetInstance().GetExchangeManager().NewContext(session.Value(), s_pase);
+    if (!exch) {
+        fail("no exchange for the pairing", CHIP_ERROR_NO_MEMORY);
+        return;
+    }
+    CHIP_ERROR err = s_pase->Pair(sessions, pin, GetLocalMRPConfig(), exch, &s_pase_delegate);
+    if (err != CHIP_NO_ERROR) {
+        fail("PASE did not start", err);
+    }
+}
+
+bool ensure_fabric_for_pairing()
+{
     CHIP_ERROR err = mctl::fabric_ensure();
     if (err == CHIP_ERROR_BUSY) {
         finish(MCTL_PAIR_FAILED, "a controller is adding this box right now; try again in a minute");
-        return;
+        return false;
     }
     if (err == CHIP_ERROR_NO_MEMORY) {
         finish(MCTL_PAIR_FAILED, "this box has no Matter fabric slot left; remove a controller first");
-        return;
+        return false;
     }
     if (err != CHIP_NO_ERROR) {
         fail("could not make our fabric", err);
+        return false;
+    }
+    return true;
+}
+
+/* On the CHIP thread, once the browse has found the device on the network. */
+void pase_work(intptr_t gen)
+{
+    if (!pairing_live((uint32_t)gen) || !ensure_fabric_for_pairing()) {
         return;
     }
 
@@ -676,33 +932,83 @@ void pase_work(intptr_t gen)
     addr.ToString(ip);
     ESP_LOGI(TAG, "Found it at [%s]:%u; PASE", ip, port);
 
-    set_step(ST_PASE);
     DeviceLayer::SystemLayer().StartTimer(System::Clock::Seconds32(kPairTimeoutS), timeout_cb, nullptr);
+    start_pase(peer, pin);
+}
 
-    SessionManager & sessions = Server::GetInstance().GetSecureSessionManager();
-    auto session = sessions.CreateUnauthenticatedSession(peer, GetDefaultMRPConfig());
-    if (!session.HasValue()) {
-        fail("no session slot for the pairing", CHIP_ERROR_NO_MEMORY);
+#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
+void on_ble_conn_ok(void *appState, BLE_CONNECTION_OBJECT connObj)
+{
+    const uint32_t gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(appState));
+    Ble::BleLayer *ble = DeviceLayer::Internal::BLEMgr().GetBleLayer();
+    if (!pairing_live(gen)) {
+        if (ble) {
+            ble->CloseBleConnection(connObj);
+        }
         return;
     }
-    s_pase = Platform::New<PASESession>();
-    if (!s_pase) {
-        fail("no memory for the pairing", CHIP_ERROR_NO_MEMORY);
+    if (!ble) {
+        finish(MCTL_PAIR_FAILED, "BLE layer unavailable");
         return;
     }
-    /* The three calls DeviceCommissioner::EstablishPASEConnection makes, on the
-     * Server's objects. The exchange is made immediately before Pair, which takes
-     * it over and frees it on failure. */
-    Messaging::ExchangeContext * exch = Server::GetInstance().GetExchangeManager().NewContext(session.Value(), s_pase);
-    if (!exch) {
-        fail("no exchange for the pairing", CHIP_ERROR_NO_MEMORY);
-        return;
-    }
-    err = s_pase->Pair(sessions, pin, GetLocalMRPConfig(), exch, &s_pase_delegate);
+    CHIP_ERROR err = ble->NewBleConnectionByObject(connObj);
     if (err != CHIP_NO_ERROR) {
-        fail("PASE did not start", err);
+        fail("could not open CHIPoBLE endpoint", err);
+        return;
+    }
+    uint32_t pin;
+    portENTER_CRITICAL(&s_mux);
+    pin = s_p.pin;
+    portEXIT_CRITICAL(&s_mux);
+    ESP_LOGI(TAG, "Connected over BLE (con %u); PASE", static_cast<unsigned>(connObj));
+    start_pase(Transport::PeerAddress::BLE(), pin);
+}
+
+void on_ble_conn_err(void *appState, CHIP_ERROR err)
+{
+    const uint32_t gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(appState));
+    if (pairing_live(gen)) {
+        fail("no device with that code answered over Bluetooth", err);
     }
 }
+
+void ble_connect_work(intptr_t arg)
+{
+    const uint32_t gen = static_cast<uint32_t>(arg);
+    if (!pairing_live(gen) || !ensure_fabric_for_pairing()) {
+        return;
+    }
+
+    bool     short_disc;
+    uint16_t disc;
+    portENTER_CRITICAL(&s_mux);
+    short_disc = s_p.short_disc;
+    disc       = s_p.disc;
+    portEXIT_CRITICAL(&s_mux);
+
+    Ble::BleLayer *ble = DeviceLayer::Internal::BLEMgr().GetBleLayer();
+    if (!ble) {
+        finish(MCTL_PAIR_FAILED, "BLE layer unavailable");
+        return;
+    }
+
+    DeviceLayer::SystemLayer().StartTimer(System::Clock::Seconds32(kPairTimeoutS), timeout_cb, nullptr);
+
+    SetupDiscriminator sd;
+    if (short_disc) {
+        sd.SetShortValue(static_cast<uint8_t>(disc));
+    } else {
+        sd.SetLongValue(disc);
+    }
+
+    ESP_LOGI(TAG, "Scanning over BLE for %s discriminator %u", short_disc ? "short" : "long", disc);
+    CHIP_ERROR err = ble->NewBleConnectionByDiscriminator(
+        sd, reinterpret_cast<void *>(static_cast<uintptr_t>(gen)), on_ble_conn_ok, on_ble_conn_err);
+    if (err != CHIP_NO_ERROR) {
+        fail("could not start Bluetooth scan", err);
+    }
+}
+#endif
 
 /* ---------------------------------------------------------- the browse */
 
@@ -799,46 +1105,71 @@ void find_task(void *arg)
     const uint32_t gen = (uint32_t)(uintptr_t)arg;
     bool     short_disc;
     uint16_t disc;
+    bool     try_ble;
+    bool     qr_ble_hint;
     portENTER_CRITICAL(&s_mux);
-    short_disc = s_p.short_disc;
-    disc       = s_p.disc;
+    short_disc  = s_p.short_disc;
+    disc        = s_p.disc;
+    try_ble     = s_p.try_ble;
+    qr_ble_hint = s_p.qr_ble_hint;
     portEXIT_CRITICAL(&s_mux);
 
     bool found = false;
-    for (int attempt = 0; attempt < kFindAttempts && !found && pairing_live(gen); attempt++) {
-        mdns_result_t *results = nullptr;
-        if (mdns_query_ptr("_matterc", "_udp", kFindWindowMs, 16, &results) != ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
-        for (const mdns_result_t *r = results; r && !found; r = r->next) {
-            if (!disc_matches(r, short_disc, disc) || r->port == 0) {
+    {
+        const int      attempts = (try_ble && qr_ble_hint) ? kFindQrBleAttempts : kFindAttempts;
+        const uint32_t window   = (try_ble && qr_ble_hint) ? kFindQrBleWindowMs : kFindWindowMs;
+        for (int attempt = 0; attempt < attempts && !found && pairing_live(gen); attempt++) {
+            mdns_result_t *results = nullptr;
+            if (mdns_query_ptr("_matterc", "_udp", window, 16, &results) != ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(500));
                 continue;
             }
-            uint8_t addr[16];
-            void   *netif = nullptr;
-            if (!pick_address(r, addr, &netif)) {
-                continue;
+            for (const mdns_result_t *r = results; r && !found; r = r->next) {
+                if (!disc_matches(r, short_disc, disc) || r->port == 0) {
+                    continue;
+                }
+                uint8_t addr[16];
+                void   *netif = nullptr;
+                if (!pick_address(r, addr, &netif)) {
+                    continue;
+                }
+                portENTER_CRITICAL(&s_mux);
+                if (s_p.gen == gen) {
+                    memcpy(s_p.addr, addr, sizeof(addr));
+                    s_p.port    = r->port;
+                    s_p.netif   = netif;
+                    s_p.via_ble = false;
+                    s_p.found   = true;
+                    found       = true;
+                }
+                portEXIT_CRITICAL(&s_mux);
+                if (found) {
+                    ESP_LOGI(TAG, "Pairing: \"%s\" is in pairing mode", r->instance_name ? r->instance_name : "?");
+                }
             }
-            portENTER_CRITICAL(&s_mux);
-            if (s_p.gen == gen) {
-                memcpy(s_p.addr, addr, sizeof(addr));
-                s_p.port  = r->port;
-                s_p.netif = netif;
-                s_p.found = true;
-                found     = true;
-            }
-            portEXIT_CRITICAL(&s_mux);
-            if (found) {
-                ESP_LOGI(TAG, "Pairing: \"%s\" is in pairing mode", r->instance_name ? r->instance_name : "?");
-            }
+            mdns_query_results_free(results);
         }
-        mdns_query_results_free(results);
     }
     if (found) {
         if (DeviceLayer::PlatformMgr().ScheduleWork(pase_work, (intptr_t)gen) != CHIP_NO_ERROR) {
             finish(MCTL_PAIR_FAILED, "the Matter task did not take the pairing");
         }
+#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
+    } else if (try_ble && pairing_live(gen)) {
+        set_step(ST_BLE);
+        if (matter_ble_start() != ESP_OK) {
+            finish(MCTL_PAIR_FAILED, "could not start Bluetooth for pairing");
+        } else if (pairing_live(gen)) {
+            portENTER_CRITICAL(&s_mux);
+            s_p.via_ble = true;
+            portEXIT_CRITICAL(&s_mux);
+            if (DeviceLayer::PlatformMgr().ScheduleWork(ble_connect_work, (intptr_t)gen) != CHIP_NO_ERROR) {
+                finish(MCTL_PAIR_FAILED, "the Matter task did not take the BLE pairing");
+            }
+        } else {
+            matter_ble_stop();
+        }
+#endif
     } else if (pairing_live(gen)) {
         finish(MCTL_PAIR_FAILED, "no device in pairing mode with that code was found on the network");
     }
@@ -848,9 +1179,10 @@ void find_task(void *arg)
 /* -------------------------------------------------- endpoint discovery */
 
 /* Endpoints a device may have in all, lamps or not - a Hue Bridge lists its
- * sensors and switches too - and lamps kept per device while reading. */
-constexpr int kMaxEps  = 64;
-constexpr int kMaxLamps = CONFIG_ZBC_MAX_MATTER_LIGHTS;
+ * sensors and switches too - and lamps/switches kept per device while reading. */
+constexpr int kMaxEps      = 64;
+constexpr int kMaxLamps    = CONFIG_ZBC_MAX_MATTER_LIGHTS;
+constexpr int kMaxSwitches = ZBC_MREMOTE_MAX_EPS;
 
 void copy_span(char *out, size_t cap, const CharSpan & in)
 {
@@ -886,6 +1218,7 @@ public:
         phase       = 1;
         n_types     = 0;
         n_lamps     = 0;
+        n_switches  = 0;
         full        = false;
         error       = CHIP_NO_ERROR;
         memset(&basic, 0, sizeof(basic));
@@ -917,7 +1250,9 @@ public:
     {
         Platform::Delete(client);
         if (error == CHIP_NO_ERROR && phase == 1) {
-            if (CountLights() == 0) {
+            const int nl = CountLights();
+            const int ns = CountSwitches();
+            if (nl == 0 && ns == 0) {
                 Finish(CHIP_NO_ERROR);
                 return;
             }
@@ -935,14 +1270,16 @@ private:
     int              phase   = 0;
     CHIP_ERROR       error   = CHIP_NO_ERROR;
     SessionHolder    session_;
-    /* Phase 1: every endpoint's device types, reduced to two flags. */
-    struct { uint16_t ep; bool light, bridged; } types[kMaxEps];
-    int              n_types = 0;
-    /* Phase 2: the light endpoints in detail. */
+    /* Phase 1: every endpoint's device types, reduced to flags. */
+    struct { uint16_t ep; bool light, sw, bridged; } types[kMaxEps];
+    int              n_types    = 0;
+    /* Phase 2: the light and switch endpoints in detail. */
     mctl_disc_ep_t   lamps[kMaxLamps];
-    int              n_lamps = 0;
+    int              n_lamps    = 0;
+    mctl_disc_ep_t   switches[kMaxSwitches];
+    int              n_switches = 0;
     mctl_disc_node_t basic;
-    AttributePathParams paths[6];
+    AttributePathParams paths[9];
 
     CHIP_ERROR Read()
     {
@@ -951,15 +1288,24 @@ private:
         size_t n = 0;
         if (phase == 1) {
             paths[n++] = AttributePathParams(Descriptor::Id, Descriptor::Attributes::DeviceTypeList::Id);
+            paths[n++] = AttributePathParams(kRootEndpointId, Descriptor::Id, Descriptor::Attributes::ServerList::Id);
         } else {
             paths[n++] = AttributePathParams(Descriptor::Id, Descriptor::Attributes::ServerList::Id);
-            paths[n++] = AttributePathParams(ColorControl::Id, ColorControl::Attributes::FeatureMap::Id);
-            paths[n++] = AttributePathParams(ColorControl::Id, ColorControl::Attributes::ColorTempPhysicalMinMireds::Id);
-            paths[n++] = AttributePathParams(ColorControl::Id, ColorControl::Attributes::ColorTempPhysicalMaxMireds::Id);
-            /* Two whole clusters rather than ten attributes: a device is only
-             * promised nine paths per read, and these are small. */
             paths[n++] = AttributePathParams(kRootEndpointId, BasicInformation::Id);
-            paths[n++] = AttributePathParams(BridgedDeviceBasicInformation::Id, kInvalidAttributeId);
+            if (n_lamps > 0) {
+                paths[n++] = AttributePathParams(ColorControl::Id, ColorControl::Attributes::FeatureMap::Id);
+                paths[n++] = AttributePathParams(ColorControl::Id, ColorControl::Attributes::ColorTempPhysicalMinMireds::Id);
+                paths[n++] = AttributePathParams(ColorControl::Id, ColorControl::Attributes::ColorTempPhysicalMaxMireds::Id);
+                paths[n++] = AttributePathParams(BridgedDeviceBasicInformation::Id, kInvalidAttributeId);
+            }
+            if (n_switches > 0) {
+                paths[n++] = AttributePathParams(Switch::Id, Switch::Attributes::FeatureMap::Id);
+                paths[n++] = AttributePathParams(Switch::Id, Switch::Attributes::NumberOfPositions::Id);
+                paths[n++] = AttributePathParams(Switch::Id, Switch::Attributes::MultiPressMax::Id);
+                if (n < 9) {
+                    paths[n++] = AttributePathParams(FixedLabel::Id, FixedLabel::Attributes::LabelList::Id);
+                }
+            }
         }
         ReadPrepareParams params(session.Value());
         params.mpAttributePathParamsList    = paths;
@@ -978,7 +1324,8 @@ private:
     {
         for (int i = 0; i < n_types; i++) {
             if (types[i].ep == ep) {
-                types[i].light |= mctl_disc_light_type(type);
+                types[i].light   |= mctl_disc_light_type(type);
+                types[i].sw      |= mctl_disc_switch_type(type);
                 types[i].bridged |= type == MCTL_DT_BRIDGED_NODE;
                 return;
             }
@@ -986,6 +1333,7 @@ private:
         if (n_types < kMaxEps) {
             types[n_types].ep      = ep;
             types[n_types].light   = mctl_disc_light_type(type);
+            types[n_types].sw      = mctl_disc_switch_type(type);
             types[n_types].bridged = type == MCTL_DT_BRIDGED_NODE;
             n_types++;
         }
@@ -993,6 +1341,27 @@ private:
 
     void NoteTypes(const ConcreteDataAttributePath & path, TLV::TLVReader & data)
     {
+        if (path.mEndpointId == kRootEndpointId &&
+            path.mClusterId == Descriptor::Id &&
+            path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
+            if (path.IsListItemOperation()) {
+                ClusterId c;
+                if (Decode(data, c) && c == IcdManagement::Id) {
+                    basic.is_icd = true;
+                }
+                return;
+            }
+            Descriptor::Attributes::ServerList::TypeInfo::DecodableType list;
+            if (Decode(data, list)) {
+                auto it = list.begin();
+                while (it.Next()) {
+                    if (it.GetValue() == IcdManagement::Id) {
+                        basic.is_icd = true;
+                    }
+                }
+            }
+            return;
+        }
         if (path.mClusterId != Descriptor::Id || path.mAttributeId != Descriptor::Attributes::DeviceTypeList::Id) {
             return;
         }
@@ -1029,6 +1398,22 @@ private:
         return n_lamps;
     }
 
+    int CountSwitches()
+    {
+        n_switches = 0;
+        for (int i = 0; i < n_types && n_switches < kMaxSwitches; i++) {
+            if (types[i].sw) {
+                memset(&switches[n_switches], 0, sizeof(switches[n_switches]));
+                switches[n_switches].ep           = types[i].ep;
+                switches[n_switches].sw           = true;
+                switches[n_switches].bridged      = types[i].bridged;
+                switches[n_switches].sw_positions = 2;
+                n_switches++;
+            }
+        }
+        return n_switches;
+    }
+
     mctl_disc_ep_t *Lamp(EndpointId ep)
     {
         for (int i = 0; i < n_lamps; i++) {
@@ -1039,11 +1424,22 @@ private:
         return nullptr;
     }
 
+    mctl_disc_ep_t *SwitchEp(EndpointId ep)
+    {
+        for (int i = 0; i < n_switches; i++) {
+            if (switches[i].ep == ep) {
+                return &switches[i];
+            }
+        }
+        return nullptr;
+    }
+
     void NoteCluster(mctl_disc_ep_t *e, ClusterId c)
     {
-        e->onoff |= c == OnOff::Id;
-        e->level |= c == LevelControl::Id;
-        e->color |= c == ColorControl::Id;
+        e->onoff      |= c == OnOff::Id;
+        e->level      |= c == LevelControl::Id;
+        e->color      |= c == ColorControl::Id;
+        e->has_switch |= c == Switch::Id;
     }
 
     template <typename T>
@@ -1054,6 +1450,26 @@ private:
 
     void NoteDetail(const ConcreteDataAttributePath & path, TLV::TLVReader & data)
     {
+        if (path.mEndpointId == kRootEndpointId && path.mClusterId == Descriptor::Id &&
+            path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
+            if (path.IsListItemOperation()) {
+                ClusterId c;
+                if (Decode(data, c) && c == IcdManagement::Id) {
+                    basic.is_icd = true;
+                }
+            } else {
+                Descriptor::Attributes::ServerList::TypeInfo::DecodableType list;
+                if (Decode(data, list)) {
+                    auto it = list.begin();
+                    while (it.Next()) {
+                        if (it.GetValue() == IcdManagement::Id) {
+                            basic.is_icd = true;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if (path.mClusterId == BasicInformation::Id && path.mEndpointId == kRootEndpointId) {
             CharSpan s;
             switch (path.mAttributeId) {
@@ -1079,23 +1495,71 @@ private:
             }
             return;
         }
-        mctl_disc_ep_t *e = Lamp(path.mEndpointId);
-        if (!e) {
+        mctl_disc_ep_t *e  = Lamp(path.mEndpointId);
+        mctl_disc_ep_t *sw = SwitchEp(path.mEndpointId);
+        if (!e && !sw) {
             return;
         }
         if (path.mClusterId == Descriptor::Id && path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
             if (path.IsListItemOperation()) {
                 ClusterId c;
-                if (Decode(data, c)) NoteCluster(e, c);
+                if (Decode(data, c)) {
+                    if (e)  NoteCluster(e, c);
+                    if (sw) NoteCluster(sw, c);
+                }
                 return;
             }
             Descriptor::Attributes::ServerList::TypeInfo::DecodableType list;
             if (Decode(data, list)) {
                 auto it = list.begin();
                 while (it.Next()) {
-                    NoteCluster(e, it.GetValue());
+                    const ClusterId c = it.GetValue();
+                    if (e)  NoteCluster(e, c);
+                    if (sw) NoteCluster(sw, c);
                 }
             }
+            return;
+        }
+        if (sw && path.mClusterId == Switch::Id) {
+            switch (path.mAttributeId) {
+            case Switch::Attributes::FeatureMap::Id:
+                Decode(data, sw->sw_features);
+                break;
+            case Switch::Attributes::NumberOfPositions::Id:
+                Decode(data, sw->sw_positions);
+                break;
+            case Switch::Attributes::MultiPressMax::Id:
+                Decode(data, sw->sw_multi_max);
+                break;
+            default:
+                break;
+            }
+            return;
+        }
+        if (sw && path.mClusterId == FixedLabel::Id &&
+            path.mAttributeId == FixedLabel::Attributes::LabelList::Id) {
+            auto apply_lbl = [sw](const FixedLabel::Structs::LabelStruct::DecodableType & item) {
+                if (!sw->sw_label[0] && !item.value.empty()) {
+                    copy_span(sw->sw_label, sizeof(sw->sw_label), item.value);
+                }
+            };
+            if (path.IsListItemOperation()) {
+                FixedLabel::Structs::LabelStruct::DecodableType item;
+                if (Decode(data, item)) {
+                    apply_lbl(item);
+                }
+            } else {
+                FixedLabel::Attributes::LabelList::TypeInfo::DecodableType list;
+                if (Decode(data, list)) {
+                    auto it = list.begin();
+                    while (it.Next()) {
+                        apply_lbl(it.GetValue());
+                    }
+                }
+            }
+            return;
+        }
+        if (!e) {
             return;
         }
         if (path.mClusterId == ColorControl::Id) {
@@ -1140,7 +1604,7 @@ private:
         }
     }
 
-    int Store()
+    int StoreLamps()
     {
         int lamps_on_node = 0;
         for (int i = 0; i < n_lamps; i++) {
@@ -1182,40 +1646,86 @@ private:
         return stored;
     }
 
+    int StoreRemote()
+    {
+        zbc_mremote_t row = {};
+        row.node_id     = node;
+        row.lamp_fabric = lamp_fabric;
+        row.vendor_id   = basic.vendor_id;
+        row.product_id  = basic.product_id;
+        row.flags       = basic.is_icd ? ZBC_MREMOTE_FLAG_ICD : 0;
+        strlcpy(row.vendor, basic.vendor, sizeof(row.vendor));
+        strlcpy(row.product, basic.product, sizeof(row.product));
+        mctl_disc_remote_name(&basic, row.name, sizeof(row.name));
+
+        for (int i = 0; i < n_switches && row.ep_count < ZBC_MREMOTE_MAX_EPS; i++) {
+            const mctl_disc_ep_t *e = &switches[i];
+            if (!mctl_disc_is_switch(e)) {
+                continue;
+            }
+            zbc_mswitch_ep_t *dst = &row.eps[row.ep_count++];
+            dst->ep              = e->ep;
+            dst->feature_map     = e->sw_features;
+            dst->positions       = e->sw_positions ? e->sw_positions : 2;
+            dst->multi_press_max = e->sw_multi_max;
+            strlcpy(dst->label, e->sw_label, sizeof(dst->label));
+        }
+        if (row.ep_count == 0) {
+            return 0;
+        }
+        uint16_t id = 0;
+        const esp_err_t put = mremote_db_put(&row, &id);
+        if (put == ESP_OK) {
+            ESP_LOGI(TAG, "Remote %u: \"%s\" (%s %s), %u switch endpoint(s)%s", id, row.name,
+                     row.vendor, row.product, (unsigned)row.ep_count,
+                     basic.is_icd ? ", ICD" : "");
+            return 1;
+        }
+        full = full || put == ESP_ERR_NO_MEM;
+        ESP_LOGW(TAG, "No room for Matter remote \"%s\"", row.name);
+        return 0;
+    }
+
     void Finish(CHIP_ERROR err)
     {
-        const int stored = err == CHIP_NO_ERROR ? Store() : 0;
+        const int stored_lamps   = err == CHIP_NO_ERROR ? StoreLamps() : 0;
+        const int stored_remotes = err == CHIP_NO_ERROR ? StoreRemote() : 0;
         busy = false;
         session_.Release();
         mctl::discover_done_fn cb = done;
         done = nullptr;
         if (cb) {
-            cb(node, err, stored);
+            cb(node, err, stored_lamps, stored_remotes);
         }
     }
 };
 
 Discoverer *s_disc;
 
-void on_discovered(NodeId node, CHIP_ERROR err, int lamps)
+void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
 {
     if (err != CHIP_NO_ERROR) {
         fail("could not read the device's endpoints", err);
         return;
     }
-    if (lamps == 0) {
+    if (lamps == 0 && remotes == 0) {
         /* Paired, and of no use here: tell it to forget us again rather than
-         * leave a fabric behind in its table. Said as what it is - a device whose
-         * lamps found no room is not a device without lamps. */
+         * leave a fabric behind in its table. */
         mctl_remove_node(node, s_lamp_fabric);
-        finish(MCTL_PAIR_FAILED, s_disc && s_disc->full ? "this box has no room for another Matter lamp"
-                                                        : "that device has no light on it");
+        finish(MCTL_PAIR_FAILED, s_disc && s_disc->full ? "this box has no room for another Matter device"
+                                                        : "that device has no light or switch on it");
         return;
     }
+    bool was_ble = false;
     portENTER_CRITICAL(&s_mux);
-    s_p.lamps = (uint8_t)lamps;
+    s_p.lamps   = (uint8_t)lamps;
+    s_p.remotes = (uint8_t)remotes;
+    was_ble     = s_p.via_ble;
     portEXIT_CRITICAL(&s_mux);
     mctl::ctl_reload_now();
+    if (was_ble) {
+        mctl::note_thread_node(node);
+    }
     finish(MCTL_PAIR_DONE, nullptr);
 }
 
@@ -1242,7 +1752,7 @@ bool commission_busy()
     return busy;
 }
 
-esp_err_t commission_start(uint32_t pin, bool short_disc, uint16_t disc)
+esp_err_t commission_start(uint32_t pin, bool short_disc, uint16_t disc, bool try_ble, bool qr_ble_hint)
 {
     uint32_t gen;
     portENTER_CRITICAL(&s_mux);
@@ -1251,22 +1761,28 @@ esp_err_t commission_start(uint32_t pin, bool short_disc, uint16_t disc)
         return ESP_ERR_INVALID_STATE;
     }
     s_p.gen++;
-    gen            = s_p.gen;
-    s_p.state      = MCTL_PAIR_RUNNING;
-    s_p.step       = ST_FIND;
-    s_p.error[0]   = '\0';
-    s_p.node       = 0;
-    s_p.lamps      = 0;
-    s_p.started_us = esp_timer_get_time();
+    gen             = s_p.gen;
+    s_p.state       = MCTL_PAIR_RUNNING;
+    s_p.step        = ST_FIND;
+    s_p.error[0]    = '\0';
+    s_p.node        = 0;
+    s_p.lamps       = 0;
+    s_p.remotes     = 0;
+    s_p.started_us  = esp_timer_get_time();
     memset(s_p.heap_low, 0, sizeof(s_p.heap_low));
-    s_p.pin        = pin;
-    s_p.short_disc = short_disc;
-    s_p.disc       = disc;
-    s_p.found      = false;
+    s_p.pin         = pin;
+    s_p.short_disc  = short_disc;
+    s_p.disc        = disc;
+    s_p.try_ble     = try_ble;
+    s_p.qr_ble_hint = qr_ble_hint;
+    s_p.via_ble     = false;
+    s_p.found       = false;
+    memset(s_p.ext_pan_id, 0, sizeof(s_p.ext_pan_id));
     portEXIT_CRITICAL(&s_mux);
 
     heap_watch_mark("mpair_start", disc);
-    ESP_LOGI(TAG, "Pairing: looking for a device with %s discriminator %u", short_disc ? "short" : "long", disc);
+    ESP_LOGI(TAG, "Pairing: looking for a device with %s discriminator %u (ble=%d qr_ble=%d)",
+             short_disc ? "short" : "long", disc, (int)try_ble, (int)qr_ble_hint);
     if (xTaskCreate(find_task, "mpair_find", 4096, (void *)(uintptr_t)gen, 3, nullptr) != pdPASS) {
         finish(MCTL_PAIR_FAILED, "no memory to start looking");
         return ESP_ERR_NO_MEM;
@@ -1283,6 +1799,7 @@ void commission_status(mctl_status_t *out)
     strlcpy(out->pair_error, s_p.error, sizeof(out->pair_error));
     out->pair_node_id = s_p.node;
     out->pair_lamps   = s_p.lamps;
+    out->pair_remotes = s_p.remotes;
     out->pair_ago_s   = s_p.started_us ? (uint32_t)((esp_timer_get_time() - s_p.started_us) / 1000000) : 0;
     memcpy(out->pair_heap_low, s_p.heap_low, sizeof(out->pair_heap_low));
     for (int i = 0; i < MCTL_PAIR_STEPS; i++) {
@@ -1342,5 +1859,28 @@ extern "C" esp_err_t mctl_pair(const char *code)
         ESP_LOGE(TAG, "Could not make our fabric: %" CHIP_ERROR_FORMAT, err.Format());
         return ESP_FAIL;
     }
-    return mctl::commission_start(payload.setUpPINCode, short_disc, disc);
+    /* Always browse DNS-SD first (even for BLE-sticker QR codes, which may
+     * already be on-network in commissioning mode). BLE fallback is permitted
+     * for manual codes and QR codes advertising BLE when local Thread is up;
+     * only QR codes that specify BLE without OnNetwork shorten the DNS-SD browse. */
+    bool try_ble     = false;
+    bool qr_ble_hint = false;
+    if (payload.rendezvousInformation.HasValue()) {
+        const auto rv = payload.rendezvousInformation.Value();
+        try_ble     = rv.Has(RendezvousInformationFlag::kBLE);
+        qr_ble_hint = try_ble && !rv.Has(RendezvousInformationFlag::kOnNetwork);
+    } else {
+        try_ble     = true;
+        qr_ble_hint = false;
+    }
+#if !(CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER && CONFIG_ZBC_THREAD)
+    try_ble     = false;
+    qr_ble_hint = false;
+#else
+    if (try_ble && !thread_mgr_is_started()) {
+        try_ble     = false;
+        qr_ble_hint = false;
+    }
+#endif
+    return mctl::commission_start(payload.setUpPINCode, short_disc, disc, try_ble, qr_ble_hint);
 }

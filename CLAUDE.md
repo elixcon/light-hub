@@ -2,10 +2,13 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-ESP32-C6 firmware (ESP-IDF v6.0.3, C with some C++ for Matter) that runs a Zigbee coordinator on
-the 802.15.4 radio, joins Wi-Fi on the same chip, bridges each room to Matter and serves a Svelte
-web UI. Target: 4 MB flash, built with `-Os`. User-facing docs are in `docs/`; `docs/development.md`
-has the source layout, the crash-decoding procedure and the shared-radio settings.
+ESP32-C6 firmware (ESP-IDF v6.0.3, C with some C++ for Matter) that runs a Zigbee coordinator and
+an OpenThread FTD Leader in parallel on the single 802.15.4 radio (via a native Multi-PAN radio
+multiplexer in `components/ieee802154`), joins Wi-Fi on the same chip, bridges each room to Matter,
+controls Matter-over-Wi-Fi and Matter-over-Thread lights and remotes (with on-demand BLE
+commissioning), and serves a Svelte web UI. Target: 4 MB flash, built with `-Os`. User-facing docs
+are in `docs/`; `docs/development.md` has the source layout, the crash-decoding procedure and the
+shared-radio settings.
 
 `node/` is a second firmware, the Light Node: a Zigbee end device for wired lights and buttons, with
 Wi-Fi only for configuration. See the section of that name below.
@@ -89,9 +92,15 @@ The updater compiles shared modules (`wifi_manager.c`, `settings.c`, `auth.c`, `
   `zb_coordinator` knows nothing of groups or curves.
 - `zb_coordinator.c` handles the stack task, network formation, device interrogation (capabilities
   from clusters and ColorCapabilities, never a model list), reporting, the command gate, settle
-  reads, remote frames, the Zigbee OTA server and the worker task.
+  reads, remote frames, the raw ZCL Zigbee OTA server and the worker task. Because
+  `esp-zigbee-lib`'s built-in OTA server cannot answer `WAIT_FOR_DATA` (`0x97`) and calls file
+  reads synchronously in `zb_main_task`, `zcl_raw_frame_handler` intercepts client-to-server cluster
+  `0x0019` requests (returning `true` before duplicate rejection) and answers them asynchronously
+  from `zb_work_task` via `ezb_apsde_data_request`, backed by `zb_ota.c`'s 32 KiB circular flash
+  ring buffer (`zb_ota` partition) fed by on-demand HTTP/HTTPS `Range` fetches or browser chunks.
 - `*_db.c` are NVS-backed registries: devices keyed by IEEE address, groups of (device, endpoint),
-  curves, buttons, wired lights, Matter lamps, Adaptive Lighting, and which device endpoints Matter
+  curves, buttons, wired lights, Matter lamps (`mlight_db.c`), Matter remotes (`mremote_db.c`,
+  synthetic IEEE `02:5A:42:43:52:00:<id>`), Adaptive Lighting, and which device endpoints Matter
   shows on their own (`mexp_db.c`). `device_db.c` stores a record per device, written field by
   field, so a change rewrites that device alone; a whole table under the old key `devices` (from an
   older build, or a restore) replaces the records at boot (host-tested by `test_devrow`).
@@ -99,26 +108,38 @@ The updater compiles shared modules (`wifi_manager.c`, `settings.c`, `auth.c`, `
   the buttons, laid out as stored, so a save writes the table in place (host-tested by
   `test_bdbpool`). `config_backup.c` saves and
   restores them, and the restore is applied at boot before any table loads.
-- `buttons.c` runs every button's rules: pins, remote keys, and motion sensors, which are buttons
-  with a third source (`ZBC_BTN_SRC_SENSOR`, events motion and clear in the first two gesture
-  slots). It also runs rules' delayed actions from its own task. The occupancy machine
+- `buttons.c` runs every button's rules: pins, remote keys (Zigbee via `remote.c` and Matter
+  Generic Switch via `matter_switch.c` -> `zb_inject_remote_event()`), and motion sensors, which
+  are buttons with a third source (`ZBC_BTN_SRC_SENSOR`, events motion and clear in the first two
+  gesture slots). It also runs rules' delayed actions from its own task. The occupancy machine
   (`motion_step`) and the delay table are host-tested (`test_motion`, `test_delayed`).
+- `components/ieee802154/` overrides ESP-IDF's `ieee802154` driver when `CONFIG_IEEE802154_RADIO_MUX`
+  is enabled (off on `node/`). OpenThread is compiled with `-include esp_ieee802154_ot_remap.h` on
+  `esp_openthread_radio.c` (`ESP_IEEE802154_MULTIPAN_0`), leaving the global `esp_ieee802154_*`
+  symbols for prebuilt `esp-zigbee-lib` (`ESP_IEEE802154_MULTIPAN_1`). The mux arbitrates TX,
+  isolates TX security registers, routes RX by `mpf_index`/PAN ID (fanning out broadcast `0xFFFF`),
+  and locks both stacks to Zigbee's channel (with safe survey and Pending Dataset migration hooks).
+  `thread_mgr.c` runs the OpenThread FTD Leader, local SRP + DNS-SD Server, and on-mesh ULA prefix.
 - Matter is C++. `matter_bridge.cpp` exposes one dimmable light per group and, where `mexp_db` asks,
   a device endpoint on its own: a lamp through the `lighting_target_*` calls a room uses, a remote
   as a bridged node with a child Generic Switch endpoint per button (`buttons.c` posts every gesture
   to it), a motion sensor as an Occupancy Sensor that follows `buttons_sensor_state`.
-  `matter_fabric.cpp`/`matter_commission.cpp`/`matter_ctl.cpp` are the controller for Wi-Fi Matter
-  lamps (`matter_priv.h` is internal and runs on the CHIP thread; `matter_ctl.h` is the C API). No
-  Thread: the radio runs Zigbee.
+  `matter_fabric.cpp`/`matter_commission.cpp`/`matter_ctl.cpp`/`matter_ble.cpp`/`matter_srp.cpp`
+  are the controller for Wi-Fi and local Thread Matter lights and remotes (`matter_priv.h` is
+  internal and runs on the CHIP thread; `matter_ctl.h` is the C API). NimBLE is quiesced right after
+  `esp_matter::start()` and brought up only on demand during BLE commissioning, then torn down
+  before local Thread SRP resolution and CASE.
 - Leaf modules have no ESP-IDF dependencies and compile whole in host tests: `remote.c`,
-  `colorspace.c`, `sun.c`, `tz.c`, `ntc.c`, `zb_ota_file.c`, `light_math.h`, `frame_dup.h`, `btn_gesture.h`,
-  `node_proto.h`, and in
-  `node/main` `node_mode.c`, `node_fallback.c`, `node_zcl.c`. Keep them that way.
+  `matter_switch.c`, `colorspace.c`, `sun.c`, `tz.c`, `ntc.c`, `zb_ota_file.c`, `light_math.h`,
+  `frame_dup.h`, `btn_gesture.h`, `node_proto.h`, and in `node/main` `node_mode.c`,
+  `node_fallback.c`, `node_zcl.c`. Keep them that way.
 - `main/CMakeLists.txt` links several `-Wl,--wrap=` hooks: the 802.15.4 driver (`radio_ed.c`
   restarts energy scans the driver abandons, `radio_coex.c` counts frames and adjusts send
-  priority), `esp_panic_handler` (`crash_log.c`), the heap per-task hooks (`heap_watch.c`), and
-  lwIP's ICMP errors (`icmp_limit.c` sends at most ten a second, so a flood of datagrams to a
-  closed port cannot fill the Wi-Fi transmit queue with replies).
+  priority), `ChipDnssdResolve` (`matter_srp.cpp` resolves local Thread `_matter._tcp` nodes from
+  OpenThread's SRP Server before falling back to Wi-Fi mDNS), `esp_panic_handler` (`crash_log.c`),
+  the heap per-task hooks (`heap_watch.c`), and lwIP's ICMP errors (`icmp_limit.c` sends at most
+  ten a second, so a flood of datagrams to a closed port cannot fill the Wi-Fi transmit queue with
+  replies).
 - `main.c` fixes the startup order: NVS, crash log, config restore, registries, Wi-Fi, HTTP, Zigbee,
   Matter.
 
@@ -196,9 +217,11 @@ interval, so the lamp keeps moving and a lost frame is repaired by the next one.
 
 ### Remotes
 
-Everything model-specific about a remote lives in `remote.c` (decoding by model via
-`remote_model()`), and `web/src/lib/remotes.ts` mirrors its key numbers (0 on/off, 2 up, 1 down).
-Each entry must follow the frames the device actually sends or its zigbee2mqtt converter.
+Everything model-specific about a Zigbee remote lives in `remote.c` (decoding by model via
+`remote_model()`), Matter Generic Switch decoding lives in `matter_switch.c` (where each switch
+endpoint arrives as key `0` on its own Matter endpoint), and `web/src/lib/remotes.ts` mirrors both
+layouts. Each entry must follow the frames/events the device actually sends or its specification /
+zigbee2mqtt converter.
 
 ### Wired-light PWM
 

@@ -21,6 +21,7 @@
 #include "light_db.h"
 #include "mexp_db.h"
 #include "mlight_db.h"
+#include "mremote_db.h"
 #include "settings.h"
 #include "zb_coordinator.h"
 
@@ -93,6 +94,7 @@ static const cb_entry_t CB_ENTRIES[] = {
     { "buttons",     CB_BLOB, CB_SECT_TABLES },
     { "lights",      CB_BLOB, CB_SECT_TABLES },
     { "mlights",     CB_BLOB, CB_SECT_TABLES },
+    { "mremotes",    CB_BLOB, CB_SECT_TABLES },
     { "adaptive",    CB_BLOB, CB_SECT_TABLES },
     { "al_days",     CB_BLOB, CB_SECT_TABLES },
     { "matter_dev",  CB_BLOB, CB_SECT_TABLES },
@@ -202,6 +204,9 @@ static bool blob_ok(const char *key, const void *blob, size_t len)
     if (strcmp(key, "mlights") == 0) {
         return mlight_db_blob_ok(blob, len);
     }
+    if (strcmp(key, "mremotes") == 0) {
+        return mremote_db_blob_ok(blob, len);
+    }
     if (strcmp(key, "adaptive") == 0) {
         return al_db_blob_ok(blob, len);
     }
@@ -223,6 +228,7 @@ static const char *blob_what(const char *key)
     static const struct { const char *key, *what; } NAMES[] = {
         { "devices", "devices" },   { "groups", "rooms" },          { "curves", "curves" },
         { "buttons", "buttons" },   { "lights", "wired lights" },   { "mlights", "Matter lamps" },
+        { "mremotes", "Matter remotes" },
         { "adaptive", "Adaptive Lighting settings" }, { "al_days", "rooms' Adaptive Lighting days" },
         { "matter_dev", "devices shown in Matter" }, { "auth", "access keys" },
     };

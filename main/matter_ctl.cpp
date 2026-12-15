@@ -36,9 +36,13 @@
 
 #include "colorspace.h"
 #include "heap_watch.h"
+#include "light_math.h"
 #include "matter_priv.h"
+#include "matter_switch.h"
 #include "mlight_db.h"
+#include "mremote_db.h"
 #include "state_rev.h"
+#include "thread_mgr.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "mctl";
@@ -214,11 +218,14 @@ using namespace chip::app::Clusters;
 
 namespace {
 
-constexpr int      kLamps = CONFIG_ZBC_MAX_MATTER_LIGHTS;
-constexpr int      kNodes = CONFIG_ZBC_MAX_MATTER_NODES;
-/* A subscription's max interval: the device reports at least this often, and
- * silence for a little longer is how a device that has gone is noticed. */
-constexpr uint16_t kMaxIntervalS = 60;
+constexpr int      kLamps   = CONFIG_ZBC_MAX_MATTER_LIGHTS;
+constexpr int      kRemotes = CONFIG_ZBC_MAX_MATTER_REMOTES;
+constexpr int      kNodes   = CONFIG_ZBC_MAX_MATTER_NODES;
+/* A subscription's max interval: mains devices report at least every minute;
+ * sleepy ICD remotes (such as IKEA BILRESA over Thread) negotiate longer sleep
+ * windows up to 10 min so battery life is preserved without drop churn. */
+constexpr uint16_t kMaxIntervalS    = 60;
+constexpr uint16_t kMaxIntervalIcdS = 600;
 /* Subscriptions set up at once. Each needs CASE, and the Server has two CASE
  * clients for the bridge's own subscription resumption and ours together. */
 constexpr int      kConnectAtOnce = 2;
@@ -280,6 +287,13 @@ struct node_t {
     uint8_t  retries = 0;
     uint8_t  lamps = 0;
     bool     colour = false;       /* any of its lamps does colour: subscribe Color Control */
+    bool     has_remote = false;   /* node has a row in mremote_db: subscribe Switch events */
+    uint16_t remote_id = 0;        /* mremote_db primary key (for ZBCR synthetic IEEE) */
+    bool     is_icd = false;       /* ICDManagement cluster advertised (sleepy remote) */
+    bool     sub_priming = true;   /* suppresses buffered Switch replays on every new/resubscribed report */
+    bool     on_thread = false;    /* resolved via local Thread SRP or commissioned over BLE+Thread */
+    int64_t  srp_probe_us = 0;     /* last SRP presence probe during a Wi-Fi outage */
+    matter_switch_node_t sw_state = {};
     SessionHolder session;
     bool     connecting = false;
     bool     rescan = false;       /* run the discovery once the session is up */
@@ -366,6 +380,8 @@ bool decode(TLV::TLVReader & data, T & out)
     return DataModel::Decode(data, out) == CHIP_NO_ERROR;
 }
 
+bool wifi_ready(int64_t now);
+
 class NodeSub : public ReadClient::Callback
 {
 public:
@@ -397,8 +413,9 @@ public:
 
     void OnSubscriptionEstablished(SubscriptionId) override
     {
-        node_t & n   = s_nodes[node_];
+        node_t & n    = s_nodes[node_];
         n.sub_pending = false;
+        n.sub_priming = false;
         n.retries     = 0;
         set_up(n, true);
         kick();                  /* commands held for the session go now */
@@ -408,8 +425,15 @@ public:
     {
         node_t & n    = s_nodes[node_];
         n.sub_pending = false;
+        n.sub_priming = true;    /* suppress stale events buffered during the outage */
         note_error(n, cause);
         set_up(n, false);
+        /* Do not hammer resubscription retries for a Wi-Fi node while Wi-Fi is
+         * down; service() will restart it cleanly once Wi-Fi comes back. */
+        const int64_t now = now_us();
+        if (!wifi_ready(now) && !(thread_mgr_is_attached() && n.on_thread)) {
+            return CHIP_ERROR_CANCELLED;
+        }
         const uint32_t wait = resubscribe_wait_ms(n.retries);
         if (n.retries < 255) {
             n.retries++;
@@ -432,6 +456,68 @@ public:
         delete[] params.mpAttributePathParamsList;
         params.mpAttributePathParamsList    = nullptr;
         params.mAttributePathParamsListSize = 0;
+        delete[] params.mpEventPathParamsList;
+        params.mpEventPathParamsList        = nullptr;
+        params.mEventPathParamsListSize     = 0;
+    }
+
+    void OnEventData(const EventHeader & hdr, TLV::TLVReader * data, const StatusIB * status) override
+    {
+        if (status && !status->IsSuccess()) {
+            return;
+        }
+        node_t & n = s_nodes[node_];
+        if (n.gen != gen_ || !n.has_remote || n.remote_id == 0) {
+            return;
+        }
+        if (hdr.mPath.mClusterId != Switch::Id) {
+            return;
+        }
+
+        uint8_t count = 0;
+        if (data) {
+            if (hdr.mPath.mEventId == Switch::Events::MultiPressOngoing::Id) {
+                Switch::Events::MultiPressOngoing::DecodableType ev;
+                if (decode(*data, ev)) {
+                    count = ev.currentNumberOfPressesCounted;
+                }
+            } else if (hdr.mPath.mEventId == Switch::Events::MultiPressComplete::Id) {
+                Switch::Events::MultiPressComplete::DecodableType ev;
+                if (decode(*data, ev)) {
+                    count = ev.totalNumberOfPressesCounted;
+                }
+            }
+        }
+
+        uint32_t feat = MATTER_SW_FEAT_MS | MATTER_SW_FEAT_MSR;
+        uint8_t  mpm  = 0;
+        zbc_mremote_t rem;
+        if (mremote_db_get(n.remote_id, &rem)) {
+            for (uint8_t i = 0; i < rem.ep_count; i++) {
+                if (rem.eps[i].ep == hdr.mPath.mEndpointId) {
+                    feat = rem.eps[i].feature_map;
+                    mpm  = rem.eps[i].multi_press_max;
+                    break;
+                }
+            }
+        }
+
+        bool quiet = false;
+        const zb_remote_ev_t ev = matter_switch_decode(
+            &n.sw_state, hdr.mPath.mEndpointId, hdr.mPath.mEventId, count,
+            hdr.mEventNumber, n.sub_priming, feat, mpm, &quiet);
+        if (ev == ZB_REMOTE_NONE || ev == ZB_REMOTE_IGNORED) {
+            return;
+        }
+
+        uint8_t ieee[ZBC_IEEE_LEN];
+        zbc_mremote_ieee(n.remote_id, ieee);
+        if (!quiet) {
+            ESP_LOGI(TAG, "Matter remote %u ep %u: %s (ev 0x%02lx, count %u)",
+                     (unsigned)n.remote_id, (unsigned)hdr.mPath.mEndpointId,
+                     remote_event_name(ev), (unsigned long)hdr.mPath.mEventId, (unsigned)count);
+        }
+        zb_inject_remote_event(ieee, static_cast<uint8_t>(hdr.mPath.mEndpointId), 0, ev, quiet);
     }
 
     void OnDone(ReadClient *) override
@@ -555,24 +641,41 @@ void stop_sub(node_t & n)
     n.sub_pending = false;
 }
 
-/* OnOff and CurrentLevel on every endpoint, and Color Control whole when any lamp
- * of the device does colour: three paths at most, the most a device is promised
- * to take in one subscription. A hub's endpoints that are not our lamps report
- * too, and are ignored; a wildcard costs less than a path per lamp would. */
+/* OnOff and CurrentLevel on every endpoint, Color Control whole when any lamp
+ * of the device does colour, and urgent Switch events when the node is a
+ * Matter remote: stays within the three-path minimum every Matter device
+ * supports. */
 CHIP_ERROR start_sub(node_t & n)
 {
-    const size_t count = n.colour ? 3 : 2;
-    AttributePathParams *paths = new (std::nothrow) AttributePathParams[count];
-    VerifyOrReturnError(paths, CHIP_ERROR_NO_MEMORY);
-    paths[0] = AttributePathParams(OnOff::Id, OnOff::Attributes::OnOff::Id);
-    paths[1] = AttributePathParams(LevelControl::Id, LevelControl::Attributes::CurrentLevel::Id);
-    if (n.colour) {
-        paths[2] = AttributePathParams(ColorControl::Id, kInvalidAttributeId);
+    AttributePathParams *apaths = nullptr;
+    size_t               acount = 0;
+    if (n.lamps > 0) {
+        acount = n.colour ? 3 : 2;
+        apaths = new (std::nothrow) AttributePathParams[acount];
+        VerifyOrReturnError(apaths, CHIP_ERROR_NO_MEMORY);
+        apaths[0] = AttributePathParams(OnOff::Id, OnOff::Attributes::OnOff::Id);
+        apaths[1] = AttributePathParams(LevelControl::Id, LevelControl::Attributes::CurrentLevel::Id);
+        if (n.colour) {
+            apaths[2] = AttributePathParams(ColorControl::Id, kInvalidAttributeId);
+        }
+    }
+
+    EventPathParams *epaths = nullptr;
+    size_t           ecount = 0;
+    if (n.has_remote) {
+        ecount = 1;
+        epaths = new (std::nothrow) EventPathParams[1];
+        if (!epaths) {
+            delete[] apaths;
+            return CHIP_ERROR_NO_MEMORY;
+        }
+        epaths[0] = EventPathParams(kInvalidEndpointId, Switch::Id, kInvalidEventId, true);
     }
 
     NodeSub *sub = Platform::New<NodeSub>(node_index(&n), n.gen);
     if (!sub) {
-        delete[] paths;
+        delete[] apaths;
+        delete[] epaths;
         return CHIP_ERROR_NO_MEMORY;
     }
     sub->client = Platform::New<ReadClient>(InteractionModelEngine::GetInstance(),
@@ -580,18 +683,22 @@ CHIP_ERROR start_sub(node_t & n)
                                             ReadClient::InteractionType::Subscribe);
     if (!sub->client) {
         Platform::Delete(sub);
-        delete[] paths;
+        delete[] apaths;
+        delete[] epaths;
         return CHIP_ERROR_NO_MEMORY;
     }
     ReadPrepareParams params;
-    params.mpAttributePathParamsList    = paths;
-    params.mAttributePathParamsListSize = count;
+    params.mpAttributePathParamsList    = apaths;
+    params.mAttributePathParamsListSize = acount;
+    params.mpEventPathParamsList        = epaths;
+    params.mEventPathParamsListSize     = ecount;
     params.mMinIntervalFloorSeconds     = 0;
-    params.mMaxIntervalCeilingSeconds   = kMaxIntervalS;
+    params.mMaxIntervalCeilingSeconds   = n.is_icd ? kMaxIntervalIcdS : kMaxIntervalS;
     /* false: the device drops whatever an earlier boot of ours left subscribed. */
     params.mKeepSubscriptions           = false;
     n.sub         = sub;
     n.sub_pending = true;
+    n.sub_priming = true;
     /* The ReadClient sets CASE up itself, and again on every resubscription. On
      * failure it has already handed the paths back through OnDeallocatePaths. */
     CHIP_ERROR err = sub->client->SendAutoResubscribeRequest(ScopedNodeId(n.node_id, mctl::fabric_index()),
@@ -794,18 +901,52 @@ void answered(int li, uint32_t gen, bool gated, uint8_t kind, CHIP_ERROR err)
 
 /* ------------------------------------------------------------ the service */
 
-bool network_ready(int64_t now)
+bool wifi_ready(int64_t now)
 {
     wifi_mgr_status_t wifi;
     wifi_manager_get_status(&wifi);
-    if (!wifi.connected) {
-        s_net_since_us = 0;
+    if (wifi.connected) {
+        if (s_net_since_us == 0) {
+            s_net_since_us = now;
+        }
+        return now - s_net_since_us >= kNetSettleUs;
+    }
+    s_net_since_us = 0;
+    return false;
+}
+
+/* Gate each node on its own transport so a Wi-Fi outage never hammers Wi-Fi
+ * lamps with failed CASE/resubscription retries, while local Thread devices
+ * stay reachable over our on-chip SRP server without locking OpenThread on the
+ * hot path when Wi-Fi is up. */
+bool node_network_ready(node_t & n, int64_t now, bool wifi_ok, bool thread_ok)
+{
+    if (wifi_ok) {
+        return true;
+    }
+    if (!thread_ok) {
         return false;
     }
-    if (s_net_since_us == 0) {
-        s_net_since_us = now;
+    if (n.on_thread) {
+        return true;
     }
-    return now - s_net_since_us >= kNetSettleUs;
+    /* Booted with Wi-Fi down: probe local SRP at most once every 10 s to learn
+     * which persisted nodes live on our local Thread network. */
+    constexpr int64_t kSrpProbeIntervalUs = 10 * 1000000LL;
+    if (now - n.srp_probe_us >= kSrpProbeIntervalUs) {
+        n.srp_probe_us = now;
+        const FabricInfo *fi = Server::GetInstance().GetFabricTable().FindFabricWithIndex(mctl::fabric_index());
+        if (fi) {
+            char inst[40];
+            snprintf(inst, sizeof(inst), "%016" PRIX64 "-%016" PRIX64,
+                     fi->GetCompressedFabricId(), n.node_id);
+            if (thread_mgr_srp_resolve(inst, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL) == ESP_OK) {
+                n.on_thread = true;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /* A device that has never been up and is not being tried yet - Wi-Fi not settled,
@@ -828,8 +969,10 @@ void hold_untried(int64_t now)
  * up, commands to put on air. Run from the tick and from every kick. */
 void service()
 {
-    const int64_t now = now_us();
-    if (mctl::fabric_index() == kUndefinedFabricIndex || !network_ready(now)) {
+    const int64_t now       = now_us();
+    const bool    wifi_ok   = wifi_ready(now);
+    const bool    thread_ok = thread_mgr_is_attached();
+    if (mctl::fabric_index() == kUndefinedFabricIndex || (!wifi_ok && !thread_ok)) {
         /* Commands wait in their gates meanwhile, and go stale there as they
          * would waiting for a session. */
         hold_untried(now);
@@ -848,7 +991,8 @@ void service()
         if (pending >= kConnectAtOnce) {
             break;
         }
-        if (n.used && !n.sub && n.lamps > 0) {
+        if (n.used && !n.sub && (n.lamps > 0 || n.has_remote) &&
+            node_network_ready(n, now, wifi_ok, thread_ok)) {
             CHIP_ERROR err = start_sub(n);
             if (err == CHIP_NO_ERROR) {
                 pending++;
@@ -857,7 +1001,7 @@ void service()
             }
         }
     }
-    /* Those still waiting for their turn. */
+    /* Those still waiting for their turn (or waiting for Wi-Fi). */
     hold_untried(now);
 
     int dropped = 0, timed_out = 0;
@@ -882,7 +1026,7 @@ void service()
         portEXIT_CRITICAL(&s_mux);
 
         if (!ready) {
-            if (waiting) {
+            if (waiting && node_network_ready(n, now, wifi_ok, thread_ok)) {
                 connect(n);
             }
             continue;
@@ -992,8 +1136,15 @@ int node_for(uint64_t node_id, uint8_t lamp_fabric)
     n.rescan          = false;
     n.retries         = 0;
     n.next_connect_us = 0;
-    n.lamps           = 0;
-    n.colour          = false;
+    n.lamps            = 0;
+    n.colour           = false;
+    n.has_remote       = false;
+    n.remote_id        = 0;
+    n.is_icd           = false;
+    n.sub_priming      = true;
+    n.on_thread        = false;
+    n.srp_probe_us     = 0;
+    memset(&n.sw_state, 0, sizeof(n.sw_state));
     portENTER_CRITICAL(&s_mux);
     n.used          = true;
     n.node_id       = node_id;
@@ -1008,13 +1159,13 @@ int node_for(uint64_t node_id, uint8_t lamp_fabric)
     return spare;
 }
 
-void rescan_done(NodeId node, CHIP_ERROR err, int lamps)
+void rescan_done(NodeId node, CHIP_ERROR err, int lamps, int remotes)
 {
     if (err != CHIP_NO_ERROR) {
         ESP_LOGW(TAG, "Rescan of node 0x%016" PRIx64 " failed: %" CHIP_ERROR_FORMAT, node, err.Format());
         return;
     }
-    ESP_LOGI(TAG, "Rescan of node 0x%016" PRIx64 ": %d lamp(s)", node, lamps);
+    ESP_LOGI(TAG, "Rescan of node 0x%016" PRIx64 ": %d lamp(s), %d remote(s)", node, lamps, remotes);
     mctl::ctl_reload_now();
 }
 
@@ -1032,20 +1183,37 @@ void rescan_now(node_t & n)
 
 namespace mctl {
 
+void note_thread_node(NodeId node)
+{
+    for (auto & n : s_nodes) {
+        if (n.used && n.node_id == node) {
+            n.on_thread = true;
+            return;
+        }
+    }
+}
+
 void ctl_reload_now()
 {
-    zbc_mlight_t *rows = static_cast<zbc_mlight_t *>(Platform::MemoryCalloc(kLamps, sizeof(zbc_mlight_t)));
-    if (!rows) {
-        ESP_LOGE(TAG, "No memory to reload the Matter lamps");
+    zbc_mlight_t  *rows = static_cast<zbc_mlight_t *>(Platform::MemoryCalloc(kLamps, sizeof(zbc_mlight_t)));
+    zbc_mremote_t *rems = static_cast<zbc_mremote_t *>(Platform::MemoryCalloc(kRemotes, sizeof(zbc_mremote_t)));
+    if (!rows || !rems) {
+        Platform::MemoryFree(rows);
+        Platform::MemoryFree(rems);
+        ESP_LOGE(TAG, "No memory to reload Matter devices");
         return;
     }
-    const size_t count = mlight_db_snapshot(rows, kLamps);
+    const size_t count   = mlight_db_snapshot(rows, kLamps);
+    const size_t rcount  = mremote_db_snapshot(rems, kRemotes);
 
-    /* Devices first: one per node id that still has rows. */
-    bool    keep[kNodes]       = {};
-    uint8_t lamps[kNodes]      = {};
-    bool    colour[kNodes]     = {};
-    int     node_of[kLamps];
+    /* Devices first: one per node id that still has lamp or remote rows. */
+    bool     keep[kNodes]       = {};
+    uint8_t  lamps[kNodes]      = {};
+    bool     colour[kNodes]     = {};
+    bool     has_rem[kNodes]    = {};
+    uint16_t rem_id[kNodes]     = {};
+    bool     is_icd[kNodes]     = {};
+    int      node_of[kLamps];
     for (size_t r = 0; r < count; r++) {
         const int ni = node_for(rows[r].node_id, rows[r].lamp_fabric);
         node_of[r]   = ni;
@@ -1057,18 +1225,34 @@ void ctl_reload_now()
         lamps[ni]++;
         colour[ni] |= (rows[r].features & (ZBC_FEAT_ANY_COLOR | ZBC_FEAT_COLOR_TEMP)) != 0;
     }
+    for (size_t r = 0; r < rcount; r++) {
+        const int ni = node_for(rems[r].node_id, rems[r].lamp_fabric);
+        if (ni < 0) {
+            ESP_LOGW(TAG, "Too many Matter devices: remote %u is left out", rems[r].id);
+            continue;
+        }
+        keep[ni]    = true;
+        has_rem[ni] = true;
+        rem_id[ni]  = rems[r].id;
+        is_icd[ni]  = (rems[r].flags & ZBC_MREMOTE_FLAG_ICD) != 0;
+    }
     for (int i = 0; i < kNodes; i++) {
         node_t & n = s_nodes[i];
         if (n.used && !keep[i]) {
             drop_node(n);
             continue;
         }
-        if (n.used && (n.lamps != lamps[i] || n.colour != colour[i])) {
-            /* Lamps came or went (a rescan found more behind a hub): subscribe
-             * again, so the new ones get a first report. */
+        if (n.used && (n.lamps != lamps[i] || n.colour != colour[i] ||
+                       n.has_remote != has_rem[i] || n.is_icd != is_icd[i])) {
+            /* Endpoints or role changed: resubscribe with the new paths. */
             stop_sub(n);
-            n.lamps  = lamps[i];
-            n.colour = colour[i];
+            n.lamps      = lamps[i];
+            n.colour     = colour[i];
+            n.has_remote = has_rem[i];
+            n.is_icd     = is_icd[i];
+        }
+        if (n.used) {
+            n.remote_id = rem_id[i];
         }
     }
 
@@ -1116,6 +1300,7 @@ void ctl_reload_now()
     }
     portEXIT_CRITICAL(&s_mux);
     Platform::MemoryFree(rows);
+    Platform::MemoryFree(rems);
     zbc_state_bump();
     kick();
 }
@@ -1323,7 +1508,8 @@ esp_err_t mctl_start(void)
         mctl::ctl_reload_now();
         DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32(kTickMs), tick_cb, nullptr);
     }
-    ESP_LOGI(TAG, "Matter lamps: %u stored", (unsigned)mlight_db_count());
+    ESP_LOGI(TAG, "Matter devices: %u lamp(s), %u remote(s) stored",
+             (unsigned)mlight_db_count(), (unsigned)mremote_db_count());
     return ESP_OK;
 }
 
@@ -1472,6 +1658,25 @@ bool mctl_get(uint16_t id, mctl_state_t *out)
     return true;
 }
 
+bool mctl_remote_online(uint16_t id, int64_t *last_seen_us)
+{
+    bool    up   = false;
+    int64_t seen = 0;
+    portENTER_CRITICAL(&s_mux);
+    for (const auto & n : s_nodes) {
+        if (n.used && n.has_remote && n.remote_id == id) {
+            up   = n.up;
+            seen = n.last_seen_us;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (last_seen_us) {
+        *last_seen_us = seen;
+    }
+    return up;
+}
+
 bool mctl_has_fabric(void)
 {
     return s_running && mctl::fabric_index() != kUndefinedFabricIndex;
@@ -1487,7 +1692,7 @@ esp_err_t mctl_rescan_node(uint64_t node_id)
     if (!s_running) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (mlight_db_node_rows(node_id) == 0) {
+    if (mlight_db_node_rows(node_id) == 0 && mremote_db_find_by_node(node_id) == 0) {
         return ESP_ERR_NOT_FOUND;
     }
     rescan_req_t *req = Platform::New<rescan_req_t>();
@@ -1557,6 +1762,8 @@ void mctl_get_status(mctl_status_t *out)
         mctl_node_status_t & o = out->node[out->nodes++];
         o.node_id       = n.node_id;
         o.lamps         = n.lamps;
+        o.remotes       = n.has_remote ? 1 : 0;
+        o.is_icd        = n.is_icd;
         o.online        = n.up;
         o.subscribed    = n.sub != nullptr;
         o.drops         = n.drops;

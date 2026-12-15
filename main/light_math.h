@@ -100,6 +100,12 @@ uint16_t zbc_light_id_from_ieee(const uint8_t ieee[8]);
 void     zbc_mlight_ieee(uint16_t id, uint8_t out[8]);
 uint16_t zbc_mlight_id_from_ieee(const uint8_t ieee[8]);
 
+/* And for a Matter remote (mremote_db.h): a Matter Generic Switch device (such
+ * as an IKEA BILRESA over Thread), known to button_db and buttons.c by this
+ * address plus its Matter endpoint number, keeping button_db's blob unchanged. */
+void     zbc_mremote_ieee(uint16_t id, uint8_t out[8]);
+uint16_t zbc_mremote_id_from_ieee(const uint8_t ieee[8]);
+
 /* Whether a light comes up on. `stored` is the last state written for it: 1, 0,
  * or negative when nothing was ever stored. */
 bool     zbc_light_boot_on(uint8_t boot, int stored);

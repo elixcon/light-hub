@@ -75,6 +75,9 @@
 			{#if ours}
 				<div class="text-muted-foreground">Controls {plural(lampDevices, "Matter device")} itself, on a fabric of its own. That takes one of the fabric slots the controllers share.</div>
 			{/if}
+			{#if m.thread?.running}
+				<div class="text-muted-foreground">Thread network <b>{m.thread.network_name || "light-hub"}</b> · channel {m.thread.channel} · PAN {m.thread.pan_id} · {m.thread.role} · {m.thread.child_count} {m.thread.child_count === 1 ? "child" : "children"} · {plural(m.thread.srp_hosts, "SRP host")}</div>
+			{/if}
 			{#if m.window_open}
 				<div class="bg-muted rounded-lg p-4 text-center">
 					<div class="text-muted-foreground text-xs">Pairing code</div>

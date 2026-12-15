@@ -14,6 +14,7 @@
 #include "zb_ota_file.h"
 
 #define ZBC_IEEE_LEN 8
+#include "zota-ring.inc"
 #include "zota-wake.inc"
 
 static int failures;
@@ -260,11 +261,274 @@ static void wake(void)
     CHECK(zota_wake_heard(rows, ZOTA_WAKE_ROWS, first, 60 * S), "the others kept\n");
 }
 
+static void find_header(void)
+{
+    uint8_t       buf[4300];
+    uint8_t       hdr[ZBC_OTA_HDR_MAX];
+    zbc_ota_hdr_t out;
+    uint32_t      base = 999;
+
+    const spec_t s = { .fc = 0, .hdr_length = 56, .manuf = 0x117C, .type = 0x2201,
+                       .version = 0x24040005, .total = 300000, .str = "IKEA bulb" };
+    const size_t hn = make_header(hdr, &s);
+
+    /* Plain image at offset 0. */
+    memset(buf, 0xAA, sizeof(buf));
+    memcpy(buf, hdr, hn);
+    CHECK(zbc_ota_find_header(buf, sizeof(buf), 300000, &base, &out) == NULL && base == 0 &&
+              out.manuf_code == 0x117C && out.total == 300000,
+          "plain header at 0 (base=%u)\n", base);
+
+    /* IKEA "NGIS" wrapper (e.g. 560 bytes before real OTA header) with a false magic inside. */
+    memset(buf, 0x11, sizeof(buf));
+    memcpy(buf, "NGIS", 4);
+    put32(buf + 40, ZBC_OTA_FILE_ID); /* bogus magic followed by junk header version */
+    memcpy(buf + 560, hdr, hn);
+    const char *why = zbc_ota_find_header(buf, sizeof(buf), 300000 + 560, &base, &out);
+    CHECK(why == NULL && base == 560 && out.image_type == 0x2201,
+          "wrapped header after false magic (base=%u, why=%s)\n", base, why ? why : "");
+
+    /* Trailing signature bytes in remote_total are allowed as long as remote >= base + total. */
+    CHECK(zbc_ota_find_header(buf, sizeof(buf), 300000 + 560 + 256, &base, &out) == NULL && base == 560,
+          "wrapped with trailing signature\n");
+    /* Remote file shorter than base + total must be refused. */
+    CHECK(zbc_ota_find_header(buf, sizeof(buf), 300000 + 559, &base, &out) != NULL,
+          "truncated wrapped remote_total\n");
+
+    /* Header placed past ZBC_OTA_WRAPPER_MAX is not found. */
+    memset(buf, 0x22, sizeof(buf));
+    memcpy(buf + ZBC_OTA_WRAPPER_MAX + 4, hdr, hn);
+    CHECK(zbc_ota_find_header(buf, sizeof(buf), 0, &base, &out) != NULL,
+          "past wrapper scan limit\n");
+}
+
+static void content_range(void)
+{
+    uint32_t s = 0, e = 0, t = 0;
+    CHECK(zbc_ota_parse_content_range("bytes 0-16383/612345", &s, &e, &t) &&
+              s == 0 && e == 16383 && t == 612345,
+          "standard Content-Range\n");
+    CHECK(zbc_ota_parse_content_range("  Bytes  4096-8191/100000  ", &s, &e, &t) &&
+              s == 4096 && e == 8191 && t == 100000,
+          "case-insensitive with whitespace\n");
+    CHECK(zbc_ota_parse_content_range("bytes 99-99/100", &s, &e, &t) &&
+              s == 99 && e == 99 && t == 100,
+          "single-byte range at EOF\n");
+    CHECK(!zbc_ota_parse_content_range("bytes */100", &s, &e, &t), "unsatisfied range\n");
+    CHECK(!zbc_ota_parse_content_range("bytes 0-100/100", &s, &e, &t), "end == total\n");
+    CHECK(!zbc_ota_parse_content_range("bytes 20-10/100", &s, &e, &t), "start > end\n");
+    CHECK(!zbc_ota_parse_content_range("items 0-10/100", &s, &e, &t), "wrong unit\n");
+    CHECK(!zbc_ota_parse_content_range("bytes 0-10/*", &s, &e, &t), "unknown total\n");
+    CHECK(!zbc_ota_parse_content_range("bytes 0-10/100extra", &s, &e, &t), "trailing junk\n");
+    CHECK(!zbc_ota_parse_content_range(NULL, &s, &e, &t), "NULL\n");
+}
+
+static void zcl_frames(void)
+{
+    /* Image Block Request (0x03) parsing. */
+    zbc_ota_ibr_t ibr;
+    static const uint8_t IBR_PLAIN[] = {
+        0x00,                   /* fc = 0 */
+        0x0B, 0x10,             /* manuf 0x100B */
+        0x0C, 0x01,             /* type 0x010C */
+        0x02, 0x1A, 0x00, 0x01, /* version 0x01001A02 */
+        0x40, 0x10, 0x00, 0x00, /* offset 0x00001040 */
+        0x32,                   /* max_data_size = 50 */
+    };
+    CHECK(zbc_ota_ibr_parse(IBR_PLAIN, sizeof(IBR_PLAIN), &ibr), "plain IBR\n");
+    CHECK(ibr.manuf_code == 0x100B && ibr.image_type == 0x010C && ibr.file_version == 0x01001A02 &&
+              ibr.file_offset == 0x1040 && ibr.max_data_size == 50 && !ibr.has_node_addr && !ibr.has_block_delay,
+          "plain IBR fields\n");
+    CHECK(!zbc_ota_ibr_parse(IBR_PLAIN, sizeof(IBR_PLAIN) - 1, &ibr), "truncated plain IBR\n");
+
+    /* IBR with both optional fields: node IEEE (bit 0) + min block period (bit 1). */
+    uint8_t ibr_opt[24];
+    memcpy(ibr_opt, IBR_PLAIN, 14);
+    ibr_opt[0] = 0x03;
+    for (int i = 0; i < 8; i++) {
+        ibr_opt[14 + i] = (uint8_t)(0xA0 + i);
+    }
+    put16(ibr_opt + 22, 250);
+    CHECK(zbc_ota_ibr_parse(ibr_opt, sizeof(ibr_opt), &ibr) && ibr.has_node_addr && ibr.has_block_delay &&
+              ibr.node_addr[0] == 0xA0 && ibr.node_addr[7] == 0xA7 && ibr.block_delay == 250,
+          "IBR with IEEE and block delay\n");
+    CHECK(!zbc_ota_ibr_parse(ibr_opt, sizeof(ibr_opt) - 1, &ibr), "IBR truncated block delay\n");
+    ibr_opt[0] = 0x04;
+    CHECK(!zbc_ota_ibr_parse(ibr_opt, sizeof(ibr_opt), &ibr), "IBR undefined fc bit\n");
+
+    /* Upgrade End Request (0x06) parsing. */
+    zbc_ota_uer_t uer;
+    static const uint8_t UER[] = { 0x00, 0x0B, 0x10, 0x0C, 0x01, 0x02, 0x1A, 0x00, 0x01 };
+    CHECK(zbc_ota_uer_parse(UER, sizeof(UER), &uer) && uer.status == 0x00 && uer.manuf_code == 0x100B &&
+              uer.image_type == 0x010C && uer.file_version == 0x01001A02,
+          "UER parse\n");
+    CHECK(!zbc_ota_uer_parse(UER, 8, &uer), "UER truncated\n");
+
+    /* Response builders byte-for-byte. */
+    const zbc_ota_hdr_t hdr = {
+        .manuf_code   = 0x100B,
+        .image_type   = 0x010C,
+        .file_version = 0x01001A02,
+        .total        = 267452,
+    };
+    uint8_t asdu[ZBC_OTA_MAX_ASDU];
+
+    /* QNI Response: NO_IMAGE_AVAILABLE (4 bytes). */
+    size_t n = zbc_ota_build_qni_rsp(0x42, ZBC_OTA_STATUS_NO_IMAGE, NULL, asdu, sizeof(asdu));
+    static const uint8_t EXP_QNI_NO[] = { 0x19, 0x42, 0x02, 0x98 };
+    CHECK(n == sizeof(EXP_QNI_NO) && memcmp(asdu, EXP_QNI_NO, n) == 0, "QNI rsp NO_IMAGE\n");
+
+    /* QNI Response: SUCCESS (16 bytes). */
+    n = zbc_ota_build_qni_rsp(0x43, ZBC_OTA_STATUS_SUCCESS, &hdr, asdu, sizeof(asdu));
+    static const uint8_t EXP_QNI_OK[] = {
+        0x19, 0x43, 0x02, 0x00,
+        0x0B, 0x10, 0x0C, 0x01, 0x02, 0x1A, 0x00, 0x01,
+        0xBC, 0x14, 0x04, 0x00,
+    };
+    CHECK(n == sizeof(EXP_QNI_OK) && memcmp(asdu, EXP_QNI_OK, n) == 0, "QNI rsp SUCCESS\n");
+    CHECK(zbc_ota_build_qni_rsp(0x43, ZBC_OTA_STATUS_SUCCESS, &hdr, asdu, 15) == 0, "QNI rsp cap too small\n");
+
+    /* Image Block Response: SUCCESS with 64 bytes -> 81 bytes <= 82 APS max ASDU. */
+    uint8_t payload[ZBC_OTA_MAX_BLOCK_DATA];
+    for (size_t i = 0; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)(i ^ 0x5A);
+    }
+    n = zbc_ota_build_block_rsp_data(0x77, &hdr, 0x00012340, payload, ZBC_OTA_MAX_BLOCK_DATA, asdu, sizeof(asdu));
+    static const uint8_t EXP_BLK_HDR[] = {
+        0x19, 0x77, 0x05, 0x00,
+        0x0B, 0x10, 0x0C, 0x01, 0x02, 0x1A, 0x00, 0x01,
+        0x40, 0x23, 0x01, 0x00, 64,
+    };
+    CHECK(n == 81 && n <= ZBC_OTA_MAX_ASDU && memcmp(asdu, EXP_BLK_HDR, sizeof(EXP_BLK_HDR)) == 0 &&
+              memcmp(asdu + 17, payload, 64) == 0,
+          "Block rsp data 64B (n=%zu)\n", n);
+    CHECK(zbc_ota_build_block_rsp_data(0x77, &hdr, 0, payload, 65, asdu, sizeof(asdu)) == 0,
+          "Block rsp refuses > 64B\n");
+
+    /* Image Block Response: WAIT_FOR_DATA (14 bytes). */
+    n = zbc_ota_build_block_rsp_wait(0x88, 0, 2, 0, asdu, sizeof(asdu));
+    static const uint8_t EXP_WAIT[] = {
+        0x19, 0x88, 0x05, 0x97,
+        0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    };
+    CHECK(n == sizeof(EXP_WAIT) && memcmp(asdu, EXP_WAIT, n) == 0, "Block rsp WAIT_FOR_DATA\n");
+
+    /* Image Block Response: ABORT (4 bytes). */
+    n = zbc_ota_build_block_rsp_status(0x89, ZBC_OTA_STATUS_ABORT, asdu, sizeof(asdu));
+    static const uint8_t EXP_ABORT[] = { 0x19, 0x89, 0x05, 0x95 };
+    CHECK(n == sizeof(EXP_ABORT) && memcmp(asdu, EXP_ABORT, n) == 0, "Block rsp ABORT\n");
+
+    /* Upgrade End Response (19 bytes). */
+    n = zbc_ota_build_upgrade_end_rsp(0x99, &hdr, 10, 20, asdu, sizeof(asdu));
+    static const uint8_t EXP_UER_RSP[] = {
+        0x19, 0x99, 0x07,
+        0x0B, 0x10, 0x0C, 0x01, 0x02, 0x1A, 0x00, 0x01,
+        0x0A, 0x00, 0x00, 0x00,
+        0x14, 0x00, 0x00, 0x00,
+    };
+    CHECK(n == sizeof(EXP_UER_RSP) && memcmp(asdu, EXP_UER_RSP, n) == 0, "Upgrade End rsp\n");
+
+    /* Default Response (5 bytes, global FC 0x18). */
+    n = zbc_ota_build_default_rsp(0xAA, ZBC_OTA_CMD_PAGE_REQ, ZBC_OTA_STATUS_UNSUP_CMD, asdu, sizeof(asdu));
+    static const uint8_t EXP_DEF[] = { 0x18, 0xAA, 0x0B, 0x04, 0x81 };
+    CHECK(n == sizeof(EXP_DEF) && memcmp(asdu, EXP_DEF, n) == 0, "Default rsp\n");
+}
+
+static void ring(void)
+{
+    /* 8-sector (32 KiB) ring streaming a 600,000-byte image (147 sectors; last sector = 1984 B). */
+    const uint32_t TOTAL = 600000u;
+    const uint32_t TOTAL_SEC = zota_ring_total_sectors(TOTAL);
+    CHECK(TOTAL_SEC == 147 && zota_ring_expected_len(TOTAL, 146) == 1984 &&
+              zota_ring_expected_len(TOTAL, 147) == 0,
+          "sector math for 600 KB\n");
+
+    zota_ring_t r;
+    zota_ring_reset(&r, TOTAL, 8);
+    CHECK(!zota_ring_has(&r, 0, 64) && zota_ring_buffered_ahead(&r, 0) == 0, "empty ring\n");
+
+    /* Initial plan at offset 0: keep=1, window=7 -> fetches sectors [0, 7). */
+    uint32_t s0 = 99, s1 = 99;
+    CHECK(zota_ring_plan(&r, 0, false, &s0, &s1) && s0 == 0 && s1 == 7,
+          "initial 8-slot plan [%u, %u)\n", s0, s1);
+    for (uint32_t s = s0; s < s1; s++) {
+        zota_ring_commit(&r, s, zota_ring_expected_len(TOTAL, s));
+    }
+    CHECK(zota_ring_buffered_ahead(&r, 0) == 7u * 4096u, "7 sectors buffered\n");
+    CHECK(zota_ring_has(&r, 4080, 64), "cross-sector hit 0..1\n");
+    CHECK(!zota_ring_has(&r, 7u * 4096u - 32u, 64), "cross-sector miss at edge of slot 6\n");
+
+    /* Walk sequentially across the entire 600 KB file in 64-byte blocks, simulating
+     * background refills whenever zota_ring_plan asks. Every block must hit AND
+     * sector (cur_sec - 1) must remain cached for retries (keep-behind = 1). */
+    uint32_t fetches = 1;
+    for (uint32_t off = 0; off < TOTAL; off += 64u) {
+        const uint32_t len = (TOTAL - off < 64u) ? (TOTAL - off) : 64u;
+        if (!zota_ring_has(&r, off, len)) {
+            CHECK(zota_ring_plan(&r, off, true, &s0, &s1), "forced refill at off %u\n", off);
+            for (uint32_t s = s0; s < s1; s++) {
+                zota_ring_commit(&r, s, zota_ring_expected_len(TOTAL, s));
+            }
+            fetches++;
+        }
+        CHECK(zota_ring_has(&r, off, len), "block hit at off %u\n", off);
+        /* Keep-behind check: once we are in sector >= 1, the preceding sector stays valid
+         * before any new prefetch that wraps over cur_sec - 2. */
+        const uint32_t cur_sec = off / 4096u;
+        if (cur_sec > 0) {
+            CHECK(zota_ring_has(&r, (cur_sec - 1u) * 4096u, 64),
+                  "keep-behind sector %u still valid at off %u\n", cur_sec - 1u, off);
+        }
+        if (zota_ring_plan(&r, off + len, false, &s0, &s1)) {
+            /* Refill must NEVER overwrite cur_sec or cur_sec - 1! */
+            const uint32_t next_cur = (off + len) / 4096u;
+            for (uint32_t s = s0; s < s1; s++) {
+                const uint32_t slot = s % r.num_slots;
+                CHECK(slot != (next_cur % r.num_slots), "plan would clobber cur_sec at off %u\n", off);
+                if (next_cur > 0) {
+                    CHECK(slot != ((next_cur - 1u) % r.num_slots),
+                          "plan would clobber keep-behind at off %u\n", off);
+                }
+                zota_ring_commit(&r, s, zota_ring_expected_len(TOTAL, s));
+            }
+            fetches++;
+        }
+    }
+    CHECK(fetches >= 25 && fetches <= 40, "reasonable fetch count for 600 KB on 32 KiB ring (%u)\n", fetches);
+
+    /* Seek back to 0 after reaching EOF: must miss and plan from sector 0. */
+    CHECK(!zota_ring_has(&r, 0, 64), "sector 0 evicted after EOF\n");
+    CHECK(zota_ring_plan(&r, 0, true, &s0, &s1) && s0 == 0 && s1 == 7,
+          "seek-back plan [%u, %u)\n", s0, s1);
+
+    /* Invalidation drops the slot cleanly. */
+    zota_ring_commit(&r, 0, 4096);
+    CHECK(zota_ring_has(&r, 0, 64), "slot 0 committed\n");
+    zota_ring_invalidate(&r, 0);
+    CHECK(!zota_ring_has(&r, 0, 64), "slot 0 invalidated\n");
+
+    /* Small image (<= 32 KiB, 5 sectors): keep-behind = 0, whole image fits at once. */
+    zota_ring_reset(&r, 20000, 8);
+    CHECK(zota_ring_plan(&r, 0, false, &s0, &s1) && s0 == 0 && s1 == 5,
+          "small image whole-file plan [%u, %u)\n", s0, s1);
+
+    /* Legacy 16-sector (64 KiB) ring: caps fetch at ZOTA_FETCH_MAX_SECTORS = 8. */
+    zota_ring_reset(&r, TOTAL, 16);
+    CHECK(zota_ring_plan(&r, 0, false, &s0, &s1) && s0 == 0 && s1 == 8,
+          "16-slot initial fetch capped at 8 [%u, %u)\n", s0, s1);
+}
+
 int main(void)
 {
     header();
     qni();
     wake();
+    find_header();
+    content_range();
+    zcl_frames();
+    ring();
     if (failures) {
         printf("\n%d failure(s)\n", failures);
         return 1;

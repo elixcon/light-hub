@@ -53,6 +53,11 @@
 		if (!(await confirm("Restart through the updater so it can make room for Zigbee device firmware? The lights do not respond for about a minute.", { confirmLabel: "Restart" }))) return;
 		runUpdater();
 	}
+	async function reclaimRoom() {
+		const kbReclaim = s?.ota?.layout_reclaim_kb ?? 480;
+		if (!(await confirm(`Restart through the updater to shrink the Zigbee OTA cache to 32 KB and give ${kbReclaim} KB back to coordinator firmware? Nothing stored is lost; the lights do not respond for about a minute.`, { confirmLabel: "Restart" }))) return;
+		runUpdater();
+	}
 
 	$effect(() => {
 		api<Settings>("/api/settings").then((cfg) => {
@@ -375,11 +380,11 @@
 <Card.Root class="mt-4">
 	<Card.Header>
 		<Card.Title>Zigbee device firmware</Card.Title>
-		<Card.Description>Lamps, plugs and remotes get their firmware from the Zigbee2MQTT collection: open a device and check for updates. Its page downloads the image and hands it to the coordinator, which sends it over Zigbee — that takes a quarter of an hour or more, and the device keeps working until it restarts at the end.</Card.Description>
+		<Card.Description>Lamps, plugs and remotes get their firmware from the Zigbee2MQTT collection: open a device and check for updates. The coordinator streams the image directly from the server through a 32 KB flash ring cache as the device downloads it over Zigbee — that takes a quarter of an hour or more, you can close this page once started, and the device keeps working until it restarts at the end.</Card.Description>
 	</Card.Header>
 	<Card.Content class="flex flex-col gap-3 text-sm">
 		{#if oldLayout}
-			<p>This coordinator has no room for device firmware yet. The updater makes it, by shortening the coordinator's own partition — nothing stored is lost.</p>
+			<p>This coordinator has no room for the Zigbee OTA cache yet. The updater makes 32 KB of room by adjusting the partition table — nothing stored is lost.</p>
 			<ol class="text-muted-foreground list-decimal space-y-1 pl-5 text-xs">
 				<li>Install this firmware as usual (done, if you are reading this).</li>
 				<li>Replace the updater with the elixcon_light_hub_updater.bin from the same build, under Firmware above.</li>
@@ -389,12 +394,14 @@
 		{:else if zo}
 			{#if zo.image}
 				<dl class="text-muted-foreground grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
-					<dt>Image</dt><dd class="text-foreground">{zo.image.header || "no description"} · {kb(zo.image.size)} of {kb(zo.room)}</dd>
+					<dt>Image</dt><dd class="text-foreground">{zo.image.header || "no description"} · {kb(zo.image.size)} ({zo.source === "push" ? "browser stream" : "URL stream"}, {kb(zo.buffered ?? 0)} of {kb(zo.ring ?? zo.room)} cached)</dd>
 					<dt>For</dt><dd class="text-foreground">manufacturer {hex4(zo.image.manufacturer_code)}, image {hex4(zo.image.image_type)}, version {versionText(zo.image.file_version)}</dd>
 					<dt>Given to</dt><dd class="text-foreground">{zo.target ? nameOf(zo.target) : "no device — offered to nobody"}</dd>
 				</dl>
+			{:else if zo.state === "fetching"}
+				<p class="text-muted-foreground">Fetching firmware header and opening sectors from server…</p>
 			{:else}
-				<p class="text-muted-foreground">No image stored.{zo.error ? ` The last one was not kept: ${zo.error}.` : ""}</p>
+				<p class="text-muted-foreground">No active firmware stream.{zo.error ? ` Last error: ${zo.error}.` : ""}</p>
 			{/if}
 			{#if targetProgress}
 				{#if targetProgress.fraction === null}
@@ -410,9 +417,15 @@
 			<div class="flex flex-wrap gap-2">
 				<Button variant="outline" size="sm" disabled={!s?.zigbee.network_up} onclick={askEveryone}>Ask all devices to check</Button>
 				{#if zo.target}<Button variant="ghost" size="sm" onclick={cancelTarget}>Offer it to nobody</Button>{/if}
-				{#if zo.image}<Button variant="ghost" size="sm" disabled={zbota.busy || zo.state === "serving"} onclick={removeImage}>Remove image</Button>{/if}
+				{#if zo.image || zo.state === "fetching"}<Button variant="ghost" size="sm" disabled={zbota.busy} onclick={removeImage}>Clear stream</Button>{/if}
 			</div>
 			<p class="text-muted-foreground text-xs">Asking every device makes each one that listens say what firmware it runs, so its page can check for updates. Nothing is installed by asking.</p>
+			{#if (s?.ota?.layout_reclaim_kb ?? 0) > 0}
+				<div class="flex flex-col gap-2 border-t pt-3">
+					<p class="text-muted-foreground text-xs">This board still uses the older {kb(zo.room)} Zigbee OTA partition. Streaming only needs 32 KB; replace the updater with the latest elixcon_light_hub_updater.bin above and restart through it to give {s?.ota?.layout_reclaim_kb} KB back to coordinator firmware without losing any settings.</p>
+					<div><Button variant="outline" size="sm" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={reclaimRoom}>Restart through the updater</Button></div>
+				</div>
+			{/if}
 		{/if}
 	</Card.Content>
 </Card.Root>

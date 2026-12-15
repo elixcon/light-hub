@@ -2,7 +2,7 @@
 # One application partition and a small updater, instead of two equal slots.
 #
 # Two equal slots on 4 MB would cap the coordinator at 1.94 MiB; `app` has
-# 2.37 MiB. The price: a running app cannot overwrite itself, so an update
+# 2.84 MiB. The price: a running app cannot overwrite itself, so an update
 # restarts into `updater` (the factory app), which writes `app` and restarts
 # into it - and an image that never confirms is rolled back to the updater, not
 # to the firmware it replaced. The box stays reachable and takes another upload,
@@ -18,22 +18,23 @@
 # table with the updater row removed (components/partition_layout); that copy
 # must still put `app` at 0x120000.
 #
-# `zb_ota` holds one firmware image for a Zigbee device, which the Zigbee stack
-# serves by pointer from a flash mapping (main/zb_ota.c). It takes the end of
-# what the previous table gave `app` (up to 0x400000); a box on that table gets
-# it without a cable: its updater recognises the table as this one with `app`
-# shorter and rewrites 0x8000 once (updater/main/convert.c, cv_relayout_check).
+# `zb_ota` is a 32 KiB (8 x 4 KiB sector) flash ring buffer for streaming
+# Zigbee device firmware (main/zb_ota.c). The coordinator pulls images on
+# demand via HTTP/HTTPS Range requests (or browser-fed chunks for local files)
+# and serves blocks to the Zigbee device from the ring, so images of any size
+# fit. A box on either older layout (no `zb_ota`, or the earlier 512 KiB
+# `zb_ota`) moves to this table without a cable: its updater recognises both
+# and rewrites 0x8000 once (updater/main/convert.c, cv_relayout_check).
 #
 # Its type is 0x40, application-defined, and deliberately not `data`: converting
 # an ESPHome device erases every data partition of this table first, and one at
-# 0x380000 lies in ESPHome's second app slot, where the updater is running. Its
-# content does not need erasing anyway - it is only believed when the length and
-# CRC stored in NVS match it.
+# 0x3F8000 lies in ESPHome's NVS/SPIFFS tail. Its content does not need erasing
+# anyway - sector slots are tracked in RAM per active stream.
 nvs,        data, nvs,      0x9000,   0x9000,
 phy_init,   data, phy,      0x12000,  0x1000,
 otadata,    data, ota,      0x13000,  0x2000,
 nvs_matter, data, nvs,      0x15000,  0xA000,
 zb_fct,     data, fat,      0x1F000,  1K,
 updater,    app,  factory,  0x20000,  0x100000,
-app,        app,  ota_0,    0x120000, 0x260000,
-zb_ota,     0x40, 0x00,     0x380000, 0x80000,
+app,        app,  ota_0,    0x120000, 0x2D8000,
+zb_ota,     0x40, 0x00,     0x3F8000, 0x8000,

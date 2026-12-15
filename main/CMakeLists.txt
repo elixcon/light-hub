@@ -25,6 +25,7 @@ idf_component_register(
         "button_db.c"
         "light_db.c"
         "mlight_db.c"
+        "mremote_db.c"
         "mexp_db.c"
         "local_lights.c"
         "lighting.c"
@@ -38,9 +39,13 @@ idf_component_register(
         "zb_ota_file.c"
         "zb_ota.c"
         "matter_bridge.cpp"
+        "matter_ble.cpp"
+        "matter_srp.cpp"
+        "matter_switch.c"
         "matter_fabric.cpp"
         "matter_commission.cpp"
         "matter_ctl.cpp"
+        "thread_mgr.c"
         "radio_ed.c"
         "radio_coex.c"
         "icmp_limit.c"
@@ -62,6 +67,30 @@ foreach(zbc_sym esp_ieee802154_energy_detect esp_ieee802154_energy_detect_done
 endforeach()
 
 zbc_wrap_radio_coex(radio_coex.c)
+
+# When the native single-chip Radio Multiplexer is enabled, force-include
+# esp_ieee802154_ot_remap.h on ESP-IDF's esp_openthread_radio.c so OpenThread
+# routes its 802.15.4 calls to MULTIPAN_0 while esp-zigbee-lib keeps the
+# default symbols (routed to MULTIPAN_1) without binary patching.
+if(CONFIG_IEEE802154_RADIO_MUX)
+    idf_component_get_property(zbc_ot_dir openthread COMPONENT_DIR)
+    idf_component_get_property(zbc_ot_lib openthread COMPONENT_LIB)
+    idf_component_get_property(zbc_i154_dir ieee802154 COMPONENT_DIR)
+    set_source_files_properties(
+        "${zbc_ot_dir}/src/port/esp_openthread_radio.c"
+        TARGET_DIRECTORY ${zbc_ot_lib}
+        PROPERTIES COMPILE_OPTIONS
+        "-include;${zbc_i154_dir}/include/esp_ieee802154_ot_remap.h")
+endif()
+
+# Local OpenThread SRP Server resolution hook for Matter-over-Thread nodes
+# (matter_srp.cpp): intercepts chip::Dnssd::ChipDnssdResolve before Wi-Fi mDNS.
+if(CONFIG_ZBC_THREAD)
+    set(zbc_dnssd_resolve_sym "_ZN4chip5Dnssd16ChipDnssdResolveEPNS0_12DnssdServiceENS_4Inet11InterfaceIdEPFvPvS2_RKNS_4SpanINS3_9IPAddressEEENS_9ChipErrorEES5_")
+    target_link_libraries(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=${zbc_dnssd_resolve_sym}"
+        "-Wl,--undefined=__wrap_${zbc_dnssd_resolve_sym}")
+endif()
 
 # lwIP's ICMP errors - "port unreachable" for every datagram nobody listens for -
 # go out at a bounded rate (icmp_limit.c), so a flood cannot fill the Wi-Fi

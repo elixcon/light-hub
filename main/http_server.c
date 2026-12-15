@@ -16,6 +16,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "lwip/sockets.h"
+#include "mbedtls/base64.h"
 #include "nvs.h"
 
 #include "al_db.h"
@@ -37,11 +38,17 @@
 #include "local_lights.h"
 #include "matter_bridge.h"
 #include "matter_ctl.h"
+#include "matter_switch.h"
 #include "mexp_db.h"
 #include "mlight_db.h"
+#include "mremote_db.h"
 #include "ota.h"
 #include "settings.h"
 #include "state_rev.h"
+#include "thread_mgr.h"
+#if CONFIG_IEEE802154_RADIO_MUX
+#include "esp_ieee802154_mux.h"
+#endif
 #include "ntc.h"
 #include "sun.h"
 #include "tz.h"
@@ -328,6 +335,40 @@ static void stream_heap(json_stream_t *js, bool tables_too)
     json_stream_raw(js, "}");
 }
 
+static cJSON *thread_json(void)
+{
+    thread_status_t ts;
+    thread_mgr_get_status(&ts);
+    static const char *const ROLES[] = { "disabled", "detached", "child", "router", "leader" };
+    cJSON *t = cJSON_CreateObject();
+    cJSON_AddBoolToObject(t, "running", ts.running);
+    cJSON_AddStringToObject(t, "role", ts.role < 5 ? ROLES[ts.role] : "unknown");
+    cJSON_AddNumberToObject(t, "channel", ts.channel);
+    char pan[8];
+    snprintf(pan, sizeof(pan), "0x%04x", ts.pan_id);
+    cJSON_AddStringToObject(t, "pan_id", ts.running ? pan : "");
+    cJSON_AddStringToObject(t, "network_name", ts.network_name);
+    cJSON_AddNumberToObject(t, "child_count", ts.child_count);
+    cJSON_AddNumberToObject(t, "srp_hosts", ts.srp_hosts);
+#if CONFIG_IEEE802154_RADIO_MUX
+    esp_ieee802154_mux_stats_t ms;
+    esp_ieee802154_mux_get_stats(&ms);
+    cJSON *m = cJSON_AddObjectToObject(t, "radio_mux");
+    cJSON_AddNumberToObject(m, "locked_channel", ms.locked_channel);
+    cJSON_AddNumberToObject(m, "hw_channel", ms.hw_channel);
+    cJSON_AddBoolToObject(m, "survey_active", ms.survey_active);
+    cJSON_AddNumberToObject(m, "rx_thread", ms.rx_routed[ESP_IEEE802154_MUX_OT]);
+    cJSON_AddNumberToObject(m, "rx_zigbee", ms.rx_routed[ESP_IEEE802154_MUX_ZB]);
+    cJSON_AddNumberToObject(m, "rx_shared", ms.rx_shared);
+    cJSON_AddNumberToObject(m, "tx_ok_thread", ms.tx_ok[ESP_IEEE802154_MUX_OT]);
+    cJSON_AddNumberToObject(m, "tx_ok_zigbee", ms.tx_ok[ESP_IEEE802154_MUX_ZB]);
+    cJSON_AddNumberToObject(m, "tx_fail_thread", ms.tx_fail[ESP_IEEE802154_MUX_OT]);
+    cJSON_AddNumberToObject(m, "tx_fail_zigbee", ms.tx_fail[ESP_IEEE802154_MUX_ZB]);
+    cJSON_AddNumberToObject(m, "tx_queued", ms.tx_queued[ESP_IEEE802154_MUX_OT] + ms.tx_queued[ESP_IEEE802154_MUX_ZB]);
+#endif
+    return t;
+}
+
 /* `heap_tables`: see stream_heap. */
 static void stream_status(json_stream_t *js, bool heap_tables)
 {
@@ -339,6 +380,9 @@ static void stream_status(json_stream_t *js, bool heap_tables)
     json_stream_member(js, &first, "wifi", wifi_json());
     json_stream_key(js, &first, "zigbee");
     stream_zigbee(js);
+#if CONFIG_ZBC_THREAD
+    json_stream_member(js, &first, "thread", thread_json());
+#endif
     json_stream_member(js, &first, "thermal", thermal_json());
     json_stream_member(js, &first, "wired", wired_json());
 #if CONFIG_ZBC_WLED
@@ -348,8 +392,15 @@ static void stream_status(json_stream_t *js, bool heap_tables)
     stream_firmware_status(js, &first);
     cJSON *ota = ota_json();
     /* "old" until the updater has rewritten the partition table with room for
-     * Zigbee device firmware - see partitions.csv. */
+     * Zigbee device firmware - see partitions.csv. Boards still on the legacy
+     * 512 KiB `zb_ota` table work as-is and report `layout_reclaim_kb` > 0 so
+     * the UI can offer an optional updater run to reclaim 480 KiB for `app`. */
     cJSON_AddStringToObject(ota, "layout", zb_ota_has_partition() ? "current" : "old");
+    const uint32_t zb_ota_sz = zb_ota_partition_size();
+    if (zb_ota_sz > ZB_OTA_TARGET_PART_SIZE) {
+        cJSON_AddNumberToObject(ota, "layout_reclaim_kb",
+                                (double)((zb_ota_sz - ZB_OTA_TARGET_PART_SIZE) / 1024u));
+    }
     json_stream_member(js, &first, "ota", ota);
     json_stream_key(js, &first, "heap");
     stream_heap(js, heap_tables);
@@ -651,6 +702,60 @@ static void stream_device(json_stream_t *js, bool *first, const zbc_device_t *de
     json_stream_raw(js, "]}");
 }
 
+static cJSON *mremote_to_json(const zbc_mremote_t *rem, int64_t now)
+{
+    cJSON *d = cJSON_CreateObject();
+    uint8_t raw_ieee[ZBC_IEEE_LEN];
+    char    ieee[19];
+    zbc_mremote_ieee(rem->id, raw_ieee);
+    zbc_ieee_to_str(raw_ieee, ieee);
+    cJSON_AddStringToObject(d, "ieee", ieee);
+    cJSON_AddNullToObject(d, "short_addr");
+    cJSON_AddStringToObject(d, "name", rem->name);
+    cJSON_AddStringToObject(d, "manufacturer", rem->vendor);
+    cJSON_AddStringToObject(d, "model", rem->product);
+    cJSON_AddStringToObject(d, "source", "matter");
+    char node[19];
+    snprintf(node, sizeof(node), "%016llX", (unsigned long long)rem->node_id);
+    cJSON_AddNumberToObject(d, "id", rem->id);
+    cJSON_AddStringToObject(d, "node_id", node);
+    cJSON_AddNumberToObject(d, "vendor_id", rem->vendor_id);
+    cJSON_AddNumberToObject(d, "product_id", rem->product_id);
+    cJSON_AddBoolToObject(d, "icd", (rem->flags & ZBC_MREMOTE_FLAG_ICD) != 0);
+    cJSON_AddBoolToObject(d, "needs_pairing", mctl_running() && !mctl_has_fabric());
+
+    int64_t    last_seen = 0;
+    const bool online    = mctl_remote_online(rem->id, &last_seen);
+    cJSON_AddBoolToObject(d, "online", online);
+    cJSON_AddNumberToObject(d, "last_seen_s_ago",
+                            last_seen ? (double)((now - last_seen) / 1000000) : -1);
+    cJSON_AddNullToObject(d, "lqa");
+    cJSON_AddNullToObject(d, "rssi");
+    cJSON_AddNullToObject(d, "child");
+    cJSON_AddNullToObject(d, "parent");
+    cJSON_AddNullToObject(d, "ota");
+
+    cJSON *eps = cJSON_AddArrayToObject(d, "endpoints");
+    for (uint8_t i = 0; i < rem->ep_count; i++) {
+        const zbc_mswitch_ep_t *src = &rem->eps[i];
+        cJSON *ep = cJSON_CreateObject();
+        cJSON_AddNumberToObject(ep, "ep", src->ep);
+        cJSON_AddNumberToObject(ep, "device_id", 0x000F);
+        cJSON *feat = cJSON_AddArrayToObject(ep, "features");
+        cJSON_AddItemToArray(feat, cJSON_CreateString("switch"));
+        if (matter_switch_is_scroll(src->feature_map, src->multi_press_max)) {
+            cJSON_AddItemToArray(feat, cJSON_CreateString("scroll"));
+        }
+        if (src->label[0]) {
+            cJSON_AddStringToObject(ep, "switch_label", src->label);
+        }
+        cJSON_AddNumberToObject(ep, "switch_multi_press_max", src->multi_press_max);
+        cJSON_AddNumberToObject(ep, "switch_feature_map", src->feature_map);
+        cJSON_AddItemToArray(eps, ep);
+    }
+    return d;
+}
+
 /* The device list, one device's JSON at a time. Only the addresses are taken up
  * front; each row is copied as it is written, and one removed in between is
  * left out. Wired lights follow, built by lighting_get_device, so everything in
@@ -688,6 +793,15 @@ static void stream_devices(json_stream_t *js)
         if (lighting_get_device(ieee, &dev)) {
             stream_device(js, &first, &dev, now);
         }
+    }
+    /* And paired Matter remotes (e.g. IKEA BILRESA over Thread). */
+    zbc_mremote_t *rems = calloc(CONFIG_ZBC_MAX_MATTER_REMOTES, sizeof(zbc_mremote_t));
+    if (rems) {
+        const size_t nr = mremote_db_snapshot(rems, CONFIG_ZBC_MAX_MATTER_REMOTES);
+        for (size_t i = 0; i < nr; i++) {
+            json_stream_element(js, &first, mremote_to_json(&rems[i], now));
+        }
+        free(rems);
     }
     json_stream_raw(js, "]");
 }
@@ -902,7 +1016,7 @@ static esp_err_t device_matter_post(httpd_req_t *req, const uint8_t ieee[ZBC_IEE
     if (!valid) {
         return send_error(req, "400 Bad Request", "expose must be true or false");
     }
-    if (zbc_light_id_from_ieee(ieee) || zbc_mlight_id_from_ieee(ieee)) {
+    if (zbc_light_id_from_ieee(ieee) || zbc_mlight_id_from_ieee(ieee) || zbc_mremote_id_from_ieee(ieee)) {
         return send_error(req, "409 Conflict", "only a Zigbee device can be shown in Matter on its own");
     }
     zbc_device_t dev;
@@ -945,11 +1059,13 @@ static esp_err_t device_patch(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN]
         cJSON_Delete(json);
         return send_error(req, "400 Bad Request", "name is required");
     }
-    const uint16_t light_id  = zbc_light_id_from_ieee(ieee);
-    const uint16_t mlight_id = zbc_mlight_id_from_ieee(ieee);
-    esp_err_t      err       = light_id    ? light_db_rename(light_id, name)
-                               : mlight_id ? mlight_db_rename(mlight_id, name)
-                                           : device_db_rename(ieee, name);
+    const uint16_t light_id   = zbc_light_id_from_ieee(ieee);
+    const uint16_t mlight_id  = zbc_mlight_id_from_ieee(ieee);
+    const uint16_t mremote_id = zbc_mremote_id_from_ieee(ieee);
+    esp_err_t      err        = light_id     ? light_db_rename(light_id, name)
+                                : mlight_id  ? mlight_db_rename(mlight_id, name)
+                                : mremote_id ? mremote_db_rename(mremote_id, name)
+                                             : device_db_rename(ieee, name);
     cJSON_Delete(json);
 
     if (err == ESP_ERR_NOT_FOUND) {
@@ -978,6 +1094,23 @@ static esp_err_t mlight_delete(uint16_t id)
     if (err != ESP_OK) {
         return err;
     }
+    if (mlight_db_node_rows(row.node_id) == 0 && mremote_db_find_by_node(row.node_id) == 0) {
+        mctl_remove_node(row.node_id, row.lamp_fabric);
+    }
+    mctl_reload();
+    return ESP_OK;
+}
+
+static esp_err_t mremote_delete(uint16_t id)
+{
+    zbc_mremote_t row;
+    if (!mremote_db_get(id, &row)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    esp_err_t err = mremote_db_remove(id);
+    if (err != ESP_OK) {
+        return err;
+    }
     if (mlight_db_node_rows(row.node_id) == 0) {
         mctl_remove_node(row.node_id, row.lamp_fabric);
     }
@@ -988,11 +1121,13 @@ static esp_err_t mlight_delete(uint16_t id)
 static esp_err_t device_delete(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN])
 {
     /* A wired light has no network to leave; removing it hands its pin back. */
-    const uint16_t light_id  = zbc_light_id_from_ieee(ieee);
-    const uint16_t mlight_id = zbc_mlight_id_from_ieee(ieee);
-    esp_err_t      err       = light_id    ? light_db_remove(light_id)
-                               : mlight_id ? mlight_delete(mlight_id)
-                                           : zb_remove_device(ieee);
+    const uint16_t light_id   = zbc_light_id_from_ieee(ieee);
+    const uint16_t mlight_id  = zbc_mlight_id_from_ieee(ieee);
+    const uint16_t mremote_id = zbc_mremote_id_from_ieee(ieee);
+    esp_err_t      err        = light_id     ? light_db_remove(light_id)
+                                : mlight_id  ? mlight_delete(mlight_id)
+                                : mremote_id ? mremote_delete(mremote_id)
+                                             : zb_remove_device(ieee);
     if (err == ESP_ERR_NOT_FOUND) {
         return send_error(req, "404 Not Found", "unknown device");
     }
@@ -3541,6 +3676,7 @@ static esp_err_t factory_reset_post(httpd_req_t *req)
          * we can still talk to it, for a few seconds and no longer. */
         mctl_forget_all(4000);
         mlight_db_erase();
+        mremote_db_erase();
         /* A Zigbee-only reset keeps the controllers: they lose the groups with
          * the lamps, and gain the new ones as they are made. */
         matter_bridge_erase();
@@ -3757,6 +3893,8 @@ static cJSON *controller_json(void)
         snprintf(hex, sizeof(hex), "%016llX", (unsigned long long)n->node_id);
         cJSON_AddStringToObject(o, "node_id", hex);
         cJSON_AddNumberToObject(o, "lamps", n->lamps);
+        cJSON_AddNumberToObject(o, "remotes", n->remotes);
+        cJSON_AddBoolToObject(o, "is_icd", n->is_icd);
         cJSON_AddBoolToObject(o, "online", n->online);
         cJSON_AddBoolToObject(o, "subscribed", n->subscribed);
         cJSON_AddNumberToObject(o, "drops", n->drops);
@@ -3777,6 +3915,7 @@ static cJSON *controller_json(void)
     snprintf(hex, sizeof(hex), "%016llX", (unsigned long long)cs.pair_node_id);
     cJSON_AddStringToObject(p, "node_id", cs.pair_node_id ? hex : "");
     cJSON_AddNumberToObject(p, "lamps", cs.pair_lamps);
+    cJSON_AddNumberToObject(p, "remotes", cs.pair_remotes);
     cJSON_AddNumberToObject(p, "s_ago", cs.pair_ago_s);
     /* Where the heap went during the last pairing, step by step. */
     cJSON *hl = cJSON_AddObjectToObject(p, "heap_low");
@@ -3949,6 +4088,9 @@ static esp_err_t matter_get(httpd_req_t *req)
     }
     json_stream_raw(&js, "]");
     json_stream_member(&js, &first, "controller", controller_json());
+#if CONFIG_ZBC_THREAD
+    json_stream_member(&js, &first, "thread", thread_json());
+#endif
     json_stream_raw(&js, "}");
     return json_stream_end(&js);
 }
@@ -4024,9 +4166,13 @@ static esp_err_t matter_window_post(httpd_req_t *req)
 /* POST /api/matter/reset - forgets every controller, keeps everything else. */
 /* ------------------------------------------------ Zigbee device firmware */
 
-/* /api/zigbee/ota                 GET     the image, its target and the transfer
- * /api/zigbee/ota/image           POST    multipart upload of one OTA file
- *                                 DELETE  forget the image
+/* /api/zigbee/ota                 GET     the stream, its target and the transfer
+ * /api/zigbee/ota/url             POST    {"url": "...", "ieee"?: "...", ...}
+ *                                         streams firmware directly via HTTP Range
+ * /api/zigbee/ota/stream          POST    {"header_b64": "...", "ieee"?: "..."}
+ *                                         starts a browser-pushed local file stream
+ * /api/zigbee/ota/chunk?offset=N  POST    raw bytes pushed into the flash ring
+ * /api/zigbee/ota/image           DELETE  cancel the stream and forget the image
  * /api/zigbee/ota/notify          POST    {"ieee": "..."} names the device the
  *                                         image is for and asks it to ask; {}
  *                                         asks every listening device, and
@@ -4036,40 +4182,155 @@ static esp_err_t matter_window_post(httpd_req_t *req)
  *                                         what it runs; offers nothing, needs
  *                                         no image
  *
- * The browser fetches images from the Zigbee2MQTT index and strips their
- * wrappers; this end only takes a plain OTA file. See zb_ota.h. */
+ * See zb_ota.h for the 32 KiB flash ring buffer design. */
+static bool parse_ota_ieee_field(const cJSON *body, uint8_t ieee[ZBC_IEEE_LEN], bool *named,
+                                 const char **status_out, const char **err_out)
+{
+    *named = false;
+    const cJSON *j = cJSON_GetObjectItem(body, "ieee");
+    if (!j || cJSON_IsNull(j)) {
+        return true;
+    }
+    if (!cJSON_IsString(j)) {
+        *status_out = "400 Bad Request";
+        *err_out    = "ieee must be a device address or null";
+        return false;
+    }
+    if (!zbc_str_to_ieee(j->valuestring, ieee)) {
+        *status_out = "400 Bad Request";
+        *err_out    = "malformed device address";
+        return false;
+    }
+    if (zbc_light_id_from_ieee(ieee)) {
+        *status_out = "400 Bad Request";
+        *err_out    = "a wired light has no Zigbee firmware";
+        return false;
+    }
+    if (!device_db_get(ieee, NULL)) {
+        *status_out = "404 Not Found";
+        *err_out    = "unknown device";
+        return false;
+    }
+    *named = true;
+    return true;
+}
+
 static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
 {
-    if (req->method != HTTP_GET) {
+    char what[16];
+    const bool has_what = uri_segment(req->uri, 3, what, sizeof(what));
+    if (req->method != HTTP_GET && !(has_what && strcmp(what, "chunk") == 0)) {
         ESP_LOGI(TAG, "<- %s", req->uri);
     }
-    char what[16];
-    if (!uri_segment(req->uri, 3, what, sizeof(what))) {
+    if (!has_what) {
         if (req->method != HTTP_GET) {
             return send_error(req, "405 Method Not Allowed", "GET only");
         }
         return send_json(req, zb_ota_status_json(), "200 OK");
     }
 
-    if (strcmp(what, "image") == 0 && (req->method == HTTP_POST || req->method == HTTP_DELETE)) {
-        const char *why;
-        if (!zb_ota_begin_write(&why)) {
-            return send_error(req, "409 Conflict", why);
+    if (strcmp(what, "url") == 0 && req->method == HTTP_POST) {
+        cJSON *body = read_json_body(req);
+        if (!body) {
+            return ESP_OK;
         }
-        /* The stack reads the image through a mapping of the flash about to
-         * be erased; it lets go first. zb_ota_image refuses from begin_write
-         * on, so nothing re-attaches the old mapping in between. */
-        zb_ota_server_detach();
-        esp_err_t sent;
-        if (req->method == HTTP_POST) {
-            sent = zb_ota_handle_upload(req);
-        } else {
-            zb_ota_forget();
-            sent = send_ok(req, "200 OK");
+        const cJSON *u = cJSON_GetObjectItem(body, "url");
+        if (!cJSON_IsString(u) || u->valuestring[0] == '\0') {
+            cJSON_Delete(body);
+            return send_error(req, "400 Bad Request", "url is required");
         }
-        zb_ota_end_write();
-        zb_ota_server_attach();   /* ESP_ERR_INVALID_STATE: no network yet, network-up attaches */
-        return sent;
+        uint8_t     ieee[ZBC_IEEE_LEN];
+        bool        named = false;
+        const char *st    = NULL;
+        const char *why   = NULL;
+        if (!parse_ota_ieee_field(body, ieee, &named, &st, &why)) {
+            cJSON_Delete(body);
+            return send_error(req, st, why);
+        }
+        zb_ota_expect_t expect = { 0 };
+        const cJSON    *j;
+        j = cJSON_GetObjectItem(body, "manufacturer_code");
+        if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 65535.0) {
+            expect.has_manuf  = true;
+            expect.manuf_code = (uint16_t)j->valuedouble;
+        }
+        j = cJSON_GetObjectItem(body, "image_type");
+        if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 65535.0) {
+            expect.has_type   = true;
+            expect.image_type = (uint16_t)j->valuedouble;
+        }
+        j = cJSON_GetObjectItem(body, "file_version");
+        if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 4294967295.0) {
+            expect.has_version  = true;
+            expect.file_version = (uint32_t)j->valuedouble;
+        }
+        j = cJSON_GetObjectItem(body, "file_size");
+        if (cJSON_IsNumber(j) && j->valuedouble > 0.0 && j->valuedouble <= 4294967295.0) {
+            expect.has_file_size = true;
+            expect.file_size     = (uint32_t)j->valuedouble;
+        }
+        why = zb_ota_start_url(u->valuestring, named ? ieee : NULL, &expect);
+        cJSON_Delete(body);
+        if (why) {
+            const bool bad = strncmp(why, "url ", 4) == 0;
+            return send_error(req, bad ? "400 Bad Request" : "409 Conflict", why);
+        }
+        return send_json(req, zb_ota_status_json(), "202 Accepted");
+    }
+
+    if (strcmp(what, "stream") == 0 && req->method == HTTP_POST) {
+        cJSON *body = read_json_body(req);
+        if (!body) {
+            return ESP_OK;
+        }
+        const cJSON *h64 = cJSON_GetObjectItem(body, "header_b64");
+        if (!cJSON_IsString(h64) || h64->valuestring[0] == '\0') {
+            cJSON_Delete(body);
+            return send_error(req, "400 Bad Request", "header_b64 is required");
+        }
+        uint8_t     ieee[ZBC_IEEE_LEN];
+        bool        named = false;
+        const char *st    = NULL;
+        const char *why   = NULL;
+        if (!parse_ota_ieee_field(body, ieee, &named, &st, &why)) {
+            cJSON_Delete(body);
+            return send_error(req, st, why);
+        }
+        uint8_t hdr_bytes[ZBC_OTA_HDR_MAX];
+        size_t  hdr_len = 0;
+        const int dec = mbedtls_base64_decode(hdr_bytes, sizeof(hdr_bytes), &hdr_len,
+                                              (const unsigned char *)h64->valuestring, strlen(h64->valuestring));
+        cJSON_Delete(body);
+        if (dec != 0 || hdr_len < ZBC_OTA_HDR_MIN || hdr_len > ZBC_OTA_HDR_MAX) {
+            return send_error(req, "400 Bad Request", "header_b64 must decode to a 56-69 byte Zigbee OTA header");
+        }
+        why = zb_ota_start_push(hdr_bytes, hdr_len, named ? ieee : NULL, NULL);
+        if (why) {
+            const bool conflict = strstr(why, "partition") != NULL || strstr(why, "right now") != NULL;
+            return send_error(req, conflict ? "409 Conflict" : "400 Bad Request", why);
+        }
+        return send_json(req, zb_ota_status_json(), "200 OK");
+    }
+
+    if (strcmp(what, "chunk") == 0 && req->method == HTTP_POST) {
+        char query[64];
+        char off_str[16];
+        if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+            httpd_query_key_value(query, "offset", off_str, sizeof(off_str)) != ESP_OK ||
+            off_str[0] == '\0' || off_str[0] == '-') {
+            return send_error(req, "400 Bad Request", "offset query parameter is required");
+        }
+        char               *end = NULL;
+        const unsigned long off = strtoul(off_str, &end, 10);
+        if (!end || *end != '\0') {
+            return send_error(req, "400 Bad Request", "malformed offset");
+        }
+        return zb_ota_handle_chunk(req, (uint32_t)off);
+    }
+
+    if (strcmp(what, "image") == 0 && req->method == HTTP_DELETE) {
+        zb_ota_forget();
+        return send_ok(req, "200 OK");
     }
 
     const bool ask = strcmp(what, "ask") == 0;
@@ -4082,24 +4343,13 @@ static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
             if (!body) {
                 return ESP_OK;
             }
-            const cJSON *j = cJSON_GetObjectItem(body, "ieee");
-            if (cJSON_IsString(j)) {
-                named = zbc_str_to_ieee(j->valuestring, ieee);
-                if (!named) {
-                    cJSON_Delete(body);
-                    return send_error(req, "400 Bad Request", "malformed device address");
-                }
-            } else if (j && !cJSON_IsNull(j)) {
+            const char *st  = NULL;
+            const char *why = NULL;
+            if (!parse_ota_ieee_field(body, ieee, &named, &st, &why)) {
                 cJSON_Delete(body);
-                return send_error(req, "400 Bad Request", "ieee must be a device address or null");
+                return send_error(req, st, why);
             }
             cJSON_Delete(body);
-        }
-        if (named && zbc_light_id_from_ieee(ieee)) {
-            return send_error(req, "400 Bad Request", "a wired light has no Zigbee firmware");
-        }
-        if (named && !device_db_get(ieee, NULL)) {
-            return send_error(req, "404 Not Found", "unknown device");
         }
         if (ask) {
             if (!named) {
@@ -4117,13 +4367,11 @@ static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
             }
             return send_json(req, zb_ota_status_json(), "202 Accepted");
         }
-        const void *ptr;
-        uint32_t    len;
         /* Clearing the target needs no image; naming one, or asking every
          * device to come and ask, does - a broadcast with nothing to offer
          * only wakes the network for refusals. */
-        if ((named || notify) && !zb_ota_image(&ptr, &len)) {
-            return send_error(req, "409 Conflict", "no image is stored");
+        if ((named || notify) && !zb_ota_has_image()) {
+            return send_error(req, "409 Conflict", "no image is ready");
         }
         if (!notify) {
             zb_ota_set_target(named ? ieee : NULL);
@@ -4183,7 +4431,8 @@ static esp_err_t matter_post_dispatch(httpd_req_t *req)
     if (strcmp(a, "reset") == 0) {
         return matter_reset_post(req);
     }
-    if (strcmp(a, "lamps") == 0 && uri_segment(req->uri, 3, b, sizeof(b)) && strcmp(b, "pair") == 0) {
+    if (strcmp(a, "pair") == 0 ||
+        (strcmp(a, "lamps") == 0 && uri_segment(req->uri, 3, b, sizeof(b)) && strcmp(b, "pair") == 0)) {
         return matter_pair_post(req);
     }
     if (strcmp(a, "nodes") == 0 && uri_segment(req->uri, 3, b, sizeof(b)) &&

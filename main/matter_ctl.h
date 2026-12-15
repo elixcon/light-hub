@@ -71,6 +71,9 @@ typedef struct {
     int64_t last_seen_us;     /* the last report or keep-alive, 0 never */
 } mctl_state_t;
 bool      mctl_get(uint16_t id, mctl_state_t *out);
+/* Subscription liveness for a Matter remote (mremote_db id). Returns true if
+ * online; sets *last_seen_us when non-NULL (0 if never heard since boot). */
+bool      mctl_remote_online(uint16_t id, int64_t *last_seen_us);
 
 /* Whether this box has a fabric of its own at all: without one, every stored lamp
  * needs pairing again (a Matter reset erased it). */
@@ -118,6 +121,8 @@ typedef enum {
 typedef struct {
     uint64_t node_id;
     uint8_t  lamps;           /* rows in mlight_db */
+    uint8_t  remotes;         /* 1 when node has a row in mremote_db */
+    bool     is_icd;          /* ICDManagement cluster advertised */
     bool     online;
     bool     subscribed;      /* a subscription exists, up or retrying */
     uint32_t drops;           /* times the subscription went down since boot */
@@ -138,11 +143,12 @@ typedef struct {
     char     pair_error[96];  /* why the last one failed, "" otherwise */
     uint64_t pair_node_id;
     uint8_t  pair_lamps;      /* lamps the last successful pairing added */
+    uint8_t  pair_remotes;    /* remotes the last successful pairing added */
     uint32_t pair_ago_s;      /* since the last pairing started */
     /* The boot-wide lowest free heap as each step of the last pairing ended,
      * by step (MCTL_PAIR_STEPS, the order of `pair_step` names; 0 not reached).
      * It only ever falls, so the step it falls in is the one that cost it. */
-#define MCTL_PAIR_STEPS 12
+#define MCTL_PAIR_STEPS 14
     uint32_t pair_heap_low[MCTL_PAIR_STEPS];
     const char *pair_step_names[MCTL_PAIR_STEPS];
     uint8_t  nodes;

@@ -66,6 +66,17 @@ static void test_types(void)
     EXPECT(mctl_disc_is_lamp(&e), "a light with On/Off is not a lamp");
     e.light = false;
     EXPECT(!mctl_disc_is_lamp(&e), "On/Off on a non-light endpoint became a lamp");
+
+    /* Generic Switch (0x000F) detection. */
+    EXPECT(mctl_disc_switch_type(0x000F), "0x000F is a Generic Switch");
+    EXPECT(!mctl_disc_switch_type(0x0100), "0x0100 is not a Generic Switch");
+    mctl_disc_ep_t sw;
+    memset(&sw, 0, sizeof(sw));
+    sw.ep = 1;
+    sw.sw = true;
+    EXPECT(!mctl_disc_is_switch(&sw), "Generic Switch without Switch cluster is ignored");
+    sw.has_switch = true;
+    EXPECT(mctl_disc_is_switch(&sw), "Generic Switch with Switch cluster is accepted");
 }
 
 static void test_features(void)
@@ -166,6 +177,18 @@ static void test_names(void)
     char tiny[3];
     mctl_disc_name(&u, &hub, 1, tiny, sizeof(tiny));
     EXPECT(strcmp(tiny, "K") == 0, "cut inside a character: \"%s\" (%zu bytes)", tiny, strlen(tiny));
+
+    /* Remote names. */
+    mctl_disc_node_t rem;
+    memset(&rem, 0, sizeof(rem));
+    mctl_disc_remote_name(&rem, name, sizeof(name));
+    EXPECT(strcmp(name, "Matter remote") == 0, "nameless remote: \"%s\"", name);
+    strcpy(rem.product, "BILRESA dual button");
+    mctl_disc_remote_name(&rem, name, sizeof(name));
+    EXPECT(strcmp(name, "BILRESA dual button") == 0, "product remote: \"%s\"", name);
+    strcpy(rem.label, "Bedside");
+    mctl_disc_remote_name(&rem, name, sizeof(name));
+    EXPECT(strcmp(name, "Bedside") == 0, "labelled remote: \"%s\"", name);
 }
 
 int main(void)

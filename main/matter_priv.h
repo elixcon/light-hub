@@ -46,20 +46,26 @@ chip::NodeId      fabric_new_node_id();
 
 /* The pairing's progress, copied out for mctl_get_status. Any task. */
 void commission_status(mctl_status_t * out);
-/* Starts a pairing from a parsed code. Any task; the work happens elsewhere. */
-esp_err_t commission_start(uint32_t pin, bool short_disc, uint16_t disc);
+/* Starts a pairing from a parsed code. Any task; the work happens elsewhere.
+ * DNS-SD is always browsed first; `try_ble` enables BLE fallback if nothing
+ * answers on the network, and `qr_ble_hint` shortens the initial DNS-SD browse
+ * when a QR code explicitly indicated BLE-only commissioning. */
+esp_err_t commission_start(uint32_t pin, bool short_disc, uint16_t disc, bool try_ble, bool qr_ble_hint);
 bool      commission_busy();
 
 /* Reads a device's endpoints over an established session and puts what it finds
- * into mlight_db, keeping the names of rows it already has. `done` gets the number
- * of lamps found, or an error. One at a time: CHIP_ERROR_BUSY otherwise. */
-typedef void (*discover_done_fn)(chip::NodeId node, CHIP_ERROR err, int lamps);
+ * into mlight_db and/or mremote_db, keeping the names of rows it already has.
+ * `done` gets the number of lamps and remotes found, or an error. One at a time:
+ * CHIP_ERROR_BUSY otherwise. */
+typedef void (*discover_done_fn)(chip::NodeId node, CHIP_ERROR err, int lamps, int remotes);
 CHIP_ERROR discover_start(chip::NodeId node, uint8_t lamp_fabric, const chip::SessionHandle & session,
                           discover_done_fn done);
 
 /* --------------------------------------------------------- matter_ctl.cpp */
 
-/* Re-reads mlight_db: lamps and devices come and go to match. */
+/* Re-reads mlight_db and mremote_db: lamps, remotes and devices come and go to match. */
 void ctl_reload_now();
+/* Marks a Matter node as reachable over the local Thread SRP network (CHIP task). */
+void note_thread_node(chip::NodeId node);
 
 } // namespace mctl

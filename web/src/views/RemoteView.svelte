@@ -56,16 +56,17 @@
 		refresh();
 	}
 
-	const setup = $state({ open: false, keys: [] as KnownKey[], chosen: [] as number[], group: 0, busy: false });
+	const keyId = (k: KnownKey) => `${k.ep ?? 0}:${k.key}`;
+	const setup = $state({ open: false, keys: [] as KnownKey[], chosen: [] as string[], group: 0, busy: false });
 	const describe = (k: KnownKey) => {
 		const rules = rulesFor(k, setup.group);
-		return gesturesFor(k.key, known).filter(([g]) => rules[g].length)
+		return gesturesFor(k.key, known, undefined, k.ep).filter(([g]) => rules[g].length)
 			.map(([g, label]) => `${label}: ${ruleText(rules[g][0], data.groups, data.devices)}`).join(" · ");
 	};
 	function openSetup() {
 		if (!c) return;
 		setup.keys = missingKeys(c);
-		setup.chosen = setup.keys.map((k) => k.key);
+		setup.chosen = setup.keys.map(keyId);
 		setup.group = data.groups[0]?.id ?? 0;
 		setup.open = true;
 	}
@@ -73,7 +74,7 @@
 		if (!c || !setup.group) return;
 		setup.busy = true;
 		try {
-			const n = await addKnownButtons(c.ieee, c.ep, setup.keys.filter((k) => setup.chosen.includes(k.key)), setup.group);
+			const n = await addKnownButtons(c.ieee, c.ep, setup.keys.filter((k) => setup.chosen.includes(keyId(k))), setup.group);
 			toast(`${plural(n, "button")} set up`);
 			setup.open = false;
 		} catch (err: any) {
@@ -145,7 +146,7 @@
 				{#if link}<div>{link}</div>{/if}
 				<div>{heard !== null ? `Last press heard ${ago(heard)}` : "No press heard since the coordinator started"}</div>
 			</div>
-			{#if c.device}
+			{#if c.device && c.device.source !== "matter"}
 				<MatterExposeRow ieee={c.ieee} eps={buttonEps} on={inMatter}
 					help={c.buttons.length
 						? "Your controllers get it as one remote, with each button set up here inside it, to run automations on a single, a double and a long press. A single press then waits 300 ms to tell it from a double, for this remote's own buttons here too."
@@ -226,11 +227,12 @@
 					</select>
 				</div>
 				<div class="flex flex-col gap-3 text-sm">
-					{#each setup.keys as k (k.key)}
+					{#each setup.keys as k (keyId(k))}
+						{@const kid = keyId(k)}
 						<label class="flex items-start gap-2">
-							<input type="checkbox" class="accent-primary mt-1" checked={setup.chosen.includes(k.key)}
+							<input type="checkbox" class="accent-primary mt-1" checked={setup.chosen.includes(kid)}
 								onchange={(e) => (setup.chosen = e.currentTarget.checked
-									? [...setup.chosen, k.key] : setup.chosen.filter((x) => x !== k.key))} />
+									? [...setup.chosen, kid] : setup.chosen.filter((x) => x !== kid))} />
 							<span><span class="font-medium">{k.label}</span><br /><span class="text-muted-foreground">{describe(k)}</span></span>
 						</label>
 					{/each}

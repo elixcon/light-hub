@@ -82,7 +82,7 @@
 				<p class="text-muted-foreground text-xs">{remote.text}</p>
 				{#if !remote.done}
 					<div class="flex flex-wrap gap-2">
-						{#if status?.state !== "serving"}<Button variant="outline" size="sm" onclick={() => askAgain(device)}>Ask again</Button>{/if}
+						{#if status?.state !== "serving" && status?.state !== "fetching"}<Button variant="outline" size="sm" onclick={() => askAgain(device)}>Ask again</Button>{/if}
 						<Button variant="ghost" size="sm" onclick={cancelTarget}>Cancel</Button>
 					</div>
 				{/if}
@@ -103,15 +103,12 @@
 						{versionText(check.entry.fileVersion)} is available ({kb(check.entry.fileSize)}).
 						{#if check.entry.releaseNotes?.startsWith("http")}<a class="text-primary underline" href={check.entry.releaseNotes} target="_blank" rel="noreferrer">Release notes</a>{:else if check.entry.releaseNotes}<span class="text-muted-foreground">{check.entry.releaseNotes}</span>{/if}
 					</p>
-					{#if !check.fits}
-						<p class="text-muted-foreground text-xs">It is larger than the {kb(status?.room ?? 0)} the coordinator can hold.</p>
-					{/if}
 				{:else if check?.kind === "current"}
 					<p class="text-muted-foreground text-xs">No newer firmware in the Zigbee2MQTT index.</p>
 				{/if}
 				{#if checkError}<p class="text-destructive text-xs">{checkError}</p>{/if}
 				<div class="flex flex-wrap gap-2">
-					{#if check?.kind === "available" && check.fits}
+					{#if check?.kind === "available"}
 						{@const entry = check.entry}
 						<!-- The entry is read before the check is cleared: a {@const} is derived from
 						     `check` and is recomputed on read, so read afterwards it throws and the

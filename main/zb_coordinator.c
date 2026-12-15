@@ -27,14 +27,37 @@
 #include "remote.h"
 #include "settings.h"
 #include "state_rev.h"
+#include "thread_mgr.h"
 #include "wifi_manager.h"
 #include "zb_coordinator.h"
 #include "zb_ota.h"
 #include "radio_ed.h"
 #include "radio_coex.h"
 #include "heap_watch.h"
+#if CONFIG_IEEE802154_RADIO_MUX
+#include "esp_ieee802154_mux.h"
+#endif
 
 static const char *TAG = "zigbee";
+
+static inline void mux_lock_channel(uint8_t ch)
+{
+#if CONFIG_IEEE802154_RADIO_MUX
+    esp_ieee802154_mux_lock_channel(ch);
+#else
+    (void)ch;
+#endif
+}
+
+static inline void mux_set_survey_mode(bool active, uint8_t home_ch)
+{
+#if CONFIG_IEEE802154_RADIO_MUX
+    esp_ieee802154_mux_set_survey_mode(active, home_ch);
+#else
+    (void)active;
+    (void)home_ch;
+#endif
+}
 
 /* esp_err_to_name() for what a command returns, which may be our own
  * ZB_ERR_UNREACHABLE - a code ESP-IDF has no name for. */
@@ -213,9 +236,6 @@ static struct {
 } s_no_off_effect[CONFIG_ZBC_MAX_DEVICES];
 
 static bool     s_stack_started;
-/* The image zb_ota.c holds, as the stack's OTA server knows it. Touched only
- * with the stack lock held - in the Zigbee task or through zb_ota_server_*. */
-static ezb_zcl_ota_file_handle_t s_ota_file;
 static bool     s_network_up;
 /* PAN, channel, short and long address, copied once at network-up. They do not
  * change while the network is up, and the status poll must not wait on the
@@ -286,6 +306,8 @@ static ezb_err_t start_commissioning(ezb_bdb_comm_mode_mask_t mode)
 static esp_timer_handle_t s_announce_timer;
 /* Asking a device what it runs after it finished downloading - ota_recheck_work. */
 static esp_timer_handle_t s_ota_recheck_timer;
+/* Brief hold on a streaming ring miss before answering WAIT_FOR_DATA. */
+static esp_timer_handle_t s_ota_wait_timer;
 static uint8_t            s_announce_step;
 
 /* ------------------------------------------------------------------ helpers */
@@ -327,6 +349,7 @@ static void read_light_state(uint16_t short_addr, uint8_t ep, uint16_t features)
 static void read_static_color_info(uint16_t short_addr, uint8_t ep);
 static void read_ota_client_info(uint16_t short_addr, uint8_t ep);
 static void ota_wake_post(void);
+static void ota_q_push(uint16_t saddr, const ezb_zcl_cmd_hdr_t *h, const uint8_t *payload, uint16_t len);
 static void hue_bind_post(uint16_t short_addr, bool force);
 static void hue_note_notify(uint16_t short_addr);
 static void ask_when_heard(uint16_t short_addr);
@@ -1666,6 +1689,36 @@ static void note_remote_event(uint16_t short_addr, uint8_t ep, uint8_t key, zb_r
     }
 }
 
+void zb_inject_remote_event(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t key,
+                            zb_remote_ev_t ev, bool quiet)
+{
+    if (!ieee || ev == ZB_REMOTE_NONE || ev == ZB_REMOTE_IGNORED) {
+        return;
+    }
+    if (!quiet && ev != ZB_REMOTE_RELEASE) {
+        portENTER_CRITICAL(&s_remote_mux);
+        zb_remote_log_t *e = &s_remote_log[s_remote_next];
+        e->seq = ++s_remote_seq;
+        memcpy(e->ieee, ieee, ZBC_IEEE_LEN);
+        e->ep          = ep;
+        e->key         = key;
+        e->ev          = (uint8_t)ev;
+        e->at_us       = esp_timer_get_time();
+        e->cluster     = 0x003B; /* Matter Switch cluster */
+        e->cmd         = 0;
+        e->tsn         = 0;
+        e->group       = 0xFFFF;
+        e->payload_len = 0;
+        memset(e->payload, 0, sizeof(e->payload));
+        s_remote_next = (uint8_t)((s_remote_next + 1) % ZBC_REMOTE_LOG_LEN);
+        portEXIT_CRITICAL(&s_remote_mux);
+        zbc_state_bump();
+    }
+    if (s_remote_cb) {
+        s_remote_cb(ieee, ep, key, ev);
+    }
+}
+
 /* True when we believe this endpoint sends button presses, so that a lamp
  * reporting On/Off is never mistaken for somebody pressing something. Asked once
  * per attribute of every report, which is why it is the cheap lookup and not
@@ -1707,72 +1760,6 @@ static bool hue_dimmer_frame(uint16_t short_addr, uint16_t cluster_id)
 static bool hue_buttons_on(uint16_t short_addr)
 {
     return (device_db_features_by_short(short_addr, HUE_DIMMER_BUTTON_EP) & ZBC_FEAT_HUE_BUTTONS) != 0;
-}
-
-/* The groups an IKEA BILRESA (E2490) sends to in Zigbee mode, one per channel
- * of its channel button: 21658, 21659, 21660. They are fixed in the remote, and
- * a bind request has no effect on it, so the only way to hear it is to be in
- * all three. Nothing else here uses groups - lamps are fanned out to, never
- * group-cast at - so membership costs nothing but the frames it lets in. */
-static const uint16_t ZBC_REMOTE_GROUPS[] = { 0x549A, 0x549B, 0x549C };
-
-/* Membership is asked for, at every network-up, with an AddGroup to our own
- * endpoint. AddGroup is idempotent, and the answer is logged by
- * zcl_core_action_handler, which is how to tell that it took. */
-static void join_remote_groups(void)
-{
-    for (size_t i = 0; i < sizeof(ZBC_REMOTE_GROUPS) / sizeof(ZBC_REMOTE_GROUPS[0]); i++) {
-        ezb_zcl_groups_add_group_cmd_t cmd = {
-            .cmd_ctrl = {
-                .dst_addr   = { .addr_mode = EZB_ADDR_MODE_SHORT,
-                                .u.short_addr = ezb_nwk_get_short_address() },
-                .dst_ep     = ZBC_GATEWAY_EP_ID,
-                .src_ep     = ZBC_GATEWAY_EP_ID,
-            },
-            .payload = { .group_id = ZBC_REMOTE_GROUPS[i], .group_name = NULL },
-        };
-        ezb_err_t err = ezb_zcl_groups_add_group_cmd_req(&cmd);
-        if (err != EZB_ERR_NONE) {
-            ESP_LOGW(TAG, "Could not ask to join group 0x%04x (0x%04x) - a BILRESA on that"
-                          " channel will not be heard", ZBC_REMOTE_GROUPS[i], err);
-        }
-    }
-}
-
-/* One per scroll wheel heard from. Written only from the Zigbee task, so no
- * lock. A slot is only a direction and a last level; one taken over from an
- * idle remote costs that remote a tenth of a second. */
-static struct {
-    uint16_t   short_addr;
-    uint8_t    ep;
-    uint8_t    used;
-    int64_t    seen_us;
-    zb_wheel_t w;
-} s_wheels[4];
-
-static int wheel_slot(uint16_t short_addr, uint8_t ep, bool create)
-{
-    int free_i = -1, oldest = 0;
-    for (int i = 0; i < (int)(sizeof(s_wheels) / sizeof(s_wheels[0])); i++) {
-        if (s_wheels[i].used && s_wheels[i].short_addr == short_addr && s_wheels[i].ep == ep) {
-            return i;
-        }
-        if (!s_wheels[i].used && free_i < 0) {
-            free_i = i;
-        }
-        if (s_wheels[i].seen_us < s_wheels[oldest].seen_us) {
-            oldest = i;
-        }
-    }
-    if (!create) {
-        return -1;
-    }
-    const int i = free_i >= 0 ? free_i : oldest;
-    memset(&s_wheels[i], 0, sizeof(s_wheels[i]));
-    s_wheels[i].used       = 1;
-    s_wheels[i].short_addr = short_addr;
-    s_wheels[i].ep         = ep;
-    return i;
 }
 
 /* When each Tuya scene switch last sent its own count of a gesture, for
@@ -2826,8 +2813,12 @@ esp_err_t zb_node_enter_wifi(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t minutes)
  * to see a cluster-specific command sent to the coordinator: ezbee has action
  * callbacks only for clusters we host, and a remote sends to clusters we do not.
  *
- * Always returns false. True drops the frame, and the read responses, reports
- * and default responses everything else depends on come through here too.
+ * Returns false for almost everything (read responses, reports, default
+ * responses). Client-to-server cluster-specific frames on the OTA Upgrade
+ * cluster (0x0019) are the one exception: returning true consumes them so our
+ * streaming ring-buffer OTA server answers via ezb_apsde_data_request instead
+ * of the stack's built-in OTA server (which requires a contiguous image and
+ * cannot answer WAIT_FOR_DATA).
  *
  * A frame that decodes to nothing is logged once at INFO: ESP_LOGD is compiled
  * out, and an unknown remote would otherwise look like one not transmitting. */
@@ -2842,20 +2833,37 @@ static bool zcl_raw_frame_handler(const ezb_zcl_raw_frame_t *raw)
     if (saddr == 0xFFFF) {
         return false;
     }
+    const bool is_ota_req =
+        h->cluster_id == EZB_ZCL_CLUSTER_ID_OTA_UPGRADE &&
+        h->dst_ep == ZBC_GATEWAY_EP_ID &&
+        EZB_ZCL_CMD_FC_GET_FRAME_TYPE(h->fc) == EZB_ZCL_FRAME_TYPE_CLUSTER_SPECIFIC &&
+        !EZB_ZCL_CMD_FC_IS_MANUF_SPEC(h->fc) &&
+        !EZB_ZCL_CMD_FC_IS_TO_CLI_DIRECTION(h->fc);
+
     /* Every frame, whatever it is: the one place the receiving side of the radio
-     * is measured. Not our own - join_remote_groups() sends AddGroup to this
-     * very endpoint. */
+     * is measured. Ignore loopback frames from our own short address. */
     if (saddr != ezb_nwk_get_short_address()) {
-        if (frame_is_duplicate(saddr, h)) {
-            return false;   /* see frame_is_duplicate; the stack still gets it */
+        const bool dup = frame_is_duplicate(saddr, h);
+        if (!dup) {
+            note_link(saddr, h);
+            ask_when_heard(saddr);
+            /* A sleepy device is awake right now and about to poll its parent, so
+             * this is when a firmware notify waiting for it can reach it. Sent from
+             * the work task, not from inside the stack's frame dispatch. */
+            if (zb_ota_wake_heard(saddr)) {
+                ota_wake_post();
+            }
         }
-        note_link(saddr, h);
-        ask_when_heard(saddr);
-        /* A sleepy device is awake right now and about to poll its parent, so
-         * this is when a firmware notify waiting for it can reach it. Sent from
-         * the work task, not from inside the stack's frame dispatch. */
-        if (zb_ota_wake_heard(saddr)) {
-            ota_wake_post();
+        /* Intercept OTA client requests BEFORE duplicate rejection can return
+         * false: a client retrying an ImageBlockRequest within 1 s would
+         * otherwise fall through to the built-in empty OTA server, which answers
+         * NO_IMAGE_AVAILABLE and aborts the transfer. */
+        if (is_ota_req) {
+            ota_q_push(saddr, h, raw->payload, raw->payload_length);
+            return true;
+        }
+        if (dup) {
+            return false;   /* see frame_is_duplicate; the stack still gets it */
         }
     }
     if (EZB_ZCL_CMD_FC_GET_FRAME_TYPE(h->fc) != EZB_ZCL_FRAME_TYPE_CLUSTER_SPECIFIC) {
@@ -2868,55 +2876,14 @@ static bool zcl_raw_frame_handler(const ezb_zcl_raw_frame_t *raw)
         return false;
     }
 
-    /* A device asking for firmware. The stack answers; what is taken here is what
-     * the device says it runs, which Query Next Image carries whether or not we
-     * have an image - for a sleepy remote the only way to learn it. Block
-     * requests are hundreds of frames, known and not logged as unknown. */
+    /* Any remaining OTA Upgrade frame (e.g. server->client or other endpoint) is
+     * known traffic, not an unknown remote button. */
     if (h->cluster_id == EZB_ZCL_CLUSTER_ID_OTA_UPGRADE) {
-        zbc_ota_qni_t q;
-        if (h->cmd_id == EZB_ZCL_CMD_OTA_UPGRADE_QUERY_NEXT_IMAGE_REQUEST_ID &&
-            zbc_ota_qni_parse(raw->payload, raw->payload_length, &q)) {
-            zb_ota_note_query(saddr, h->src_ep, &q);
-            device_db_touch_by_short(saddr);
-        }
         return false;
     }
 
     const int64_t now = esp_timer_get_time();
     uint8_t       key = 0;
-
-    /* A scroll wheel's stream of absolute levels. Only from an endpoint we
-     * believe is a switch: a lamp has no business sending us MoveToLevel, and
-     * one that did must not start dimming the house. */
-    uint8_t level = 0;
-    if (remote_wheel_frame(h->cluster_id, h->cmd_id, raw->payload, raw->payload_length, &level) &&
-        endpoint_is_switch(saddr, h->src_ep)) {
-        const int     slot       = wheel_slot(saddr, h->src_ep, true);
-        const int8_t  dir_before = s_wheels[slot].w.dir;
-        const int64_t gap        = now - s_wheels[slot].seen_us;
-        s_wheels[slot].seen_us   = now;
-        zb_remote_ev_t wev = remote_wheel_level(&s_wheels[slot].w, level, now, &key);
-        if (wev == ZB_REMOTE_HOLD_TICK) {
-            /* One line per turn, and one each time it changes direction. */
-            const bool fresh = s_wheels[slot].w.dir != dir_before || gap > 500 * 1000;
-            if (fresh) {
-                ESP_LOGI(TAG, "Remote 0x%04x ep %d turned its wheel to level %u (tsn %u)",
-                         saddr, h->src_ep, level, h->tsn);
-                device_db_touch_by_short(saddr);
-            }
-            note_remote_event(saddr, h->src_ep, key, wev, !fresh, raw);
-        }
-        return false;
-    }
-
-    /* A wheel click drags a level-0 frame along in front of it; tell the wheel,
-     * so that zero is not taken for a turn. */
-    if (h->cluster_id == EZB_ZCL_CLUSTER_ID_ON_OFF) {
-        const int slot = wheel_slot(saddr, h->src_ep, false);
-        if (slot >= 0) {
-            remote_wheel_note_onoff(&s_wheels[slot].w, now);
-        }
-    }
 
     const zb_remote_model_t model    = remote_model_by_short(saddr);
     uint8_t                 press_ep = h->src_ep;
@@ -2977,13 +2944,6 @@ static bool zcl_raw_frame_handler(const ezb_zcl_raw_frame_t *raw)
     return false;
 }
 
-/* A BILRESA's group-casts, taken in at APS before the stack's group delivery.
- * esp-zigbee-lib 2.0.4 leaks something per group-cast delivered to us: after
- * about 64 it refuses every send (EZB_ERR_FAIL) and hears nothing until a
- * restart, with the heap untouched; unicast frames do not do this. Consuming
- * the frame at the ZCL raw hook does not help, so the cost is below ZCL. The
- * frame is parsed here and handed to zcl_raw_frame_handler; anything that is
- * not a well-formed ZCL frame to one of those groups goes on to the stack. */
 /* The ZCL header of an APS frame parsed here, and the frame handed to the
  * same raw handler the stack's own delivery uses. False when too short. */
 static bool aps_feed_zcl(const ezb_apsde_data_ind_t *ind)
@@ -3034,10 +2994,19 @@ static bool aps_feed_zcl(const ezb_apsde_data_ind_t *ind)
 static bool ent_note_aps(const ezb_apsde_data_ind_t *ind);
 #endif
 
-static bool aps_group_frame_handler(const ezb_apsde_data_ind_t *ind)
+static bool aps_frame_handler(const ezb_apsde_data_ind_t *ind)
 {
     if (!ind || ind->status != 0 || ind->src_address.addr_mode != EZB_ADDR_MODE_SHORT || !ind->asdu) {
         return false;
+    }
+
+    /* Legacy migration guard: consume any stray group-casts addressed to the
+     * old Zigbee-mode BILRESA groups (0x549A..0x549C) before RemoveAllGroups
+     * finishes so esp-zigbee-lib never leaks on them. */
+    if (ind->dst_address.addr_mode == EZB_ADDR_MODE_GROUP &&
+        ind->dst_address.u.group_addr.group >= 0x549Au &&
+        ind->dst_address.u.group_addr.group <= 0x549Cu) {
+        return true;
     }
 
 #if CONFIG_ZBC_WLED
@@ -3048,26 +3017,16 @@ static bool aps_group_frame_handler(const ezb_apsde_data_ind_t *ind)
 #endif
 
     /* A Hue dimmer's button cluster. 0xFC00 is on no endpoint of ours and the
-     * stack may not pass it up to the ZCL hook, so it is taken here like the
-     * group-casts below, parsed and handed over. Counted either way, which
-     * shows whether the dimmer sends it at all. */
+     * stack may not pass it up to the ZCL hook, so it is taken here, parsed and
+     * handed over. Counted either way, which shows whether the dimmer sends it
+     * at all. */
     if (ind->dst_address.addr_mode != EZB_ADDR_MODE_GROUP &&
         hue_dimmer_frame(ind->src_address.u.short_addr, ind->cluster_id)) {
         s_hue.aps_frames++;
         return aps_feed_zcl(ind);
     }
 
-    if (ind->dst_address.addr_mode != EZB_ADDR_MODE_GROUP) {
-        return false;
-    }
-    bool ours = false;
-    for (size_t i = 0; i < sizeof(ZBC_REMOTE_GROUPS) / sizeof(ZBC_REMOTE_GROUPS[0]); i++) {
-        ours |= ind->dst_address.u.group_addr.group == ZBC_REMOTE_GROUPS[i];
-    }
-    if (!ours) {
-        return false;
-    }
-    return aps_feed_zcl(ind);
+    return false;
 }
 
 /* ------------------------------------------------------------ ZCL handling */
@@ -3462,59 +3421,12 @@ static void handle_report_attr(ezb_zcl_cmd_report_attr_message_t *msg)
 static void schedule_ota_recheck(const uint8_t ieee[ZBC_IEEE_LEN], uint32_t from_version);
 static void ota_recheck_work(void);
 static void ota_wake_work(void);
+static void ota_rsp_work(void);
+static void ota_wait_timeout_work(void);
+static void ota_auto_notify_work(void);
 static bool device_listens(const zbc_device_t *dev);
 static uint8_t ota_client_ep(const zbc_device_t *dev);
 static esp_err_t send_image_notify(uint16_t dst, uint8_t dst_ep);
-
-/* The stack's OTA Upgrade server, which answers every request itself from the
- * image attached in ota_attach_locked, asking here at each step. What to answer
- * is zb_ota.c's to decide; this only carries it across. */
-static void handle_ota_server_progress(ezb_zcl_ota_upgrade_server_progress_message_t *msg)
-{
-    const uint16_t hdr_addr = src_short_addr(msg->in.header);
-    switch (msg->in.progress) {
-    case EZB_ZCL_OTA_UPGRADE_PROGRESS_START: {
-        heap_watch_mark("ota_query", msg->in.start.query.short_address);
-        /* The identity was taken from the raw frame already, where it can be
-         * told whether the hardware version was sent at all; here it cannot. */
-        const zbc_ota_qni_t q = {
-            .manuf_code   = msg->in.start.query.manuf_code,
-            .image_type   = msg->in.start.query.image_type,
-            .file_version = msg->in.start.query.file_version,
-        };
-        const uint16_t addr = msg->in.start.query.short_address;
-        msg->out.result = zb_ota_admit(addr, msg->in.start.query.ep_id, &q) ? EZB_ZCL_STATUS_SUCCESS
-                                                                              : EZB_ZCL_STATUS_NO_IMAGE_AVAILABLE;
-        break;
-    }
-    case EZB_ZCL_OTA_UPGRADE_PROGRESS_SENDING:
-        msg->out.result = zb_ota_note_block(hdr_addr, msg->in.sending.file_offset) ? EZB_ZCL_STATUS_SUCCESS
-                                                                                   : EZB_ZCL_STATUS_NO_IMAGE_AVAILABLE;
-        device_db_touch_by_short(hdr_addr);
-        break;
-    case EZB_ZCL_OTA_UPGRADE_PROGRESS_FINISH: {
-        heap_watch_mark("ota_upgrade_end", hdr_addr);
-        uint8_t  ieee[ZBC_IEEE_LEN];
-        uint32_t from = 0;
-        if (zb_ota_note_end(hdr_addr, msg->in.finish.status, &from) && msg->in.finish.status == 0x00 &&
-            device_db_ieee_by_short(hdr_addr, ieee)) {
-            schedule_ota_recheck(ieee, from);
-        }
-        msg->out.result = EZB_ZCL_STATUS_SUCCESS;
-        /* Upgrade now. The response carries two UTC times, and a current time
-         * of zero makes the upgrade time an offset from now - zero, at once.
-         * The SDK declares both fields 16 bits wide where the frame has 32;
-         * zero is the one value that reads the same either way. */
-        msg->out.finish.current_time = 0;
-        msg->out.finish.upgrade_time = 0;
-        device_db_touch_by_short(hdr_addr);
-        break;
-    }
-    default:
-        msg->out.result = EZB_ZCL_STATUS_SUCCESS;
-        break;
-    }
-}
 
 static void zcl_core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, void *message)
 {
@@ -3570,19 +3482,6 @@ static void zcl_core_action_handler(ezb_zcl_core_action_callback_id_t callback_i
         }
         break;
     }
-    case EZB_ZCL_CORE_GROUPS_ADD_GROUP_RSP_CB_ID: {
-        /* Our own answer to join_remote_groups. 0x8a is DUPLICATE_EXISTS, which
-         * is a success: the membership is kept in NVS and survives a reboot. */
-        const ezb_zcl_groups_add_group_rsp_message_t *rsp = message;
-        if (rsp->in.status == EZB_ZCL_STATUS_SUCCESS || rsp->in.status == 0x8a) {
-            ESP_LOGI(TAG, "In group 0x%04x, so a BILRESA on that channel is heard",
-                     rsp->in.group_id);
-        } else {
-            ESP_LOGW(TAG, "Joining group 0x%04x failed (status 0x%02x) - a BILRESA on that"
-                          " channel will not be heard", rsp->in.group_id, rsp->in.status);
-        }
-        break;
-    }
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
         ezb_zcl_cmd_default_rsp_message_t *rsp = message;
         if (rsp->in.status_code == EZB_ZCL_STATUS_SUCCESS) {
@@ -3625,32 +3524,50 @@ static void zcl_core_action_handler(ezb_zcl_core_action_callback_id_t callback_i
         }
         break;
     }
-    case EZB_ZCL_CORE_OTA_UPGRADE_SERVER_PROGRESS_CB_ID:
-        handle_ota_server_progress((ezb_zcl_ota_upgrade_server_progress_message_t *)message);
-        break;
     default:
         ESP_LOGD(TAG, "Unhandled ZCL action 0x%04lx", (unsigned long)callback_id);
         break;
     }
 }
 
-/* ---------------------------------------------------------- OTA server */
+/* ------------------------------------------------------ raw ZCL OTA server */
 
-/* Hands the stored image to the stack's OTA server. At network-up, and after an
- * upload. Stack lock held. */
-static void ota_attach_locked(void)
-{
-    const void *ptr;
-    uint32_t    len;
-    if (s_ota_file || !zb_ota_image(&ptr, &len)) {
-        return;
-    }
-    s_ota_file = ezb_zcl_ota_upgrade_add_ota_file(ZBC_GATEWAY_EP_ID, ptr, len);
-    if (!s_ota_file) {
-        ESP_LOGE(TAG, "The OTA server refused the stored image (%" PRIu32 " bytes)", len);
-    }
-    zb_ota_set_offered(s_ota_file != EZB_ZCL_OTA_FILE_INVALID_HANDLE);
-}
+/* Incoming client-to-server OTA commands captured by zcl_raw_frame_handler and
+ * answered asynchronously in zb_work_task via ezb_apsde_data_request, echoing
+ * the client's exact TSN and profile ID. This avoids esp-zigbee-lib's built-in
+ * OTA server (which has no WAIT_FOR_DATA path and runs read() synchronously
+ * inside zb_main_task). */
+#define ZBC_OTA_Q_LEN        4
+#define ZBC_OTA_MAX_REQ_PAY  32
+#define ZBC_OTA_WAIT_HOLD_US (1500LL * 1000LL)
+
+typedef struct {
+    uint16_t src_short;
+    uint8_t  src_ep;
+    uint16_t profile_id;
+    uint8_t  tsn;
+    uint8_t  fc;
+    uint8_t  cmd_id;
+    uint16_t payload_len;
+    uint8_t  payload[ZBC_OTA_MAX_REQ_PAY];
+} zbc_ota_req_t;
+
+static zbc_ota_req_t s_ota_q[ZBC_OTA_Q_LEN];
+static uint8_t       s_ota_q_head;
+static uint8_t       s_ota_q_count;
+static portMUX_TYPE  s_ota_q_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* At most one ImageBlockRequest held briefly on a ring cache miss while the
+ * HTTP Range fetcher or browser push fills the needed sector. Touched only by
+ * zb_work_task (and cleared in zb_coordinator_stop). */
+static struct {
+    bool          active;
+    uint16_t      src_short;
+    uint8_t       src_ep;
+    uint16_t      profile_id;
+    uint8_t       tsn;
+    zbc_ota_ibr_t req;
+} s_ota_wait;
 
 /* ------------------------------------------------------- stack signals */
 
@@ -3670,16 +3587,19 @@ static void settle_work(void);
  * waiting there on a lock the mainloop holds stalls the sampler, and a switch
  * then feels wrong with nothing in a log to say why. So the timers only notify
  * this task, which does the work. */
-#define ZBC_WORK_SETTLE   (1u << 0)
-#define ZBC_WORK_REFRESH  (1u << 1)
-#define ZBC_WORK_RETRY    (1u << 2)
-#define ZBC_WORK_ANNOUNCE (1u << 3)
-#define ZBC_WORK_OTA      (1u << 4)
-#define ZBC_WORK_OTA_WAKE (1u << 5)
-#define ZBC_WORK_HUE_BIND (1u << 6)
-#define ZBC_WORK_ASK      (1u << 7)
-#define ZBC_WORK_CHANNEL  (1u << 8)
-#define ZBC_WORK_SURVEY   (1u << 9)
+#define ZBC_WORK_SETTLE     (1u << 0)
+#define ZBC_WORK_REFRESH    (1u << 1)
+#define ZBC_WORK_RETRY      (1u << 2)
+#define ZBC_WORK_ANNOUNCE   (1u << 3)
+#define ZBC_WORK_OTA        (1u << 4)
+#define ZBC_WORK_OTA_WAKE   (1u << 5)
+#define ZBC_WORK_HUE_BIND   (1u << 6)
+#define ZBC_WORK_ASK        (1u << 7)
+#define ZBC_WORK_CHANNEL    (1u << 8)
+#define ZBC_WORK_SURVEY     (1u << 9)
+#define ZBC_WORK_OTA_RSP    (1u << 10)
+#define ZBC_WORK_OTA_WAIT   (1u << 11)
+#define ZBC_WORK_OTA_NOTIFY (1u << 12)
 
 static TaskHandle_t s_work_task;
 
@@ -3696,7 +3616,53 @@ static void refresh_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_REFRESH)
 static void commissioning_retry_cb(void *arg) { (void)arg; work_post(ZBC_WORK_RETRY); }
 static void announce_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_ANNOUNCE); }
 static void ota_recheck_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_OTA); }
+static void ota_wait_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_OTA_WAIT); }
 static void ota_wake_post(void) { work_post(ZBC_WORK_OTA_WAKE); }
+static void ota_data_ready_cb(void) { work_post(ZBC_WORK_OTA_RSP); }
+static void ota_url_ready_cb(void) { work_post(ZBC_WORK_OTA_NOTIFY); }
+
+static void ota_q_push(uint16_t saddr, const ezb_zcl_cmd_hdr_t *h, const uint8_t *payload, uint16_t len)
+{
+    portENTER_CRITICAL(&s_ota_q_mux);
+    /* Coalesce retries of the exact same frame already sitting in the queue. */
+    for (uint8_t i = 0; i < s_ota_q_count; i++) {
+        const zbc_ota_req_t *e = &s_ota_q[(s_ota_q_head + i) % ZBC_OTA_Q_LEN];
+        if (e->src_short == saddr && e->src_ep == h->src_ep && e->cmd_id == h->cmd_id && e->tsn == h->tsn) {
+            portEXIT_CRITICAL(&s_ota_q_mux);
+            return;
+        }
+    }
+    if (s_ota_q_count < ZBC_OTA_Q_LEN) {
+        zbc_ota_req_t *dst = &s_ota_q[(s_ota_q_head + s_ota_q_count) % ZBC_OTA_Q_LEN];
+        dst->src_short     = saddr;
+        dst->src_ep        = h->src_ep;
+        dst->profile_id    = h->profile_id;
+        dst->tsn           = h->tsn;
+        dst->fc            = h->fc;
+        dst->cmd_id        = h->cmd_id;
+        dst->payload_len   = len;
+        if (payload && len > 0) {
+            memcpy(dst->payload, payload, len < ZBC_OTA_MAX_REQ_PAY ? len : ZBC_OTA_MAX_REQ_PAY);
+        }
+        s_ota_q_count++;
+    }
+    portEXIT_CRITICAL(&s_ota_q_mux);
+    work_post(ZBC_WORK_OTA_RSP);
+}
+
+static bool ota_q_pop(zbc_ota_req_t *out)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_ota_q_mux);
+    if (s_ota_q_count > 0) {
+        *out          = s_ota_q[s_ota_q_head];
+        s_ota_q_head  = (uint8_t)((s_ota_q_head + 1) % ZBC_OTA_Q_LEN);
+        s_ota_q_count--;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_ota_q_mux);
+    return ok;
+}
 static void channel_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_CHANNEL); }
 static void survey_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_SURVEY); }
 
@@ -4134,6 +4100,213 @@ static void ota_wake_work(void)
     }
 }
 
+static esp_err_t ota_send_asdu(uint16_t dst, uint8_t dst_ep, uint16_t profile_id,
+                               uint8_t *asdu, size_t len)
+{
+    if (!s_stack_started || !s_network_up || !asdu || len == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const ezb_apsde_data_req_t req = {
+        .dst_address  = { .addr_mode = EZB_ADDR_MODE_SHORT, .u.short_addr = dst },
+        .src_endpoint = ZBC_GATEWAY_EP_ID,
+        .dst_endpoint = dst_ep,
+        .cluster_id   = EZB_ZCL_CLUSTER_ID_OTA_UPGRADE,
+        .profile_id   = profile_id ? profile_id : EZB_AF_HA_PROFILE_ID,
+        .radius       = 0,
+        .tx_options   = EZB_APSDE_TX_OPT_ACK_TX | EZB_APSDE_TX_OPT_FRAG_PERMITTED,
+        .asdu_length  = (uint16_t)len,
+        .asdu         = asdu,
+    };
+    ezb_err_t err;
+    ZBC_SEND_RETRY(err, ezb_apsde_data_request(&req));
+    return esp_zigbee_err_to_esp(err);
+}
+
+static void ota_clear_wait(void)
+{
+    if (s_ota_wait.active) {
+        s_ota_wait.active = false;
+        esp_timer_stop(s_ota_wait_timer);
+    }
+}
+
+/* Serves one ImageBlockRequest from the flash ring. When `from_timeout` is
+ * false, a ring miss holds the request for ZBC_OTA_WAIT_HOLD_US so a fast
+ * Range fetch or browser chunk answers directly; on timeout (or still missing),
+ * answers WAIT_FOR_DATA (request_time = 2 s, min_block_period = 0 so we do not
+ * throttle subsequent blocks). */
+static void ota_serve_block(uint16_t src_short, uint8_t src_ep, uint16_t profile_id, uint8_t tsn,
+                            const zbc_ota_ibr_t *req, bool from_timeout)
+{
+    uint8_t                data[ZBC_OTA_MAX_BLOCK_DATA];
+    uint8_t                data_len = 0;
+    zbc_ota_hdr_t          hdr      = { 0 };
+    const zb_ota_blk_res_t res      = zb_ota_read_block(src_short, req, data, &data_len, &hdr);
+
+    uint8_t asdu[ZBC_OTA_MAX_ASDU];
+    size_t  n = 0;
+
+    switch (res) {
+    case ZB_OTA_BLK_OK:
+        ota_clear_wait();
+        n = zbc_ota_build_block_rsp_data(tsn, &hdr, req->file_offset, data, data_len, asdu, sizeof(asdu));
+        break;
+    case ZB_OTA_BLK_WAIT:
+        if (from_timeout) {
+            s_ota_wait.active = false;
+            n = zbc_ota_build_block_rsp_wait(tsn, 0, 2, 0, asdu, sizeof(asdu));
+            if (n > 0) {
+                zb_ota_note_wait_sent();
+            }
+        } else {
+            const bool same = s_ota_wait.active && s_ota_wait.src_short == src_short &&
+                              s_ota_wait.req.file_offset == req->file_offset;
+            s_ota_wait.active     = true;
+            s_ota_wait.src_short  = src_short;
+            s_ota_wait.src_ep     = src_ep;
+            s_ota_wait.profile_id = profile_id;
+            s_ota_wait.tsn        = tsn;
+            s_ota_wait.req        = *req;
+            if (!same) {
+                esp_timer_stop(s_ota_wait_timer);
+                esp_timer_start_once(s_ota_wait_timer, ZBC_OTA_WAIT_HOLD_US);
+            }
+            return;
+        }
+        break;
+    case ZB_OTA_BLK_NO_IMAGE:
+        ota_clear_wait();
+        n = zbc_ota_build_block_rsp_status(tsn, ZBC_OTA_STATUS_NO_IMAGE, asdu, sizeof(asdu));
+        break;
+    case ZB_OTA_BLK_ABORT:
+    default:
+        ota_clear_wait();
+        n = zbc_ota_build_block_rsp_status(tsn, ZBC_OTA_STATUS_ABORT, asdu, sizeof(asdu));
+        break;
+    }
+
+    if (n > 0) {
+        ota_send_asdu(src_short, src_ep, profile_id, asdu, n);
+    }
+}
+
+static void ota_rsp_work(void)
+{
+    zbc_ota_req_t req;
+    bool          touched_wait = false;
+
+    while (ota_q_pop(&req)) {
+        uint8_t    asdu[ZBC_OTA_MAX_ASDU];
+        size_t     n        = 0;
+        const bool complete = req.payload_len <= ZBC_OTA_MAX_REQ_PAY;
+
+        switch (req.cmd_id) {
+        case ZBC_OTA_CMD_QNI_REQ: {
+            heap_watch_mark("ota_query", req.src_short);
+            if (s_ota_wait.active && s_ota_wait.src_short == req.src_short) {
+                ota_clear_wait();
+            }
+            zbc_ota_qni_t q;
+            if (complete && zbc_ota_qni_parse(req.payload, req.payload_len, &q)) {
+                zb_ota_note_query(req.src_short, req.src_ep, &q);
+                device_db_touch_by_short(req.src_short);
+                zbc_ota_hdr_t hdr;
+                if (zb_ota_admit(req.src_short, req.src_ep, &q, &hdr)) {
+                    n = zbc_ota_build_qni_rsp(req.tsn, ZBC_OTA_STATUS_SUCCESS, &hdr, asdu, sizeof(asdu));
+                } else {
+                    n = zbc_ota_build_qni_rsp(req.tsn, ZBC_OTA_STATUS_NO_IMAGE, NULL, asdu, sizeof(asdu));
+                }
+            } else {
+                n = zbc_ota_build_default_rsp(req.tsn, req.cmd_id, ZBC_OTA_STATUS_MALFORMED, asdu, sizeof(asdu));
+            }
+            break;
+        }
+        case ZBC_OTA_CMD_BLOCK_REQ: {
+            zbc_ota_ibr_t ibr;
+            if (complete && zbc_ota_ibr_parse(req.payload, req.payload_len, &ibr)) {
+                device_db_touch_by_short(req.src_short);
+                if (s_ota_wait.active && s_ota_wait.src_short == req.src_short) {
+                    touched_wait = true;
+                }
+                ota_serve_block(req.src_short, req.src_ep, req.profile_id, req.tsn, &ibr, false);
+                continue;
+            }
+            n = zbc_ota_build_default_rsp(req.tsn, req.cmd_id, ZBC_OTA_STATUS_MALFORMED, asdu, sizeof(asdu));
+            break;
+        }
+        case ZBC_OTA_CMD_UPGRADE_END: {
+            heap_watch_mark("ota_upgrade_end", req.src_short);
+            if (s_ota_wait.active && s_ota_wait.src_short == req.src_short) {
+                ota_clear_wait();
+            }
+            zbc_ota_uer_t uer;
+            if (complete && zbc_ota_uer_parse(req.payload, req.payload_len, &uer)) {
+                device_db_touch_by_short(req.src_short);
+                uint32_t      from = 0;
+                zbc_ota_hdr_t hdr  = { 0 };
+                const bool    ok   = zb_ota_note_end(req.src_short, &uer, &from, &hdr);
+                if (ok && uer.status == ZBC_OTA_STATUS_SUCCESS) {
+                    uint8_t ieee[ZBC_IEEE_LEN];
+                    if (device_db_ieee_by_short(req.src_short, ieee)) {
+                        schedule_ota_recheck(ieee, from);
+                    }
+                    n = zbc_ota_build_upgrade_end_rsp(req.tsn, &hdr, 0, 0, asdu, sizeof(asdu));
+                } else if (!EZB_ZCL_CMD_FC_IS_DIS_DEFAULT_RSP(req.fc)) {
+                    n = zbc_ota_build_default_rsp(req.tsn, req.cmd_id, ZBC_OTA_STATUS_SUCCESS, asdu, sizeof(asdu));
+                }
+            } else {
+                n = zbc_ota_build_default_rsp(req.tsn, req.cmd_id, ZBC_OTA_STATUS_MALFORMED, asdu, sizeof(asdu));
+            }
+            break;
+        }
+        case ZBC_OTA_CMD_PAGE_REQ:
+        default:
+            /* Answering UNSUP_CLUSTER_COMMAND to ImagePageRequest makes clients
+             * fall back to ImageBlockRequest (ZCL 7 section 11.13.6.2). */
+            n = zbc_ota_build_default_rsp(req.tsn, req.cmd_id, ZBC_OTA_STATUS_UNSUP_CMD, asdu, sizeof(asdu));
+            break;
+        }
+
+        if (n > 0) {
+            ota_send_asdu(req.src_short, req.src_ep, req.profile_id, asdu, n);
+        }
+    }
+
+    if (s_ota_wait.active && !touched_wait) {
+        const uint16_t      src_short  = s_ota_wait.src_short;
+        const uint8_t       src_ep     = s_ota_wait.src_ep;
+        const uint16_t      profile_id = s_ota_wait.profile_id;
+        const uint8_t       tsn        = s_ota_wait.tsn;
+        const zbc_ota_ibr_t ibr        = s_ota_wait.req;
+        ota_serve_block(src_short, src_ep, profile_id, tsn, &ibr, false);
+    }
+}
+
+static void ota_wait_timeout_work(void)
+{
+    if (!s_ota_wait.active) {
+        return;
+    }
+    const uint16_t      src_short  = s_ota_wait.src_short;
+    const uint8_t       src_ep     = s_ota_wait.src_ep;
+    const uint16_t      profile_id = s_ota_wait.profile_id;
+    const uint8_t       tsn        = s_ota_wait.tsn;
+    const zbc_ota_ibr_t ibr        = s_ota_wait.req;
+    ota_serve_block(src_short, src_ep, profile_id, tsn, &ibr, true);
+}
+
+static void ota_auto_notify_work(void)
+{
+    uint8_t ieee[ZBC_IEEE_LEN];
+    if (!s_network_up || !zb_ota_has_image() || !zb_ota_target(ieee)) {
+        return;
+    }
+    const esp_err_t err = zb_ota_server_notify(ieee);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Auto Image Notify after URL probe failed (%s)", zb_err_name(err));
+    }
+}
+
 static void refresh_work(void)
 {
     static int runs = 0;
@@ -4177,16 +4350,19 @@ static void zb_work_task(void *arg)
             continue;
         }
         heap_watch_mark("zb_work", bits);
-        if (bits & ZBC_WORK_RETRY)    { retry_work(); }
-        if (bits & ZBC_WORK_SETTLE)   { settle_work(); }
-        if (bits & ZBC_WORK_REFRESH)  { refresh_work(); }
-        if (bits & ZBC_WORK_ANNOUNCE) { announce_work(); }
-        if (bits & ZBC_WORK_OTA)      { ota_recheck_work(); }
-        if (bits & ZBC_WORK_OTA_WAKE) { ota_wake_work(); }
-        if (bits & ZBC_WORK_HUE_BIND) { hue_bind_work(); }
-        if (bits & ZBC_WORK_ASK)      { ask_work(); }
-        if (bits & ZBC_WORK_CHANNEL)  { channel_work(); }
-        if (bits & ZBC_WORK_SURVEY)   { survey_work(); }
+        if (bits & ZBC_WORK_OTA_RSP)    { ota_rsp_work(); }
+        if (bits & ZBC_WORK_OTA_WAIT)   { ota_wait_timeout_work(); }
+        if (bits & ZBC_WORK_OTA_NOTIFY) { ota_auto_notify_work(); }
+        if (bits & ZBC_WORK_RETRY)      { retry_work(); }
+        if (bits & ZBC_WORK_SETTLE)     { settle_work(); }
+        if (bits & ZBC_WORK_REFRESH)    { refresh_work(); }
+        if (bits & ZBC_WORK_ANNOUNCE)   { announce_work(); }
+        if (bits & ZBC_WORK_OTA)        { ota_recheck_work(); }
+        if (bits & ZBC_WORK_OTA_WAKE)   { ota_wake_work(); }
+        if (bits & ZBC_WORK_HUE_BIND)   { hue_bind_work(); }
+        if (bits & ZBC_WORK_ASK)        { ask_work(); }
+        if (bits & ZBC_WORK_CHANNEL)    { channel_work(); }
+        if (bits & ZBC_WORK_SURVEY)     { survey_work(); }
     }
 }
 
@@ -5646,6 +5822,11 @@ esp_err_t zb_move_channel(uint8_t channel)
     s_move_update_id = update_id;
     s_move_tries     = 1;
     s_move_asked_us  = esp_timer_get_time();
+    if (thread_mgr_is_started()) {
+        /* Keep Thread locked to Zigbee: schedule a Pending Dataset switch with
+         * a matching ~8.5 s delay and open the radio mux transition window. */
+        thread_mgr_migrate_channel(channel, 8500);
+    }
     move_set(ZB_MOVE_ANNOUNCED, from, channel, false);
     esp_timer_stop(s_channel_timer);
     esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
@@ -5671,6 +5852,14 @@ static void channel_work(void)
         s_net.channel  = m.to;
         s_collide_said = false;
         reach_forget_all();
+        if (thread_mgr_is_started()) {
+            /* Keep the radio mux transition window open until Thread also
+             * lands on m.to (then thread_mgr locks the channel immediately). */
+            thread_mgr_confirm_channel(m.to);
+        } else {
+            mux_lock_channel(m.to);
+            thread_mgr_start(m.to, s_net.pan_id);
+        }
         move_set(ZB_MOVE_MOVED, m.from, m.to, m.boot);
         ESP_LOGW(TAG, "Now on channel %u", m.to);
         /* Link quality and states as the lamps see them from here. */
@@ -5680,6 +5869,13 @@ static void channel_work(void)
     }
     if (esp_timer_get_time() - s_move_asked_us >= ZBC_CHANNEL_SELF_WAIT_US) {
         if (s_move_tries >= ZBC_CHANNEL_SELF_TRIES) {
+            if (thread_mgr_is_started()) {
+                thread_mgr_migrate_channel(now, 1000);
+                thread_mgr_confirm_channel(now);
+            } else {
+                mux_lock_channel(now);
+                thread_mgr_start(now, s_net.pan_id);
+            }
             move_set(ZB_MOVE_FAILED, m.from, m.to, m.boot);
             ESP_LOGE(TAG, "Still on channel %u after asking %u times to move to %u", now,
                      s_move_tries, m.to);
@@ -5702,13 +5898,13 @@ static void channel_work(void)
 /* The Zigbee task, at network-up from storage: the stack is back on the channel
  * it last saved, the lamps on the one the network was last moved to - after a
  * restart in the seconds before the stack changed. No broadcast: the lamps are
- * not listening on this channel. */
-static void channel_restore(void)
+ * not listening on this channel. Returns true when a boot-time move is pending. */
+static bool channel_restore(void)
 {
     const uint8_t want = settings_zigbee_channel();
     const uint8_t have = ezb_nwk_get_current_channel();
     if (!want || want == have) {
-        return;
+        return false;
     }
     ESP_LOGW(TAG, "Restored on channel %u, but the network was moved to %u: following it", have, want);
     s_move_update_id = settings_zigbee_update_id();
@@ -5718,6 +5914,7 @@ static void channel_restore(void)
     move_set(ZB_MOVE_MOVING, have, want, true);
     esp_timer_stop(s_channel_timer);
     esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
+    return true;
 }
 
 /* ------------------------------------------------------------ channel survey
@@ -5762,6 +5959,7 @@ static bool survey_busy(void)
 
 static void survey_end(zb_survey_state_t state, const char *error)
 {
+    mux_set_survey_mode(false, s_net.channel);
     portENTER_CRITICAL(&s_survey_mux);
     s_survey.state = state;
     s_survey.error = error;
@@ -5805,6 +6003,7 @@ static void survey_ed_cb(ezb_nwk_ed_scan_result_t *result, void *user_ctx)
     }
     s_survey_scanning = false;
     s_survey_step++;
+    mux_set_survey_mode(false, s_net.channel);
     portENTER_CRITICAL(&s_survey_mux);
     s_survey.passes++;
     portEXIT_CRITICAL(&s_survey_mux);
@@ -5899,6 +6098,7 @@ static void survey_work(void)
     } else {
         req.ed_scan_cb = survey_ed_cb;
     }
+    mux_set_survey_mode(true, s_net.channel);
     const ezb_err_t err = ezb_nwk_scan(&req);
     if (err == EZB_ERR_NONE) {
         s_survey_scanning = true;
@@ -5977,9 +6177,23 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
             s_network_up = true;
             ESP_LOGI(TAG, "Restored network: PAN ID(0x%04hx), Channel(%d), Short Address(0x%04hx)",
                      s_net.pan_id, s_net.channel, s_net.short_addr);
-            channel_restore();
-            join_remote_groups();
-            ota_attach_locked();
+            /* Migration: older builds joined BILRESA Zigbee groups 0x549A..0x549C
+             * in persistent APS storage. RemoveAllGroups to our own gateway
+             * endpoint is idempotent and clears any leftover group membership. */
+            {
+                ezb_zcl_groups_remove_all_groups_cmd_t rcmd = {
+                    .cmd_ctrl = {
+                        .dst_addr = { .addr_mode = EZB_ADDR_MODE_SHORT,
+                                      .u.short_addr = ezb_nwk_get_short_address() },
+                        .dst_ep   = ZBC_GATEWAY_EP_ID,
+                        .src_ep   = ZBC_GATEWAY_EP_ID,
+                    },
+                };
+                (void)ezb_zcl_groups_remove_all_groups_cmd_req(&rcmd);
+            }
+            if (!channel_restore()) {
+                thread_mgr_start(s_net.channel, s_net.pan_id);
+            }
             /* Paired devices are still out there; ask them where they stand. */
             esp_timer_start_once(s_refresh_timer, 5 * 1000000ULL);
         }
@@ -5996,8 +6210,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
             ezb_nwk_get_extended_panid(&ext_pan_id);
             ESP_LOGI(TAG, "Formed network: PAN ID(0x%04hx, EXT: 0x%llx), Channel(%d), Short Address(0x%04hx)",
                      s_net.pan_id, ext_pan_id.u64, s_net.channel, s_net.short_addr);
-            join_remote_groups();
-            ota_attach_locked();
+            thread_mgr_start(s_net.channel, s_net.pan_id);
             /* As on a restored network: the neighbour scans, the retried binds and
              * interrogations and the colour re-reads all run off this timer, and
              * the devices paired in the first boot after forming need them most. */
@@ -6286,33 +6499,6 @@ static void refresh_all_states(bool only_unknown)
                  only_unknown ? "their still unknown" : "their");
     }
     free(ieees);
-}
-
-esp_err_t zb_ota_server_attach(void)
-{
-    if (!s_stack_started) {
-        return ESP_ERR_INVALID_STATE;     /* network-up attaches it */
-    }
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    if (s_network_up) {
-        ota_attach_locked();
-    }
-    const bool attached = s_ota_file != EZB_ZCL_OTA_FILE_INVALID_HANDLE;
-    esp_zigbee_lock_release();
-    return attached ? ESP_OK : ESP_ERR_INVALID_STATE;
-}
-
-void zb_ota_server_detach(void)
-{
-    if (s_stack_started) {
-        esp_zigbee_lock_acquire(portMAX_DELAY);
-        if (s_ota_file) {
-            ezb_zcl_ota_upgrade_remove_ota_file(ZBC_GATEWAY_EP_ID, s_ota_file);
-            s_ota_file = EZB_ZCL_OTA_FILE_INVALID_HANDLE;
-        }
-        esp_zigbee_lock_release();
-    }
-    zb_ota_set_offered(false);
 }
 
 /* Whether a device has its receiver on: anything with a lamp's On/Off. Every
@@ -7436,17 +7622,18 @@ static esp_err_t create_gateway_endpoint(void)
     ezb_zcl_basic_cluster_desc_add_attr(basic, EZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID,
                                         (void *)ZBC_MODEL_IDENTIFIER);
 
-    /* A Groups server, so this endpoint can be a member of the groups an IKEA
-     * BILRESA sends to - see join_remote_groups. The stock gateway has only Basic
-     * and Identify, and the stack delivers a group-cast only to members. */
+    /* Keep a Groups server on the gateway endpoint so RemoveAllGroups at
+     * network-up clears legacy BILRESA groups (0x549A..0x549C) from hubs
+     * upgraded from earlier firmware. */
     ezb_zcl_groups_cluster_server_config_t groups_cfg = { .name_support = 0 };
     ESP_RETURN_ON_ERROR(ezb_af_endpoint_add_cluster_desc(
                             ep_desc, ezb_zcl_groups_create_cluster_desc(&groups_cfg,
                                                                         EZB_ZCL_CLUSTER_SERVER)),
                         TAG, "add groups cluster failed");
 
-    /* The OTA Upgrade server devices ask for firmware. One file at a time: the
-     * partition holds one image (see zb_ota.h). */
+    /* The OTA Upgrade server cluster is hosted so ZDO discovery advertises
+     * cluster 0x0019 and Image Notify works; incoming OTA client requests are
+     * intercepted in zcl_raw_frame_handler and answered from zb_ota's ring. */
     ezb_zcl_ota_upgrade_cluster_server_config_t ota_cfg = { .ota_upgrade_file_table_size = 1 };
     ESP_RETURN_ON_ERROR(ezb_af_endpoint_add_cluster_desc(
                             ep_desc, ezb_zcl_ota_upgrade_create_cluster_desc(&ota_cfg, EZB_ZCL_CLUSTER_SERVER)),
@@ -7460,8 +7647,8 @@ static esp_err_t create_gateway_endpoint(void)
      * arrived", so a remote's On/Off or Level command would be invisible to it.
      * This sees every frame, and passes all of them on. */
     ezb_zcl_raw_command_handler_register(zcl_raw_frame_handler);
-    /* Below that, the BILRESA's group-casts - see aps_group_frame_handler. */
-    ezb_apsde_data_indication_handler_register(aps_group_frame_handler);
+    /* Below that, Hue WLED entertainment and Hue dimmer 0xFC00 frames. */
+    ezb_apsde_data_indication_handler_register(aps_frame_handler);
     return ESP_OK;
 }
 
@@ -7538,11 +7725,16 @@ esp_err_t zb_coordinator_stop(void)
     esp_timer_stop(s_retry_timer);
     esp_timer_stop(s_announce_timer);
     esp_timer_stop(s_ota_recheck_timer);
+    esp_timer_stop(s_ota_wait_timer);
     esp_timer_stop(s_channel_timer);
     esp_timer_stop(s_survey_timer);
-    /* The stack's file table goes with it; the mapping stays with zb_ota. */
-    s_ota_file = NULL;
-    zb_ota_set_offered(false);
+    portENTER_CRITICAL(&s_ota_q_mux);
+    s_ota_q_head  = 0;
+    s_ota_q_count = 0;
+    portEXIT_CRITICAL(&s_ota_q_mux);
+    s_ota_wait.active = false;
+    mux_set_survey_mode(false, s_net.channel);
+    thread_mgr_stop();
     return esp_zigbee_stop();
 }
 
@@ -7577,6 +7769,13 @@ esp_err_t zb_coordinator_start(void)
         .name     = "zb_ota_recheck",
     };
     ESP_ERROR_CHECK(esp_timer_create(&ota_recheck_args, &s_ota_recheck_timer));
+
+    const esp_timer_create_args_t ota_wait_args = {
+        .callback = ota_wait_timer_cb,
+        .name     = "zb_ota_wait",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&ota_wait_args, &s_ota_wait_timer));
+    zb_ota_set_callbacks(ota_data_ready_cb, ota_url_ready_cb);
 
     const esp_timer_create_args_t channel_args = {
         .callback = channel_timer_cb,

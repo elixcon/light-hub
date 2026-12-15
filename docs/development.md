@@ -178,7 +178,9 @@ main/
   captive_dns.c      answers every DNS query with the AP address
   zb_coordinator.c   stack task, signals, device interrogation, the command gate and
                      settle reads, remote frames, the Zigbee OTA server
+  thread_mgr.c       OpenThread FTD Leader, local SRP + DNS-SD server, channel sync
   radio_ed.c         restarts an energy scan the 802.15.4 driver never finishes
+  radio_coex.c       frame-level 802.15.4 counters and TX/TX_AT coexistence priority
   settings.c         global preferences, persisted in NVS
   crash_log.c        the last crash: registers, task and stack, kept for the next boot
   device_db.c        device registry, keyed by IEEE address, a record per device in NVS
@@ -187,8 +189,10 @@ main/
   button_db.c        buttons: their source, and all their rules in one pool, in NVS
   light_db.c         wired lights and their wiring, in NVS
   mlight_db.c        Matter lamps: the device and endpoint each one is, in NVS
+  mremote_db.c       Matter remotes: paired Generic Switch nodes and endpoints, in NVS
   mexp_db.c          which Zigbee device endpoints Matter shows on their own, in NVS
   remote.c           what a Zigbee remote's frames mean, as a press; no dependencies
+  matter_switch.c    what Matter Switch (0x003B) events mean, as a press; no dependencies
   colorspace.c       Planckian locus and hue/saturation <-> CIE xy, no dependencies
   curve_db.c         per-light response curves and the monotone cubic that reads them
   lighting.c         turns "light the room to N %" into commands: curves, fades,
@@ -199,9 +203,11 @@ main/
   ntc.c, thermal.c   the NTC reading and the overheat hold on the wired lights
   buttons.c          samples the pins, tells the gestures apart, runs the winning rule
   matter_bridge.cpp  the Matter bridge: one light per group, and devices shown on their own
-  matter_fabric.cpp  the coordinator's own Matter fabric, for the lamps it controls
-  matter_commission.cpp  pairing a Matter device, and finding the lamps on it
-  matter_ctl.cpp     Matter lamps: the command gate, subscriptions, the C API
+  matter_fabric.cpp  the coordinator's own Matter fabric, for the devices it controls
+  matter_ble.cpp     on-demand NimBLE lifecycle (quiesced at boot, enabled only while pairing)
+  matter_srp.cpp     wraps ChipDnssdResolve to resolve local Thread nodes via OpenThread SRP
+  matter_commission.cpp  pairing a Matter light or remote (on-network mDNS or BLE + Thread)
+  matter_ctl.cpp     Matter lights & remotes: command gate, subscriptions, Switch events, C API
   http_server.c      REST API and the embedded page
   auth.c             access keys and the failsafe window
   ota.c              POST /update: the handover to the updater, the multipart parser and flash
@@ -214,6 +220,7 @@ updater/             the updater, the factory app that writes the coordinator's 
   main/updater.c     why it is running: start the coordinator, wait for a file, or stay
   main/convert.c     rewriting another firmware's partition table, or this project's older one
   main/updater_http.c  its page, status, sign-in and POST /update
+components/ieee802154/        native Multi-PAN radio multiplexer (OpenThread + Zigbee on one chip)
 components/partition_layout/  builds the coordinator against partitions.csv less the updater row
 tools/make-shelly-zip.py  packages the bootloader, the table and the updater for a stock Shelly Gen4
 tools/make-release.sh     the release files from a build

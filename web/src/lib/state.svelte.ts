@@ -50,9 +50,11 @@ let dataAt = 0;
 const throttles = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>();
 let offEpoch = 0;                /* bumped on every explicit switch; stale nudges check it */
 let onAuth: ((a: AuthState) => void) | null = null;
+let onStatus: ((s: Status) => void) | null = null;
 let isLocked: () => boolean = () => false;
 
 export const setAuthHooks = (poll: (a: AuthState) => void, locked: () => boolean) => { onAuth = poll; isLocked = locked; };
+export const setStatusHook = (fn: (s: Status) => void) => { onStatus = fn; };
 export const getOffEpoch = () => offEpoch;
 export function setPaused(b: boolean) { paused = b; if (b) clearTimeout(timer); }
 
@@ -210,6 +212,7 @@ export async function refresh() {
     const r = await api<StateResponse | StateUnchanged>(rev ? `/api/state?rev=${encodeURIComponent(rev)}` : "/api/state");
     const { status, auth } = r;
     app.status = status;
+    onStatus?.(status);
     if (status.name && app.name !== status.name) {
       app.name = status.name;
       document.title = status.name;

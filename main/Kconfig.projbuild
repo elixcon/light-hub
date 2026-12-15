@@ -70,11 +70,38 @@ menu "Elixcon Light Hub"
     config ZBC_MAX_MATTER_NODES
         int "Maximum number of paired Matter devices"
         range 1 16
-        default 8
+        default 12
         help
-            A Matter device - a lamp, or a hub with lamps behind it - holds one
+            A Matter device - a lamp, a remote, or a hub with lamps behind it - holds one
             secure session and one subscription for as long as it is paired, which
             costs heap. A hub counts once, however many lamps it has.
+
+    config ZBC_MAX_MATTER_REMOTES
+        int "Maximum number of paired Matter remotes (switches)"
+        range 1 16
+        default 8
+        help
+            Each paired Matter Generic Switch device (such as an IKEA BILRESA over
+            Thread) takes one row in mremote_db. Changing it changes nothing stored:
+            the table is kept by count.
+
+    config ZBC_MAX_MATTER_SWITCH_EPS
+        int "Maximum Switch endpoints per Matter remote"
+        range 1 16
+        default 12
+        help
+            Covers multi-channel Matter switches such as the IKEA BILRESA scroll
+            wheel (9 switch endpoints across 3 channels).
+
+    config ZBC_THREAD
+        bool "Thread (parallel 802.15.4 with Zigbee) and direct BLE commissioning"
+        depends on OPENTHREAD_ENABLED
+        default y
+        help
+            Run a local OpenThread FTD network in parallel with the Zigbee
+            coordinator on the single 802.15.4 radio via components/ieee802154
+            hardware Multi-PAN, and commission factory-new Matter-over-Thread
+            devices (such as IKEA Kajplats and Bilresa) directly via on-demand BLE.
 
     config ZBC_MAX_MATTER_EXPOSED
         int "Maximum number of Matter endpoints for devices shown on their own"

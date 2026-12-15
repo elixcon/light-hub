@@ -71,6 +71,7 @@
 #include "group_db.h"
 #include "heap_watch.h"
 #include "lighting.h"
+#include "matter_ble.h"
 #include "matter_bridge.h"
 #include "matter_ctl.h"
 #include "mexp_db.h"
@@ -3069,6 +3070,10 @@ esp_err_t matter_bridge_start(void)
         return err;
     }
 
+    /* BLE is only used on demand during direct BLE-to-Thread commissioning;
+     * quiesce NimBLE immediately so its heap and radio airtime stay free. */
+    matter_ble_boot_quiesce();
+
     {
         lock::ScopedChipStackLock lock(portMAX_DELAY);
 #if CONFIG_ZBC_HEAP_WATCH
@@ -3102,6 +3107,18 @@ esp_err_t matter_bridge_start(void)
             resume_bridged();
         } else {
             ESP_LOGE(TAG, "Bridge did not initialise: %s", esp_err_to_name(err));
+        }
+
+        /* With CONFIG_CHIP_ENABLE_PAIRING_AUTOSTART=n, Server::Init() does not
+         * auto-open a kAllSupported (BLE + DNS-SD) window at boot. Open a
+         * DNS-SD-only 15-minute window when no controllers are paired yet so
+         * the bridge stays pairable over Wi-Fi while BLE remains quiesced. */
+        if (chip::Server::GetInstance().GetFabricTable().FabricCount() == 0) {
+            chip::CommissioningWindowManager &mgr = chip::Server::GetInstance().GetCommissioningWindowManager();
+            if (!mgr.IsCommissioningWindowOpen()) {
+                (void)mgr.OpenBasicCommissioningWindow(chip::System::Clock::Seconds32(15 * 60),
+                                                       chip::CommissioningWindowAdvertisement::kDnssdOnly);
+            }
         }
     }
 

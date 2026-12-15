@@ -1,8 +1,10 @@
 # Matter
 
 The coordinator works with Matter in two directions. As a bridge, it shows your rooms to Apple Home,
-Home Assistant or Alexa. As a controller, it adds Matter lamps you already have and uses them like
-Zigbee lamps.
+Home Assistant or Alexa. As a controller, it pairs Matter lights and Matter remotes — both
+factory-new Matter-over-Thread devices (such as IKEA KAJPLATS lights and IKEA BILRESA remotes) on
+its own Thread network and Matter devices already in another app — and uses them like Zigbee
+devices.
 
 ## The bridge
 
@@ -83,34 +85,42 @@ remote one for itself and one per button (`CONFIG_ZBC_MAX_MATTER_EXPOSED`). The 
 for is not shared, and why. A light that turns out to be able to do more than it could when it was shared, colour
 discovered later for instance, gets it at the next restart, under the same identity.
 
-## Matter lamps
+## Matter lights and remotes
 
-The coordinator is also a Matter controller. A Matter lamp you already have in Apple Home, Home
-Assistant or another app becomes a light here, like a Zigbee lamp: it goes into rooms, takes
-response curves, fades, *Warm while off* and Adaptive Lighting, answers buttons and remotes, and is
-shared back out through the bridge. It stays in its own app as well.
+The coordinator is also a Matter controller with its own built-in Thread Leader network running in
+parallel with Zigbee on the same 802.15.4 radio (see [Radio and Wi-Fi](radio.md#zigbee-and-thread-on-one-radio)).
+A paired Matter light becomes a light here, like a Zigbee lamp: it goes into rooms, takes response
+curves, fades, *Warm while off* and Adaptive Lighting, answers buttons and remotes, and is shared
+back out through the bridge. A paired Matter Generic Switch remote (such as IKEA BILRESA E2489 or
+E2490) appears on the *Remotes* page and drives rooms and lights through the same button rules.
 
-Lamps on Wi-Fi, lamps on Thread (reached through your border router, such as a HomePod) and hubs are
-all added the same way. A hub such as a Hue Bridge brings every lamp behind it.
+Two kinds of Matter devices can be paired:
 
-1. In Apple Home, open the lamp (or the hub), go to its settings and choose *Turn On Pairing Mode*.
-   Other apps call this sharing or linking to another service. It shows a code that works for a few
-   minutes.
-2. On the *Lights* page press *+*, choose *Add a Matter lamp* and type in the code. The coordinator finds the
-   device on your network, pairs it and reads which of its endpoints are lights. On Wi-Fi this takes
-   a few seconds.
+- **Factory-new Matter-over-Thread lights and remotes** (such as IKEA KAJPLATS bulbs and IKEA BILRESA
+  remotes), with no external border router or app needed. Press *+* on *Lights* (*Add a Matter
+  light*) or *Remotes* (*Pair a Matter remote*), and enter the device's Matter QR payload (`MT:…`)
+  or 11-digit setup code. The coordinator temporarily enables Bluetooth LE just for the pairing
+  handshake, provisions the device onto its local Thread network, shuts Bluetooth LE back down to
+  reclaim RAM and radio airtime, resolves the device via its on-chip Thread SRP server, and
+  discovers its light and switch endpoints.
+- **Devices already in Apple Home, Home Assistant or another app** (on Wi-Fi, on an external Thread
+  border router, or behind a hub such as a Hue Bridge). Open the device in that app, choose *Turn On
+  Pairing Mode* (or *Share device*), and enter the temporary code on *Lights → + → Add a Matter
+  light*. The coordinator finds the device on the local network and shares it alongside the original
+  app.
 
-Pairing is over the network only. The device's certificate is not checked, and the light's page says
-so. A lamp added to a hub later appears after *Rescan device* on any of the hub's lamps.
+The device's certificate is not checked, and the light's page says so. A lamp added to a hub later
+appears after *Rescan device* on any of the hub's lamps.
 
-Removing the last lamp of a device tells the device to forget the coordinator. If the device is
-unplugged at the time, also remove the coordinator in the device's own app, or the entry stays in
-the lamp's fabric table, which usually has room for five.
+Removing the last light or remote of a Matter node tells the device to forget the coordinator. If
+the device is unplugged or asleep at the time, reset the device (or remove the coordinator in its
+other app) so the entry does not stay in its fabric table, which usually has room for five.
 
-A Matter lamp's state comes from a subscription, one per device however many lamps it has, so a
-change made in another app shows here at once. A device whose subscription has been down for 30 s
-answers commands with `503`, and the coordinator tries it again at least once a minute until it
-answers.
+A Matter device's state and button presses arrive over a subscription, one per node however many
+endpoints it has. Sleepy Thread remotes (ICD devices such as BILRESA) use an ICD-friendly
+subscription interval and deduplicate events by `EventNumber` so presses are never dropped or
+replayed across wake cycles. A lamp whose subscription has been down for 30 s answers commands with
+`503`, and the coordinator tries it again at least once a minute until it answers.
 
-Re-pairing a device makes new lights, so its rooms and curves have to be set up again. A rescan adds
-lamps that a hub has gained but does not remove ones it has dropped.
+Re-pairing a device makes new lights or remotes, so its rooms, curves or button rules have to be set
+up again. A rescan adds endpoints that a hub has gained but does not remove ones it has dropped.

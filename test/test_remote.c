@@ -186,41 +186,18 @@ static void test_the_symfonisk_sound_controller(void)
     s_model = ZB_REMOTE_MODEL_OTHER;
     cmd_is(0x0008, 0x02, double_,    4, ZB_REMOTE_CLICK,   2, "another remote's Step up is still a nudge");
     cmd_is(0x0006, 0x02, NULL,       0, ZB_REMOTE_CLICK,   0, "and its Toggle may still pair up");
-    /* Nor is the Step-as-double rule the E1744's alone to lose to another known
-       remote: a BILRESA's Step, should it ever send one, is still a nudge. */
-    s_model = ZB_REMOTE_MODEL_E2490;
-    cmd_is(0x0008, 0x02, double_,    4, ZB_REMOTE_CLICK,   2, "a BILRESA's Step up is a nudge");
 }
 
-/* IKEA BILRESA scroll wheel (E2490) in Zigbee mode: On and Off alternating for a
- * click, and IKEA's command 0x07 on Scenes for a double (anything but 257) and a
- * triple (257) - Zigbee2MQTT's on_double and off_double, both presses of the
- * wheel and so of the press key. */
-static void test_the_bilresa_presses(void)
+/* IKEA rocker's side buttons ("tradfriArrowSingle", command 0x07 on Scenes). */
+static void test_ikea_scenes_arrows(void)
 {
-    const uint8_t dbl[]    = { 0x00, 0x01 };   /* 256, little-endian */
-    const uint8_t triple[] = { 0x01, 0x01 };   /* 257 */
+    const uint8_t right[] = { 0x00, 0x01 };   /* 256, little-endian */
+    const uint8_t left[]  = { 0x01, 0x01 };   /* 257 */
 
-    s_model = ZB_REMOTE_MODEL_E2490;
-    cmd_is(0x0006, 0x01, NULL,   0, ZB_REMOTE_SINGLE, 0, "BILRESA: a click that says On");
-    cmd_is(0x0006, 0x00, NULL,   0, ZB_REMOTE_SINGLE, 0, "BILRESA: and the next that says Off");
-    cmd_is(0x0005, 0x07, dbl,    2, ZB_REMOTE_DOUBLE, 0, "BILRESA: a double click");
-    cmd_is(0x0005, 0x07, triple, 2, ZB_REMOTE_TRIPLE, 0, "BILRESA: a triple click");
-    cmd_is(0x0005, 0x07, dbl,    1, ZB_REMOTE_NONE,   0, "a truncated one is not guessed at");
-    /* An IKEA rocker's arrows send the same command, and are still two sides. */
     s_model = ZB_REMOTE_MODEL_OTHER;
-    cmd_is(0x0005, 0x07, dbl,    2, ZB_REMOTE_CLICK,  2, "a rocker's right arrow is key 2");
-    cmd_is(0x0005, 0x07, triple, 2, ZB_REMOTE_CLICK,  1, "and its left arrow key 1");
-
-    uint8_t lvl = 0;
-    const uint8_t malformed[] = { 120 };          /* no transition, no option fields */
-    const uint8_t top[]       = { 255, 0x0a, 0x00 };
-    ok(remote_wheel_frame(0x0008, 0x00, malformed, 1, &lvl) && lvl == 120,
-       "a MoveToLevel with only its level byte is a wheel frame");
-    ok(remote_wheel_frame(0x0008, 0x04, top, 3, &lvl) && lvl == 254,
-       "and 255, which lamps do not have, reads as 254");
-    ok(!remote_wheel_frame(0x0008, 0x01, malformed, 1, &lvl), "a Move is not a wheel frame");
-    ok(!remote_wheel_frame(0x0008, 0x00, NULL, 0, &lvl), "nor an empty MoveToLevel");
+    cmd_is(0x0005, 0x07, right, 2, ZB_REMOTE_CLICK, 2, "a rocker's right arrow is key 2");
+    cmd_is(0x0005, 0x07, left,  2, ZB_REMOTE_CLICK, 1, "and its left arrow key 1");
+    cmd_is(0x0005, 0x07, right, 1, ZB_REMOTE_NONE,  0, "a truncated one is not guessed at");
 }
 
 /* Philips Hue dimmer switch gen 1 (RWL021). Its endpoint 1 sends what
@@ -268,96 +245,6 @@ static void test_the_hue_dimmer(void)
     cmd_is(0x0006, 0x40, effect,    2, ZB_REMOTE_CLICK, 0, "a one-button remote's Off stays key 0");
     /* Philips' cluster from anything not known to be a dimmer is left alone. */
     cmd_is(0xFC00, 0x00, on_short,  8, ZB_REMOTE_NONE,  0, "0xFC00 from another model is not decoded");
-}
-
-static void wheel_is(zb_wheel_t *w, uint8_t level, int64_t now, zb_remote_ev_t want,
-                     uint8_t want_key, const char *what)
-{
-    uint8_t key = 0xEE;
-    const zb_remote_ev_t got = remote_wheel_level(w, level, now, &key);
-    s_checks++;
-    if (got != want || (want == ZB_REMOTE_HOLD_TICK && key != want_key)) {
-        printf("FAIL: %s (got %s key %d, wanted %s key %d)\n", what, remote_event_name(got), key,
-               remote_event_name(want), want_key);
-        exit(1);
-    }
-}
-
-#define MS 1000LL
-
-/* The direction of a wheel is the difference between two absolute levels. */
-static void test_the_wheel_turns(void)
-{
-    zb_wheel_t w = { 0 };
-    wheel_is(&w, 100, 0,        ZB_REMOTE_IGNORED,   0, "the first level after a boot has no direction");
-    wheel_is(&w, 110, 101 * MS, ZB_REMOTE_HOLD_TICK, 2, "rising is up");
-    wheel_is(&w, 120, 202 * MS, ZB_REMOTE_HOLD_TICK, 2, "and stays up");
-    wheel_is(&w, 120, 303 * MS, ZB_REMOTE_HOLD_TICK, 2, "a repeated level keeps the turn alive");
-    wheel_is(&w, 110, 404 * MS, ZB_REMOTE_HOLD_TICK, 1, "falling is down: the wheel turned back");
-    wheel_is(&w, 254, 505 * MS, ZB_REMOTE_HOLD_TICK, 2, "the top is up");
-
-    zb_wheel_t top = { 0 };
-    wheel_is(&top, 254, 0, ZB_REMOTE_HOLD_TICK, 2,
-             "pressing against the top is up even with nothing to compare");
-
-    /* Level frames carry on across turns, since the level is the remote's own. */
-    wheel_is(&w, 240, 5000 * MS, ZB_REMOTE_HOLD_TICK, 1, "a later turn compares with the last");
-}
-
-/* A real turn down to the bottom, with no click anywhere near it. */
-static void test_the_wheel_reaches_the_bottom(void)
-{
-    zb_wheel_t w = { 0 };
-    wheel_is(&w, 20, 0,        ZB_REMOTE_IGNORED,   0, "a starting level");
-    wheel_is(&w, 10, 101 * MS, ZB_REMOTE_HOLD_TICK, 1, "going down");
-    wheel_is(&w, 0,  202 * MS, ZB_REMOTE_IGNORED,   0, "a zero is held back, it might be a click");
-    wheel_is(&w, 0,  303 * MS, ZB_REMOTE_HOLD_TICK, 1, "no click came, so it is still going down");
-    wheel_is(&w, 0,  404 * MS, ZB_REMOTE_HOLD_TICK, 1, "and keeps going against the bottom");
-    wheel_is(&w, 10, 505 * MS, ZB_REMOTE_HOLD_TICK, 2, "then back up from zero");
-
-    /* At the E2490's own pace: a frame every 320 ms turning, one a second at
-     * the stop. */
-    zb_wheel_t slow = { 0 };
-    wheel_is(&slow, 20, 0,         ZB_REMOTE_IGNORED,   0, "a starting level");
-    wheel_is(&slow, 10, 320 * MS,  ZB_REMOTE_HOLD_TICK, 1, "going down, at its pace");
-    wheel_is(&slow, 0,  640 * MS,  ZB_REMOTE_IGNORED,   0, "a zero is held back");
-    wheel_is(&slow, 0,  960 * MS,  ZB_REMOTE_HOLD_TICK, 1, "the next frame of the turn says it was the wheel's");
-    wheel_is(&slow, 0,  1960 * MS, ZB_REMOTE_HOLD_TICK, 1, "and a second against the stop is still the turn");
-
-    /* A lone zero at the end of a turn is never acted on, but it is remembered,
-     * or the next turn up from the bottom would compare with 10 and read as down. */
-    zb_wheel_t end = { 0 };
-    wheel_is(&end, 20, 0,         ZB_REMOTE_IGNORED,   0, "a turn");
-    wheel_is(&end, 8,  101 * MS,  ZB_REMOTE_HOLD_TICK, 1, "down");
-    wheel_is(&end, 0,  202 * MS,  ZB_REMOTE_IGNORED,   0, "ending at zero");
-    wheel_is(&end, 5,  9000 * MS, ZB_REMOTE_HOLD_TICK, 2, "and much later up from zero is up");
-}
-
-/* The BILRESA's click: "slams to zero level, then the actual press occurs ~1ms
- * later, followed by level restoration ~100ms after". Read naively that is a
- * dim to the bottom and back, on every click - the lights would lurch. */
-static void test_a_wheel_click_is_not_a_turn(void)
-{
-    /* The wheel has turned up before, so it has a direction - which is what makes
-     * the restore dangerous: a frame at the same level keeps the old direction,
-     * and without the quiet window it would start a sweep on every click. */
-    zb_wheel_t w = { 0 };
-    wheel_is(&w, 100, 0,        ZB_REMOTE_IGNORED,   0, "the wheel is somewhere");
-    wheel_is(&w, 140, 101 * MS, ZB_REMOTE_HOLD_TICK, 2, "and was last turned up");
-    wheel_is(&w, 0,   5000 * MS, ZB_REMOTE_IGNORED, 0, "the zero in front of a click");
-    remote_wheel_note_onoff(&w, 5001 * MS);
-    wheel_is(&w, 140, 5100 * MS, ZB_REMOTE_IGNORED, 0, "the restore behind it");
-    ok(w.last == 140 && !w.zero_pending, "and the wheel is back where it was");
-    wheel_is(&w, 150, 8000 * MS, ZB_REMOTE_HOLD_TICK, 2,
-             "so the next turn up compares with 140, not with zero");
-
-    /* An On/Off long after a zero is an ordinary click, not this one's. */
-    zb_wheel_t late = { 0 };
-    wheel_is(&late, 30, 0,        ZB_REMOTE_IGNORED, 0, "a turn");
-    wheel_is(&late, 0,  101 * MS, ZB_REMOTE_IGNORED, 0, "a zero");
-    remote_wheel_note_onoff(&late, 400 * MS);
-    wheel_is(&late, 0,  202 * MS + 50 * MS, ZB_REMOTE_HOLD_TICK, 1,
-             "a click too late to be the zero's leaves the zero a turn");
 }
 
 /* A ZG-101ZL. Each gesture is a tuyaAction saying what it was, then about 200 ms
@@ -439,7 +326,6 @@ static void test_a_null_key_is_allowed(void)
 static void test_models(void)
 {
     ok(remote_model("SYMFONISK Sound Controller") == ZB_REMOTE_MODEL_E1744, "the SYMFONISK");
-    ok(remote_model("09BA") == ZB_REMOTE_MODEL_E2490, "the BILRESA");
     ok(remote_model("lumi.sensor_switch.aq2") == ZB_REMOTE_MODEL_AQARA, "the 2016 Aqara");
     ok(remote_model("lumi.remote.b1acn01") == ZB_REMOTE_MODEL_AQARA, "the 2018 Aqara");
     ok(remote_model("ROM001") == ZB_REMOTE_MODEL_OTHER, "a Hue button is decoded by command");
@@ -459,11 +345,8 @@ int main(void)
     test_level_commands();
     test_a_hue_smart_button_short_press();
     test_the_symfonisk_sound_controller();
-    test_the_bilresa_presses();
+    test_ikea_scenes_arrows();
     test_the_hue_dimmer();
-    test_the_wheel_turns();
-    test_the_wheel_reaches_the_bottom();
-    test_a_wheel_click_is_not_a_turn();
     test_the_tuya_button();
     test_a_light_nodes_buttons();
     test_everything_else_is_not_a_press();

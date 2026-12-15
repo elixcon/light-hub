@@ -37,7 +37,7 @@
 
 	/* A known remote's key lists only the gestures it can send, by their names. */
 	const known = $derived(knownRemote(data.devices.find((d) => d.ieee === b.ieee)));
-	const gestures = $derived(b.source === "zigbee" && live ? gesturesFor(b.key, known, live.events) : GESTURES);
+	const gestures = $derived(b.source === "zigbee" && live ? gesturesFor(b.key, known, live.events, b.ep) : GESTURES);
 
 	/* Seeded once per button; the poll must not wipe half-made edits. */
 	$effect(() => {
@@ -72,7 +72,7 @@
 			if (!b.ieee) return { dot: "", text: "No remote yet. Press the button below, then press the remote." };
 			const heard = live && live.source === "zigbee" && live.ieee === b.ieee && live.last_event_ms != null
 				? ` — last heard ${ago(live.last_event_ms)}` : "";
-			return { dot: "", text: `${remoteName(b.ieee, data.devices)} · ${keyName(b.key, known)}${b.ep !== 1 ? ` · endpoint ${b.ep}` : ""}${heard}` };
+			return { dot: "", text: `${remoteName(b.ieee, data.devices)} · ${keyName(b.key, known, b.ep)}${b.ep !== 1 ? ` · endpoint ${b.ep}` : ""}${heard}` };
 		}
 		if (b.gpio === null) return { dot: "", text: "Pick a pin and this line will show what it is reading." };
 		if (!live || live.gpio !== b.gpio || live.level == null) return { dot: "off", text: `Save, and this will show what GPIO ${b.gpio} reads.` };

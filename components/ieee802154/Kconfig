@@ -1,0 +1,12 @@
+source "$IDF_PATH/components/ieee802154/Kconfig"
+
+config IEEE802154_RADIO_MUX
+    bool "Enable IEEE 802.15.4 dual-stack Radio Multiplexer (OpenThread + Zigbee)"
+    depends on IEEE802154_ENABLED && IEEE802154_MULTI_PAN_ENABLE && OPENTHREAD_ENABLED && ZB_ENABLED
+    default y
+    help
+        Virtualize the single ESP32-C6/H2 IEEE 802.15.4 radio across OpenThread
+        (ESP_IEEE802154_MULTIPAN_0) and Zigbee (ESP_IEEE802154_MULTIPAN_1) with
+        hardware Multi-PAN filtering, TX arbitration, RX PAN routing + refcounting,
+        and channel synchronization. Disabled automatically for single-stack builds
+        (Light Node and updater).

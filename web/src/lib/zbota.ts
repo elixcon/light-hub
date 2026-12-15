@@ -1,7 +1,9 @@
 /* Firmware for Zigbee devices, from the Zigbee2MQTT OTA index
- * (github.com/Koenkk/zigbee-OTA). The browser does the internet part: it reads
- * the index, picks the image for a device, downloads it and strips any wrapper,
- * and uploads a plain OTA file to the coordinator, which never talks to GitHub.
+ * (github.com/Koenkk/zigbee-OTA). The browser reads the index and picks the
+ * matching URL for a device; the coordinator streams the image directly over
+ * HTTP/HTTPS Range requests through a 32 KiB flash ring buffer. Local files
+ * picked from the user's computer are unwrapped here with trimOta() and pushed
+ * in 4 KiB-aligned chunks on demand.
  *
  * Pure functions only, so `npm test` runs them without a browser. The flow that
  * uses them is in zbota.svelte.ts. */
@@ -153,3 +155,10 @@ export function checkAgainstEntry(h: OtaHeader, e: IndexEntry): string | null {
 }
 
 export const kb = (bytes: number) => `${Math.ceil(bytes / 1024)} KB`;
+
+/* Base64-encodes a short byte slice (e.g. a 56-69 byte Zigbee OTA header). */
+export function bytesToBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.byteLength; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}

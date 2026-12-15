@@ -13,7 +13,7 @@ function(zbc_wrap_radio_coex radio_coex_c)
     endforeach()
     idf_component_get_property(zbc_i154_dir ieee802154 COMPONENT_DIR)
     set_source_files_properties("${radio_coex_c}" PROPERTIES
-        INCLUDE_DIRECTORIES "${zbc_i154_dir}/private_include")
+        INCLUDE_DIRECTORIES "${zbc_i154_dir}/private_include;$ENV{IDF_PATH}/components/ieee802154/private_include")
 endfunction()
 
 # The UI is embedded gzipped and served with Content-Encoding: gzip - about a

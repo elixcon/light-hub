@@ -30,6 +30,8 @@ static void not_a_light(const char *what, const uint8_t ieee[8])
            (unsigned)zbc_light_id_from_ieee(ieee));
     EXPECT(zbc_mlight_id_from_ieee(ieee) == 0, "%s was taken for Matter lamp %u", what,
            (unsigned)zbc_mlight_id_from_ieee(ieee));
+    EXPECT(zbc_mremote_id_from_ieee(ieee) == 0, "%s was taken for Matter remote %u", what,
+           (unsigned)zbc_mremote_id_from_ieee(ieee));
 }
 
 int main(void)
@@ -50,6 +52,15 @@ int main(void)
                (unsigned)zbc_mlight_id_from_ieee(a));
         EXPECT(zbc_light_id_from_ieee(a) == 0, "Matter lamp %u was taken for wired light %u", id,
                (unsigned)zbc_light_id_from_ieee(a));
+        EXPECT(zbc_mremote_id_from_ieee(a) == 0, "Matter lamp %u was taken for Matter remote %u", id,
+               (unsigned)zbc_mremote_id_from_ieee(a));
+        zbc_mremote_ieee((uint16_t)id, a);
+        EXPECT(zbc_mremote_id_from_ieee(a) == id, "Matter remote id %u came back as %u", id,
+               (unsigned)zbc_mremote_id_from_ieee(a));
+        EXPECT(zbc_light_id_from_ieee(a) == 0, "Matter remote %u was taken for wired light %u", id,
+               (unsigned)zbc_light_id_from_ieee(a));
+        EXPECT(zbc_mlight_id_from_ieee(a) == 0, "Matter remote %u was taken for Matter lamp %u", id,
+               (unsigned)zbc_mlight_id_from_ieee(a));
     }
 
     /* Locally administered, unicast: the two bits that keep it out of the range
@@ -60,6 +71,9 @@ int main(void)
     zbc_mlight_ieee(1, a);
     EXPECT(a[0] & 0x02, "the Matter prefix is not locally administered (0x%02x)", a[0]);
     EXPECT(!(a[0] & 0x01), "the Matter prefix is a group address (0x%02x)", a[0]);
+    zbc_mremote_ieee(1, a);
+    EXPECT(a[0] & 0x02, "the Matter remote prefix is not locally administered (0x%02x)", a[0]);
+    EXPECT(!(a[0] & 0x01), "the Matter remote prefix is a group address (0x%02x)", a[0]);
 
     /* Real device addresses, and the coordinator's own. */
     not_a_light("the coordinator", (const uint8_t[8]){ 0x40, 0x4c, 0xca, 0xff, 0xfe, 0x49, 0x4d, 0x78 });

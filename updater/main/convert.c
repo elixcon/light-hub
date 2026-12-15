@@ -270,13 +270,16 @@ typedef enum {
     CV_RELAYOUT_KEEP,           /* our own older table, but the installed coordinator is longer than the new `app` */
 } cv_relayout_t;
 
-/* Whether the table on the flash is this project's own from before a partition
- * was cut from the end of `app`, so that writing the new table is all it takes:
+/* Whether the table on the flash is this project's own older layout, so that
+ * writing the new table is all it takes:
  *
- *  - `app` (the one ota_0) keeps its label and offset, and ends earlier;
- *  - every other old row is in the new table unchanged - label, type, subtype,
- *    offset and size;
- *  - every new row lies in the span `app` gave up.
+ *  - `app` (the one ota_0) keeps its label and offset;
+ *  - every other non-`zb_ota` row is in the new table unchanged - label, type,
+ *    subtype, offset and size;
+ *  - either `app` gave up space at its end for new partition(s) (old layout
+ *    without `zb_ota`), OR an existing `zb_ota` (type 0x40, subtype 0x00) at
+ *    the end of `app` shrinks to a smaller ring buffer at the exact same tail
+ *    end, returning that space to `app`.
  *
  * Then nothing moves and nothing is erased: the Zigbee network, the paired
  * devices, the keys, the Wi-Fi and the Matter fabrics stay exactly where they
@@ -292,14 +295,21 @@ static cv_relayout_t cv_relayout_check(const cv_part_t *nt, int n_new, const cv_
     if (n_new <= 0 || n_old <= 0) {
         return CV_RELAYOUT_NOT_OURS;
     }
-    const cv_part_t *new_app = NULL;
-    const cv_part_t *old_app = NULL;
+    const cv_part_t *new_app    = NULL;
+    const cv_part_t *old_app    = NULL;
+    const cv_part_t *new_zb_ota = NULL;
+    const cv_part_t *old_zb_ota = NULL;
     for (int i = 0; i < n_new; i++) {
         if (nt[i].type == CV_TYPE_APP && nt[i].subtype == CV_SUBTYPE_OTA_0) {
             if (new_app) {
                 return CV_RELAYOUT_NOT_OURS;
             }
             new_app = &nt[i];
+        } else if (strcmp(nt[i].label, "zb_ota") == 0 && nt[i].type == 0x40 && nt[i].subtype == 0x00) {
+            if (new_zb_ota) {
+                return CV_RELAYOUT_NOT_OURS;
+            }
+            new_zb_ota = &nt[i];
         }
     }
     for (int i = 0; i < n_old; i++) {
@@ -308,22 +318,36 @@ static cv_relayout_t cv_relayout_check(const cv_part_t *nt, int n_new, const cv_
                 return CV_RELAYOUT_NOT_OURS;
             }
             old_app = &ot[i];
+        } else if (strcmp(ot[i].label, "zb_ota") == 0 && ot[i].type == 0x40 && ot[i].subtype == 0x00) {
+            if (old_zb_ota) {
+                return CV_RELAYOUT_NOT_OURS;
+            }
+            old_zb_ota = &ot[i];
         }
     }
-    if (!new_app || !old_app || strcmp(new_app->label, old_app->label) != 0 || new_app->addr != old_app->addr ||
-        new_app->size >= old_app->size) {
+    if (!new_app || !old_app || strcmp(new_app->label, old_app->label) != 0 || new_app->addr != old_app->addr) {
         return CV_RELAYOUT_NOT_OURS;
+    }
+
+    const bool shrink_ring = old_zb_ota && new_zb_ota && new_zb_ota->size > 0 && new_zb_ota->size < old_zb_ota->size &&
+                             old_zb_ota->addr == old_app->addr + old_app->size &&
+                             new_zb_ota->addr == new_app->addr + new_app->size &&
+                             new_zb_ota->addr + new_zb_ota->size == old_zb_ota->addr + old_zb_ota->size;
+    if (!shrink_ring) {
+        if (old_zb_ota || new_app->size >= old_app->size) {
+            return CV_RELAYOUT_NOT_OURS;
+        }
     }
     const cv_range_t gap = { new_app->addr + new_app->size, old_app->addr + old_app->size };
 
     int kept = 0;
     for (int i = 0; i < n_old; i++) {
-        if (&ot[i] == old_app) {
+        if (&ot[i] == old_app || (shrink_ring && &ot[i] == old_zb_ota)) {
             continue;
         }
         const cv_part_t *match = NULL;
         for (int j = 0; j < n_new; j++) {
-            if (&nt[j] != new_app && strcmp(nt[j].label, ot[i].label) == 0) {
+            if (&nt[j] != new_app && !(shrink_ring && &nt[j] == new_zb_ota) && strcmp(nt[j].label, ot[i].label) == 0) {
                 match = &nt[j];
                 break;
             }
@@ -333,6 +357,12 @@ static cv_relayout_t cv_relayout_check(const cv_part_t *nt, int n_new, const cv_
             return CV_RELAYOUT_NOT_OURS;
         }
         kept++;
+    }
+    if (shrink_ring) {
+        if (kept + 2 != n_new || kept + 2 != n_old) {
+            return CV_RELAYOUT_NOT_OURS;
+        }
+        return app_image_len > new_app->size ? CV_RELAYOUT_KEEP : CV_RELAYOUT_GO;
     }
     int added = 0;
     for (int j = 0; j < n_new; j++) {

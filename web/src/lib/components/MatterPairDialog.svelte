@@ -22,14 +22,16 @@
 	/* What each step is, in words - `step` is the firmware's name for it. */
 	const STEPS: Record<string, string> = {
 		find: "Looking for the device on the network",
+		ble: "Looking for the device over Bluetooth",
 		pase: "Connecting with the code",
 		arm: "Connecting with the code",
 		csr: "Handing over this box's certificate",
 		root: "Handing over this box's certificate",
 		noc: "Handing over this box's certificate",
+		thread: "Joining this box's Thread network",
 		case: "Connecting on this box's own network",
 		complete: "Finishing the pairing",
-		read: "Finding the lamps on it",
+		read: "Finding the lights and switches on it",
 	};
 
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -46,7 +48,10 @@
 			}
 			busy = false;
 			if (p.state === "done") {
-				toast(`Paired: ${plural(p.lamps, "lamp")}`);
+				const parts: string[] = [];
+				if (p.lamps) parts.push(plural(p.lamps, "lamp"));
+				if (p.remotes) parts.push(plural(p.remotes, "remote"));
+				toast(`Paired: ${parts.join(", ") || "device"}`);
 				code = "";
 				open = false;
 				refresh();
@@ -81,12 +86,12 @@
 <Dialog.Root {open} onOpenChange={(o) => { if (!busy) open = o; }}>
 	<Dialog.Content class="max-h-[90vh] overflow-y-auto">
 		<Dialog.Header>
-			<Dialog.Title>Add a Matter lamp</Dialog.Title>
-			<Dialog.Description>A lamp that is already in another app, or a hub such as a Hue Bridge with its lamps.</Dialog.Description>
+			<Dialog.Title>Add a Matter device</Dialog.Title>
+			<Dialog.Description>A factory-new Thread light or remote (such as IKEA KAJPLATS or BILRESA), or a Matter device already in another app.</Dialog.Description>
 		</Dialog.Header>
 		<ol class="text-muted-foreground list-decimal space-y-1.5 pl-5 text-sm">
-			<li>In Apple Home, open the lamp (or the hub), go to its settings and choose <b>Turn On Pairing Mode</b>. Other apps call it sharing or linking to another service.</li>
-			<li>Type the code it shows below. It works for a few minutes.</li>
+			<li><b>Factory-new Thread device:</b> power it on or put it into pairing mode and enter the 11-digit code or <span class="font-mono">MT:…</span> QR code printed on it. Bluetooth is enabled automatically during pairing.</li>
+			<li><b>Already in another app:</b> choose <b>Turn On Pairing Mode</b> (or sharing) in that app and enter the temporary code below.</li>
 		</ol>
 		<form class="flex gap-2" onsubmit={(ev) => { ev.preventDefault(); pair(); }}>
 			<Input bind:value={code} placeholder="1234-567-8901 or MT:…" autocomplete="off" disabled={busy} class="font-mono" />
@@ -99,8 +104,8 @@
 			<p class="text-destructive text-sm">{error}</p>
 		{/if}
 		<p class="text-muted-foreground text-xs">
-			Each light on the device becomes a light here, for rooms, curves and buttons like any other.
-			The lamp stays in its other app too. Its certificate is not checked.
+			Lights appear on the Lights page for rooms, curves and buttons; switches appear on Remotes.
+			Its certificate is not checked.
 		</p>
 		<Dialog.Footer>
 			<Button variant="ghost" disabled={busy} onclick={() => (open = false)}>Close</Button>
