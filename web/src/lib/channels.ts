@@ -13,6 +13,8 @@
  * network it is associated with is fought over by its own two halves. Every
  * channel our SSID is seen on counts - an access point may roam between them. */
 
+import type { Device, Endpoint } from "./types.ts";
+
 export const ZIGBEE_CHANNELS = Array.from({ length: 16 }, (_, i) => 11 + i);
 /* The Zigbee Light Link channels: Touchlink looks there first, and a Hue bridge
  * uses nothing else. Any Zigbee 3.0 device works on all sixteen, but some find
@@ -192,4 +194,26 @@ export function verdict(ranked: ChannelRating[], current?: number | null): strin
   return best.channel === current
     ? `${lead} You are already on the quietest channel, ${best.channel}. ${tail}`
     : `${lead} Channel ${best.channel} is the quietest. ${tail}`;
+}
+
+/* The lights that would miss a move made now. Wired ones have no network, and a
+ * remote sleeps: its being quiet says nothing. */
+type MoveDevice = Pick<Device, "name" | "online" | "source" | "needs_pairing"> & { endpoints: Pick<Endpoint, "features">[] };
+export const silentLights = (devices: MoveDevice[]): string[] => devices
+  .filter((d) => !d.online && d.source !== "gpio" && !d.needs_pairing &&
+    d.endpoints.some((e) => e.features.includes("onoff") && !e.features.includes("switch")))
+  .map((d) => d.name);
+
+/* What to know before a move, one paragraph each. A device that misses it stays
+ * on the old channel: a Thread one goes on asking there, where the coordinator,
+ * whose radio keeps to one channel, cannot answer. */
+export function moveWarning(from: number, to: number, thread: boolean, devices: MoveDevice[]): string {
+  const silent = silentLights(devices);
+  const named = silent.slice(0, 5).join(", ") + (silent.length > 5 ? ` and ${silent.length - 5} more` : "");
+  return [
+    `Move the Zigbee ${thread ? "and Thread networks" : "network"} from channel ${from} to ${to}? Lamps follow within about ten seconds.`,
+    `First make sure that every lamp has power${thread ? ", Matter lamps on Thread too" : ""}. One that is switched off at the wall now stays on channel ${from} and may have to be reset and paired again.`,
+    ...(silent.length ? [`Not answering right now: ${named}.`] : []),
+    `Remotes find the network again on their next press. One that does not (Aqara remotes often${thread ? ", Thread remotes possibly" : ""}) has to be paired again.`,
+  ].join("\n\n");
 }

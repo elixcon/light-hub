@@ -56,10 +56,16 @@ schedules a matching Thread Pending Dataset channel move (`delay ~8.5 s`), so bo
 Thread networks migrate together about nine seconds later. A lamp that changes a second or two early
 misses a command or two, which the coordinator sends again.
 
+**Switch every lamp on at the wall first.** One without power during the move stays on the old
+channel and may have to be reset and paired again. That goes for Matter lamps on Thread too: such a
+lamp keeps looking for the network on the old channel, where the coordinator cannot answer it,
+because its radio stays on the one channel both networks use. The page says so before a move and
+names the lights that are not answering.
+
 Sleepy remotes do not hear the announcement. They find the network again when a press goes
-unanswered, and one that does not (often an Aqara remote) has to be paired again. So does a lamp
-that had no power during the move. The channel is remembered across restarts, and a Zigbee-only
-factory reset forms the new network on it.
+unanswered, and one that does not (often an Aqara remote) has to be paired again. A Thread remote
+asleep during the move may need that too. The channel is remembered across restarts, and a
+Zigbee-only factory reset forms the new network on it.
 
 *Find the best channel* on the same page surveys the band in about 15 seconds: a Wi-Fi scan for the
 networks around, and four energy scans and a beacon scan by the coordinator's own Zigbee radio

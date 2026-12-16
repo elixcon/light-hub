@@ -14,11 +14,11 @@
 	 * meanwhile - they are retried, not reported. */
 	import { Button } from "$lib/components/ui/button";
 	import { Label } from "$lib/components/ui/label";
-	import { app } from "$lib/state.svelte.ts";
+	import { app, data } from "$lib/state.svelte.ts";
 	import { api, post } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
-	import { rankChannels, verdict, whyNotFree, zigbeeMhz, overlaps, PREFERRED, ZIGBEE_CHANNELS,
+	import { moveWarning, rankChannels, verdict, whyNotFree, zigbeeMhz, overlaps, PREFERRED, ZIGBEE_CHANNELS,
 		type WifiAp, type ChannelRating } from "$lib/channels.ts";
 	import type { ChannelSurveyAnswer } from "$lib/types.ts";
 
@@ -37,7 +37,7 @@
 
 	async function moveTo(n: number, select?: HTMLSelectElement) {
 		if (current === null || n === current) return;
-		const ok = await confirm(`Move the Zigbee network from channel ${current} to ${n}? Lamps follow within about ten seconds. Remotes find the network again on their next press; one that does not — Aqara remotes often — has to be paired again. A lamp without power now stays on channel ${current} and has to be paired again too.`,
+		const ok = await confirm(moveWarning(current, n, !!s?.thread?.running, data.devices),
 			{ confirmLabel: `Move to ${n}`, destructive: true });
 		if (!ok) { if (select) select.value = String(current); return; }
 		try { await post("/api/settings", { zigbee_channel: n }); toast(`Moving the network to channel ${n}`); }
@@ -126,7 +126,7 @@
 		{#each ZIGBEE_CHANNELS as n (n)}<option value={n}>{optionLabel(n)}</option>{/each}
 	</select>
 	{#if moveLine}<div class="text-sm" class:text-destructive={move?.state === "failed"} aria-live="polite">{moveLine}</div>{/if}
-	<div class="text-muted-foreground text-xs">Keep it clear of your Wi-Fi: the coordinator shares one antenna between the two. 11, 15, 20 and 25 are the preferred channels — every device works on any channel, but some find a network faster on these. Changing it moves the network and keeps every pairing.</div>
+	<div class="text-muted-foreground text-xs">Keep it clear of your Wi-Fi: the coordinator shares one antenna between the two. 11, 15, 20 and 25 are the preferred channels — every device works on any channel, but some find a network faster on these. Changing it keeps the pairing of every lamp that has power at that moment, so switch them all on first.</div>
 </div>
 
 <div class="flex flex-col gap-3">
