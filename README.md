@@ -1,12 +1,13 @@
 # Elixcon Light Hub
 
 Elixcon Light Hub is firmware for an ESP32-C6 board that makes the lights of a room act as one:
-Zigbee lamps, and LED strips or relays wired to the board, become a single dimmable light in Apple
-Home, Home Assistant or Alexa, over Matter. The board runs its own Zigbee network, joins your Wi-Fi
-with the same chip, and serves the web page you set it up with. Everything runs on the board.
+Zigbee lamps, Matter lamps on Thread or Wi-Fi, and LED strips or relays wired to the board become a
+single dimmable light in Apple Home, Home Assistant or Alexa, over Matter. The board runs its own
+Zigbee and Thread networks, joins your Wi-Fi with the same chip, and serves the web page you set it
+up with. Everything runs on the board.
 
 <p align="center">
-  <img src="docs/images/overview.svg" width="100%" alt="What controls the hub (the web page, a WLED stream as an experimental feature, home apps over Matter, Zigbee remotes, wired switches) and what it drives (Zigbee lamps, plugs and relays, and Light Nodes; Matter lamps; relays and LED strips wired to the board). Each room is one light.">
+  <img src="docs/images/overview.svg" width="100%" alt="What controls the hub (the web page, a WLED stream as an experimental feature, home apps over Matter, Zigbee remotes, Matter remotes over Thread, wired switches) and what it drives (Zigbee lamps, plugs and relays, and Light Nodes; Matter lamps on its own Thread network or on Wi-Fi; relays and LED strips wired to the board). Each room is one light.">
 </p>
 
 In these documents the board running the firmware is called the coordinator, the Zigbee name for the
@@ -28,9 +29,10 @@ device that runs a network.
   colour across the room's brightness, so dimming the room walks through scenes you design: a warm
   floor lamp at 10 %, everything bright and cool at 100 %. Unlike Zigbee scenes, there is nothing to
   teach each controller.
-- **Independent.** Wired switches and Zigbee remotes are handled on the board, so they keep working
+- **Independent.** Wired switches and paired remotes are handled on the board, so they keep working
   when Home Assistant, a controller, the internet or the router is down. The exception: a board
-  that starts without Wi-Fi turns Zigbee off after about two minutes, until the network is back.
+  that starts without Wi-Fi turns Zigbee and Thread off after about two minutes, until the network
+  is back.
 
 <p align="center">
   <img src="docs/images/rooms.jpg" width="260" alt="The Rooms page: a switch and a brightness slider for each room">
@@ -42,6 +44,10 @@ device that runs a network.
 
 - Pairs Zigbee lamps, plugs and remotes, and finds out what each lamp can do: switch, dim, change
   colour temperature, show colours.
+- Pairs new Matter-over-Thread lamps and remotes (such as IKEA KAJPLATS and BILRESA) straight onto
+  its own Thread network, which runs beside Zigbee on the same radio. No Thread border router and no
+  other app is needed.
+- Adds Matter lamps you already use in another app, on Wi-Fi or behind a hub such as a Hue Bridge.
 - Puts lamps into rooms, each with one switch and one brightness slider.
 - Gives every lamp a response curve, so one room slider can dim each lamp along its own path, warm
   it as it dims, or switch it out of the room below a set brightness.
@@ -49,13 +55,11 @@ device that runs a network.
   off, so it comes back on warm in the evening.
 - Adaptive Lighting: a room can follow the sun, dimmer and warmer towards midnight and brighter and
   cooler towards noon.
-- Buttons: push buttons and wall switches wired to the board, and Zigbee remotes (from IKEA, Philips
-  Hue and Aqara).
+- Buttons: push buttons and wall switches wired to the board, Zigbee remotes (from IKEA, Philips Hue
+  and Aqara) and Matter remotes (IKEA BILRESA).
 - Wired lights: a relay, or a dimmable or tunable-white LED strip, on the board's pins, used like any
   other lamp, with overheat protection from a temperature sensor.
 - Matter bridge: every room shows up as a dimmable light in Apple Home, Home Assistant or Alexa.
-- Matter lamps: lamps you already have on your Wi-Fi can be added and used like Zigbee lamps (unfortunately
-  we can't do Zigbee and Thread simultaneously on one ESP32-C6).
 - Updates its own firmware over the network, and the firmware of Zigbee devices from the Zigbee2MQTT
   OTA collection, one device at a time.
 - Optional access control with keys, and a button sequence to get back in when the keys are lost.
@@ -68,8 +72,8 @@ Zigbee scenes and effects are not supported; the response curves take the place 
   ESPHome can be converted over the network ([converting one](docs/converting.md); confirmed on a
   Shelly 1 Mini Gen4, keep a UART adapter ready for other models or recovery).
 - A 2.4 GHz Wi-Fi network.
-- Zigbee lamps, and remotes if you want them. Matter lamps and lights wired to the board work as
-  well.
+- Lamps: Zigbee, Matter over Thread or Wi-Fi, or lights wired to the board, in any mix. Remotes if
+  you want them.
 
 ## Installing
 
@@ -121,10 +125,12 @@ source layout are in [docs/development.md](docs/development.md).
    false.
 4. On the *Lights* page, press *+* and choose *Pair a light*, which opens the network for pairing
    for as long as you choose, and put the lamp into pairing mode. Most bulbs have to be factory reset first, by a
-   power-cycle sequence or from the remote that came with them.
+   power-cycle sequence or from the remote that came with them. For a Matter lamp, choose *Add a
+   Matter light* and enter its pairing code ([Matter](docs/matter.md#matter-lights-and-remotes)).
 5. On the *Rooms* page, make a room with the *+* button and choose its lights.
-6. Pair remotes on the *Remotes* page. For IKEA, Hue and Aqara remotes, *Set up* creates their
-   buttons for a room in one step ([Buttons and remotes](docs/buttons-and-remotes.md)).
+6. Pair remotes on the *Remotes* page, Zigbee and Matter ones alike. For IKEA, Hue and Aqara
+   remotes, *Set up* creates their buttons for a room in one step ([Buttons and
+   remotes](docs/buttons-and-remotes.md)).
 
 The page opens on *Rooms*, where every room has a switch and a brightness slider. *Lights*,
 *Remotes*, *Sensors* and *Settings* are in the tab bar, at the foot of a phone's screen and at the
@@ -140,12 +146,12 @@ again for two minutes ([Access](docs/access.md)).
 
 ## When lamps misbehave
 
-The ESP32-C6 shares one radio between Wi-Fi and Zigbee, and most problems come from that. A lamp
-that responds only sometimes, a poor link at close range, or a light that switches and then switches
-back usually means the Zigbee channel overlaps your Wi-Fi channel. The default Zigbee channel, 20,
-suits Wi-Fi on channels 1-6 and 12-13 and collides with 7-10. *Settings → Zigbee network* can survey
-the band and move the network to a better channel without pairing anything again. [Radio and
-Wi-Fi](docs/radio.md) explains the channels and the link counters in `/api/status`.
+The ESP32-C6 shares one radio between Wi-Fi, Zigbee and Thread, and most problems come from that. A
+lamp that responds only sometimes, a poor link at close range, or a light that switches and then
+switches back usually means the Zigbee channel, which Thread uses too, overlaps your Wi-Fi channel.
+The default, 20, suits Wi-Fi on channels 1-6 and 12-13 and collides with 7-10. *Settings → Zigbee
+network* can survey the band and move both networks to a better channel without pairing anything
+again. [Radio and Wi-Fi](docs/radio.md) explains the channels and the link counters in `/api/status`.
 
 ## Documentation
 
@@ -157,13 +163,14 @@ Wi-Fi](docs/radio.md) explains the channels and the link counters in `/api/statu
   wired away from the hub
 - [The WLED interface](docs/wled.md): a room's Hue colour lamps as a WLED strip for Hyperion,
   HyperHDR or LedFx
-- [Matter](docs/matter.md): the bridge to Apple Home, Home Assistant and Alexa, and adding Matter
-  lamps
+- [Matter](docs/matter.md): the bridge to Apple Home, Home Assistant and Alexa, pairing Matter lamps
+  and remotes, and the Thread network
 - [Access](docs/access.md): keys and the failsafe
 - [Firmware updates](docs/updates.md), and [updating Zigbee devices](docs/zigbee-device-updates.md)
 - [Converting a Shelly or ESPHome device](docs/converting.md): confirmed over OTA on a Shelly 1 Mini
   Gen4
-- [Radio and Wi-Fi](docs/radio.md): channels, Wi-Fi sleep and link counters
+- [Radio and Wi-Fi](docs/radio.md): Zigbee and Thread on one radio, channels, Wi-Fi sleep and link
+  counters
 - [REST API](docs/api.md)
 - [Development](docs/development.md): building, tests and source layout
 

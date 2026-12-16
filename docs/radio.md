@@ -25,15 +25,19 @@ single 802.15.4 radio through a native Multi-PAN radio multiplexer (`components/
   `thread.radio_mux` (per-client TX/RX counts, queued TX, broadcast fan-outs, and blocked channel
   changes).
 
+The two networks share the airtime as well as the channel, so a burst of commands to lamps on one
+slows the other down. Nothing is routed between them: a Zigbee remote reaches a Thread lamp because
+the coordinator runs the button's rule and sends the lamp its command.
+
 ## Choosing the Zigbee channel
 
-Check this before anything else. Zigbee channel *n* sits at `2405 + 5(n-11)` MHz, and a Wi-Fi
-channel takes up its centre frequency plus or minus 10 MHz. If the two overlap, they fight over the
-antenna, and the symptoms look like broken lamps: poor link quality at close range, commands that
-arrive only sometimes, a light that switches and then switches back. The coordinator says so in its
-log once it knows both numbers, and `/api/status` reports the Wi-Fi channel next to the Zigbee one.
-`GET /api/wifi/scan` reports the channel of every network in range, so the choice can be made
-against what is actually on the air.
+The Thread network always uses this channel too. Check it before anything else. Zigbee channel *n*
+sits at `2405 + 5(n-11)` MHz, and a Wi-Fi channel takes up its centre frequency plus or minus 10
+MHz. If the two overlap, they fight over the antenna, and the symptoms look like broken lamps: poor
+link quality at close range, commands that arrive only sometimes, a light that switches and then
+switches back. The coordinator says so in its log once it knows both numbers, and `/api/status`
+reports the Wi-Fi channel next to the Zigbee one. `GET /api/wifi/scan` reports the channel of every
+network in range, so the choice can be made against what is actually on the air.
 
 | Wi-Fi channel | avoid Zigbee | good Zigbee |
 |---|---|---|
@@ -70,14 +74,15 @@ the radio measures, remotes are not heard, and Wi-Fi is slow for a second at a t
 
 ## Wi-Fi sleep
 
-Zigbee only listens while Wi-Fi is not using the antenna. The arbiter gives ordinary 802.15.4
-receive the lowest priority of anything, so with a Wi-Fi that never sleeps, Zigbee is deaf whenever
-Wi-Fi is listening. A lamp survives that, because the coordinator retries what it sends to it. A
-remote does not, because it sends each press once.
+Zigbee and Thread only listen while Wi-Fi is not using the antenna. The arbiter gives ordinary
+802.15.4 receive the lowest priority of anything, so with a Wi-Fi that never sleeps, both are deaf
+whenever Wi-Fi is listening. A lamp survives that, because the coordinator retries what it sends to
+it. A Zigbee remote does not, because it sends each press once.
 
 *Settings → Wi-Fi → Let Wi-Fi doze between beacons* (`wifi_sleep` in `/api/settings`, on by default)
-hands the radio to Zigbee between the access point's beacons. The price is that the page answers a
-few tens of milliseconds later. Compare `frames_missed` with it on and off before you turn it off.
+hands the radio to Zigbee and Thread between the access point's beacons. The price is that the page
+answers a few tens of milliseconds later. Compare `frames_missed` with it on and off before you turn
+it off.
 
 ## Link counters
 
@@ -130,7 +135,9 @@ widely (0-123) while traffic still gets through, so compare ranges, not single r
 
 ### Frame-level counters
 
-`zigbee.radio.mac` is one level further down: frame by frame, as the radio saw them.
+`zigbee.radio.mac` is one level further down: frame by frame, as the radio saw them. The counts of
+frames are Zigbee's. Thread's are in `thread.radio_mux` (`tx_ok_thread`, `tx_fail_thread`,
+`rx_thread`).
 
 - `tx_done` counts frames sent (and acknowledged, where an ack was asked for).
 - `tx_no_ack`, `tx_bad_ack`, `tx_coex` (Wi-Fi took the antenna mid-send), `tx_cca_busy` and
@@ -139,7 +146,7 @@ widely (0-123) while traffic still gets through, so compare ranges, not single r
 - `rx_coex`, `rx_ack_coex` and `tx_ack_coex` are the radio's own count of Wi-Fi taking the antenna
   mid-way: while receiving or just listening (so `rx_coex` rises with Wi-Fi activity even when
   nothing was lost), while receiving the acknowledgement to a frame we sent, and while acknowledging
-  a frame we received, which the sender then has to repeat.
+  a frame we received, which the sender then has to repeat. These three cover Thread as well.
 
 The coordinator's sends bid for the antenna one step above its listening. In testing that took
 `tx_coex` from over a third of sends to a few percent without slowing Wi-Fi. Listening stays at the
@@ -163,7 +170,7 @@ associated, the way a phone behaves. ESP-IDF's default world safe mode scans onl
 which makes an access point on channel 12 or 13 invisible: every join attempt would end in "no AP
 found".
 
-While the setup hotspot runs, Zigbee is stopped. Getting onto the network is the only thing that
-matters then, and there are no lights to serve yet. A factory reset is refused there, and erases
-nothing, until the coordinator is back on its Wi-Fi, because leaving the Zigbee network needs the
-stack.
+While the setup hotspot runs, Zigbee and Thread are stopped. Getting onto the network is the only
+thing that matters then, and there are no lights to serve yet. A factory reset is refused there, and
+erases nothing, until the coordinator is back on its Wi-Fi, because leaving the Zigbee network needs
+the stack.

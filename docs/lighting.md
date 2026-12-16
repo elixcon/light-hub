@@ -2,18 +2,19 @@
 
 This page covers how the coordinator treats lamps and rooms: fades, *Warm while off*, response
 curves and Adaptive Lighting. Buttons and remotes have [their own page](buttons-and-remotes.md), and
-so do [wired lights](wired-lights.md) and [Matter lamps](matter.md#matter-lamps).
+so do [wired lights](wired-lights.md) and [Matter lamps](matter.md#matter-lights-and-remotes).
 
 ## Lamps
 
-Every device that joins is interrogated. The coordinator asks for its active endpoints and their
-simple descriptors, and reads the manufacturer and model from the Basic cluster. What each endpoint
-can do (on/off, brightness, colour temperature, colour) comes from its cluster list and its
+Every Zigbee device that joins is interrogated. The coordinator asks for its active endpoints and
+their simple descriptors, and reads the manufacturer and model from the Basic cluster. What each
+endpoint can do (on/off, brightness, colour temperature, colour) comes from its cluster list and its
 ColorCapabilities attribute, never from a list of known models. Lamps that only take CIE xy get
 colours converted for them, so the page has one colour wheel for every lamp.
 
 The coordinator also subscribes to attribute reports, so a lamp switched from somewhere else shows
-its new state.
+its new state. Matter lamps, on Thread or Wi-Fi, are subscribed to as well, and fades, curves, *Warm
+while off* and Adaptive Lighting work on them too.
 
 <img src="images/lights.jpg" width="320" alt="The Lights page: Zigbee, Matter and wired lights, each with a switch and a slider">
 

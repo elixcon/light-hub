@@ -50,8 +50,9 @@ another to get wrong. A restart that is not a power cut brings every light back 
 
 The logic that is hard to exercise on hardware has host tests: the per-endpoint command gate, the
 settle scheduler, device reachability, the button and remote gesture machines, the dim sweep, the
-fade-in and warm-off decisions, the Matter Move model, the remote decoders, the updater's boot
-decision, the partition table conversion plans and the stack scan of a crash record.
+fade-in and warm-off decisions, the Matter Move model, the Matter lamps' command gate, the remote
+decoders, the Zigbee and Thread radio multiplexer, the updater's boot decision, the partition table
+conversion plans and the stack scan of a crash record.
 
 ```sh
 make -C test        # no ESP-IDF, no hardware, a couple of seconds
@@ -142,8 +143,8 @@ image, which comes from `git describe`, so tag before building a release.
 
 ## The shared radio
 
-Wi-Fi and Zigbee share one antenna, and these settings decide whether that works at all. They live
-in `sdkconfig.defaults`, `zb_coordinator.c` and `wifi_manager.c`, and each one prevents a hard
+Wi-Fi, Zigbee and Thread share one antenna, and these settings decide whether that works at all. They
+live in `sdkconfig.defaults`, `zb_coordinator.c` and `wifi_manager.c`, and each one prevents a hard
 failure.
 
 - The application must call `esp_coex_wifi_i154_enable()`. Nothing in ESP-IDF, OpenThread or the
@@ -162,6 +163,21 @@ failure.
   good lease. The symptom is a router that shows a lease for a device that never gets an address.
 
 [CLAUDE.md](../CLAUDE.md) has the design notes behind these and the rest of the firmware.
+
+### Zigbee and Thread together
+
+ESP-IDF's 802.15.4 driver serves one stack. `components/ieee802154` replaces it with one that serves
+two when `CONFIG_IEEE802154_RADIO_MUX` is on: Zigbee keeps the driver's own function names, because
+`esp-zigbee-lib` is a prebuilt library, and OpenThread's radio file is compiled with
+`esp_ieee802154_ot_remap.h`, which renames its calls. The multiplexer is off in the updater and the
+Light Node, which run one 802.15.4 stack at most. [Radio and
+Wi-Fi](radio.md#zigbee-and-thread-on-one-radio) describes what the multiplexer does with frames and
+channels.
+
+`CONFIG_ZBC_THREAD` (on by default) is the coordinator's Thread network and Bluetooth pairing. The
+OpenThread options beside it in `sdkconfig.defaults` leave out what it does not use, the border router
+included, to save flash and memory. `CONFIG_ENABLE_MATTER_OVER_THREAD` stays off: the bridge itself is
+a Wi-Fi device, and only the controller side talks to Thread.
 
 ## Zigbee SDK version
 

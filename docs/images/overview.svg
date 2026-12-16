@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 746" width="1160" height="746" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 840" width="1160" height="840" role="img" aria-labelledby="t d">
 <title id="t">Elixcon Light Hub: what controls it and what it drives</title>
-<desc id="d">The web page, a WLED stream, home apps over Matter, Zigbee remotes and wired switches control the hub; the WLED stream is experimental. It drives Zigbee lamps, plugs and relays, and Light Nodes over Zigbee; Matter lamps; and relays and LED strips wired to the board. Each room is one dimmable light.</desc>
+<desc id="d">The web page, a WLED stream, home apps over Matter, Zigbee remotes, Matter remotes over Thread and wired switches control the hub; the WLED stream is experimental. It drives Zigbee lamps, plugs and relays, and Light Nodes over Zigbee; Matter lamps on its own Thread network or on Wi-Fi; and relays and LED strips wired to the board. Each room is one dimmable light.</desc>
 <!-- Icons: Lucide (https://lucide.dev), ISC License, Copyright (c) Lucide Icons and Contributors. -->
 <!-- The look is the web page's (web/src/app.css): flat cards on a blurred room, ink as the accent, amber for light. -->
 <style>
@@ -48,14 +48,14 @@ svg { font-family: -apple-system, BlinkMacSystemFont, Inter, "Segoe UI", Roboto,
 }
 </style>
 <defs>
-<clipPath id="frame"><rect width="1160" height="746" rx="24"/></clipPath>
+<clipPath id="frame"><rect width="1160" height="840" rx="24"/></clipPath>
 <filter id="blur" x="-5%" y="-5%" width="110%" height="110%"><feGaussianBlur stdDeviation="22"/></filter>
 <linearGradient id="lamp" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffddab"/><stop offset="1" stop-color="#d9aa5e"/></linearGradient>
 <linearGradient id="room" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffddab"/><stop offset="1" stop-color="#d9aa5e"/></linearGradient>
 </defs>
 <g clip-path="url(#frame)">
-<rect class="bg" width="1160" height="746"/>
-<g filter="url(#blur)"><svg x="-60" y="-60" width="1280" height="866" viewBox="0 0 120 100" preserveAspectRatio="xMidYMid slice"><path class="wall" d="M-20-20h160v140H-20z"/>
+<rect class="bg" width="1160" height="840"/>
+<g filter="url(#blur)"><svg x="-60" y="-60" width="1280" height="960" viewBox="0 0 120 100" preserveAspectRatio="xMidYMid slice"><path class="wall" d="M-20-20h160v140H-20z"/>
 <path class="sky" d="M-20-20h32v72h-32z"/><path class="linen" d="M12-20h8v100h-8z"/>
 <path class="frame" d="M100 14h24v30h-24z"/><path class="wood" d="M104 18h16v22h-16z"/>
 <path class="floor" d="M-20 76h160v44H-20z"/><path class="wood" d="M68 58h72v22H68z"/>
@@ -70,12 +70,12 @@ svg { font-family: -apple-system, BlinkMacSystemFont, Inter, "Segoe UI", Roboto,
 </g>
 <text class="head" x="32" y="58">Controlled from</text>
 <text class="head" x="836" y="58">Lights it drives</text>
-<path class="link" d="M382 242H412Q424 242 424 254V337Q424 349 436 349H466"/>
-<path class="link" d="M382 502.5H398Q410 502.5 410 490.5V411Q410 399 422 399H466"/>
-<path class="link" d="M382 659.5H426Q438 659.5 438 647.5V461Q438 449 450 449H466"/>
-<path class="link" d="M754 349H786Q798 349 798 337V235Q798 223 810 223H836"/>
-<path class="link" d="M754 399H800Q812 399 812 411V434Q812 446 824 446H836"/>
-<path class="link" d="M754 449H786Q798 449 798 461V610Q798 622 810 622H836"/>
+<path class="link" d="M382 242H412Q424 242 424 254V384Q424 396 436 396H466"/>
+<path class="link" d="M382 549H398Q410 549 410 537V458Q410 446 422 446H466"/>
+<path class="link" d="M382 753.5H426Q438 753.5 438 741.5V508Q438 496 450 496H466"/>
+<path class="link" d="M754 396H786Q798 396 798 384V235Q798 223 810 223H836"/>
+<path class="link" d="M754 446H800Q812 446 812 458V481Q812 493 824 493H836"/>
+<path class="link" d="M754 496H786Q798 496 798 508V704Q798 716 810 716H836"/>
 <rect class="card" x="32" y="84" width="350" height="316" rx="20"/>
 <text class="ctitle" x="50" y="114">Wi-Fi</text>
 <circle class="well" cx="70" cy="165" r="20"/>
@@ -97,18 +97,23 @@ svg { font-family: -apple-system, BlinkMacSystemFont, Inter, "Segoe UI", Roboto,
 <text class="label" x="104" y="338">Home apps over Matter</text>
 <text class="sub" x="104" y="359">Apple Home, Home Assistant,</text>
 <text class="sub" x="104" y="378">Alexa: one light per room</text>
-<rect class="card" x="32" y="448" width="350" height="109" rx="20"/>
-<text class="ctitle" x="50" y="478">Zigbee</text>
-<circle class="well" cx="70" cy="519.5" r="20"/>
-<g class="ic" transform="translate(58 507.5)"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="9" r="3"/><path d="M10 16h4"/><path d="M10 19h4"/></g>
-<text class="label" x="104" y="514">Zigbee remotes</text>
-<text class="sub" x="104" y="535">IKEA, Philips Hue, Aqara</text>
-<rect class="card" x="32" y="605" width="350" height="109" rx="20"/>
-<text class="ctitle" x="50" y="635">Wired</text>
-<circle class="well" cx="70" cy="676.5" r="20"/>
-<g class="ic" transform="translate(58 664.5)"><rect x="3" y="3" width="18" height="18" rx="3"/><rect x="8" y="6" width="8" height="12" rx="1.5"/><path d="M8 12h8"/></g>
-<text class="label" x="104" y="671">Wall switches, buttons</text>
-<text class="sub" x="104" y="692">wired to the board's pins</text>
+<rect class="card" x="32" y="457" width="350" height="184" rx="20"/>
+<text class="ctitle" x="50" y="487">Zigbee and Thread</text>
+<circle class="well" cx="70" cy="528.5" r="20"/>
+<g class="ic" transform="translate(58 516.5)"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="9" r="3"/><path d="M10 16h4"/><path d="M10 19h4"/></g>
+<text class="label" x="104" y="523">Zigbee remotes</text>
+<text class="sub" x="104" y="544">IKEA, Philips Hue, Aqara</text>
+<path class="rule" d="M104 569.0H364"/>
+<circle class="well" cx="70" cy="603.5" r="20"/>
+<g class="ic" transform="translate(58 591.5)"><rect x="6" y="2" width="12" height="20" rx="4"/><path d="M6 12h12"/><path d="M12 7h.01"/><path d="M12 17h.01"/></g>
+<text class="label" x="104" y="598">Matter remotes</text>
+<text class="sub" x="104" y="619">IKEA BILRESA, over Thread</text>
+<rect class="card" x="32" y="699" width="350" height="109" rx="20"/>
+<text class="ctitle" x="50" y="729">Wired</text>
+<circle class="well" cx="70" cy="770.5" r="20"/>
+<g class="ic" transform="translate(58 758.5)"><rect x="3" y="3" width="18" height="18" rx="3"/><rect x="8" y="6" width="8" height="12" rx="1.5"/><path d="M8 12h8"/></g>
+<text class="label" x="104" y="765">Wall switches, buttons</text>
+<text class="sub" x="104" y="786">wired to the board's pins</text>
 <rect class="card" x="836" y="84" width="292" height="278" rx="20"/>
 <text class="ctitle" x="854" y="114">Zigbee</text>
 <circle class="lit" cx="874" cy="155.5" r="20"/>
@@ -126,39 +131,46 @@ svg { font-family: -apple-system, BlinkMacSystemFont, Inter, "Segoe UI", Roboto,
 <text class="label" x="908" y="300">Light Nodes</text>
 <text class="sub" x="908" y="321">a second ESP32-C6 for wired</text>
 <text class="sub" x="908" y="340">lights beyond the hub's pins</text>
-<rect class="card" x="836" y="382" width="292" height="128" rx="20"/>
+<rect class="card" x="836" y="382" width="292" height="222" rx="20"/>
 <text class="ctitle" x="854" y="412">Matter</text>
 <circle class="lit" cx="874" cy="463" r="20"/>
-<g class="ic on" transform="translate(862 451)"><path d="M10.293 2.293a1 1 0 0 1 1.414 0l2.5 2.5 5.994 1.227a1 1 0 0 1 .506 1.687l-7 7a1 1 0 0 1-1.687-.506l-1.227-5.994-2.5-2.5a1 1 0 0 1 0-1.414z"/><path d="m14.207 4.793-3.414 3.414"/><path d="M3 20a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v1a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="m9.086 6.5-4.793 4.793a1 1 0 0 0-.18 1.17L7 18"/></g>
-<text class="label" x="908" y="448">Matter lamps</text>
-<text class="sub" x="908" y="469">on Wi-Fi, or behind a hub</text>
-<text class="sub" x="908" y="488">such as a Hue Bridge</text>
-<rect class="card" x="836" y="530" width="292" height="184" rx="20"/>
-<text class="ctitle" x="854" y="560">Wired to the board</text>
-<circle class="well" cx="874" cy="601.5" r="20"/>
-<g class="ic" transform="translate(862 589.5)"><circle cx="15" cy="12" r="3"/><rect width="20" height="14" x="2" y="5" rx="7"/></g>
-<text class="label" x="908" y="596">Relays</text>
-<text class="sub" x="908" y="617">switched on and off</text>
-<path class="rule" d="M908 642.0H1110"/>
-<circle class="lit" cx="874" cy="676.5" r="20"/>
-<g class="ic on" transform="translate(862 664.5)"><rect x="2" y="8" width="20" height="8" rx="2"/><path d="M6 12h.01"/><path d="M10 12h.01"/><path d="M14 12h.01"/><path d="M18 12h.01"/></g>
-<text class="label" x="908" y="671">LED strips</text>
-<text class="sub" x="908" y="692">dimmable or tunable white</text>
-<rect class="card" x="466" y="220" width="288" height="358" rx="24"/>
-<circle class="hubdot" cx="610" cy="268" r="28"/>
-<g class="ic hubic" transform="translate(596 254) scale(1.1667)"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></g>
-<text class="title" x="610" y="332" text-anchor="middle">Elixcon Light Hub</text>
-<text class="muted" x="610" y="356" text-anchor="middle">ESP32-C6 · Zigbee · Wi-Fi · Matter</text>
-<rect x="484" y="376" width="252" height="100" rx="18" fill="url(#room)"/>
-<text class="room-t" x="502" y="405">Living room</text>
-<text class="room-s" x="502" y="424">Sofa strip, Ceiling, Desk strip</text>
-<rect x="502" y="438" width="42" height="24" rx="12" fill="rgb(0 0 0 / .28)"/>
-<circle cx="532" cy="450" r="10" fill="#ffffff"/>
-<rect x="554" y="438" width="126" height="24" rx="12" fill="rgb(0 0 0 / .16)"/>
-<rect x="554" y="438" width="80.1" height="24" rx="12" fill="rgb(255 255 255 / .55)"/>
-<circle cx="622.1" cy="450" r="4" fill="#ffffff"/>
-<text class="room-s" x="718" y="455" text-anchor="end">55 %</text>
-<text class="cap" x="610" y="512" text-anchor="middle">Each room is one light</text>
-<text class="muted" x="610" y="535" text-anchor="middle">curves · fades · Adaptive Lighting</text>
-<text class="muted" x="610" y="556" text-anchor="middle">switches need no server</text>
+<g class="ic on" transform="translate(862 451)"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></g>
+<text class="label" x="908" y="448">Lamps on Thread</text>
+<text class="sub" x="908" y="469">such as IKEA KAJPLATS, on</text>
+<text class="sub" x="908" y="488">the hub's own network</text>
+<path class="rule" d="M908 513.0H1110"/>
+<circle class="lit" cx="874" cy="557" r="20"/>
+<g class="ic on" transform="translate(862 545)"><path d="M10.293 2.293a1 1 0 0 1 1.414 0l2.5 2.5 5.994 1.227a1 1 0 0 1 .506 1.687l-7 7a1 1 0 0 1-1.687-.506l-1.227-5.994-2.5-2.5a1 1 0 0 1 0-1.414z"/><path d="m14.207 4.793-3.414 3.414"/><path d="M3 20a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v1a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="m9.086 6.5-4.793 4.793a1 1 0 0 0-.18 1.17L7 18"/></g>
+<text class="label" x="908" y="542">Lamps on Wi-Fi</text>
+<text class="sub" x="908" y="563">or behind a hub such as</text>
+<text class="sub" x="908" y="582">a Hue Bridge</text>
+<rect class="card" x="836" y="624" width="292" height="184" rx="20"/>
+<text class="ctitle" x="854" y="654">Wired to the board</text>
+<circle class="well" cx="874" cy="695.5" r="20"/>
+<g class="ic" transform="translate(862 683.5)"><circle cx="15" cy="12" r="3"/><rect width="20" height="14" x="2" y="5" rx="7"/></g>
+<text class="label" x="908" y="690">Relays</text>
+<text class="sub" x="908" y="711">switched on and off</text>
+<path class="rule" d="M908 736.0H1110"/>
+<circle class="lit" cx="874" cy="770.5" r="20"/>
+<g class="ic on" transform="translate(862 758.5)"><rect x="2" y="8" width="20" height="8" rx="2"/><path d="M6 12h.01"/><path d="M10 12h.01"/><path d="M14 12h.01"/><path d="M18 12h.01"/></g>
+<text class="label" x="908" y="765">LED strips</text>
+<text class="sub" x="908" y="786">dimmable or tunable white</text>
+<rect class="card" x="466" y="257" width="288" height="378" rx="24"/>
+<circle class="hubdot" cx="610" cy="305" r="28"/>
+<g class="ic hubic" transform="translate(596 291) scale(1.1667)"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></g>
+<text class="title" x="610" y="369" text-anchor="middle">Elixcon Light Hub</text>
+<text class="muted" x="610" y="393" text-anchor="middle">ESP32-C6</text>
+<text class="muted" x="610" y="413" text-anchor="middle">Zigbee · Thread · Wi-Fi · Matter</text>
+<rect x="484" y="433" width="252" height="100" rx="18" fill="url(#room)"/>
+<text class="room-t" x="502" y="462">Living room</text>
+<text class="room-s" x="502" y="481">Sofa strip, Ceiling, Desk strip</text>
+<rect x="502" y="495" width="42" height="24" rx="12" fill="rgb(0 0 0 / .28)"/>
+<circle cx="532" cy="507" r="10" fill="#ffffff"/>
+<rect x="554" y="495" width="126" height="24" rx="12" fill="rgb(0 0 0 / .16)"/>
+<rect x="554" y="495" width="80.1" height="24" rx="12" fill="rgb(255 255 255 / .55)"/>
+<circle cx="622.1" cy="507" r="4" fill="#ffffff"/>
+<text class="room-s" x="718" y="512" text-anchor="end">55 %</text>
+<text class="cap" x="610" y="569" text-anchor="middle">Each room is one light</text>
+<text class="muted" x="610" y="592" text-anchor="middle">curves · fades · Adaptive Lighting</text>
+<text class="muted" x="610" y="613" text-anchor="middle">switches need no server</text>
 </svg>
