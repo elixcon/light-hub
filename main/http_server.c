@@ -2247,12 +2247,11 @@ static cJSON *remotes_array(void)
 
 /* GET /api/remotes */
 /* The device a diagnostic entry is about: its IEEE and the name the device list
- * shows, null for either the registry does not know. Static because a device
- * row is large and httpd serves one request at a time. */
+ * shows, null for either the registry does not know. */
 static void add_device_ref(cJSON *o, const char *key, const uint8_t *ieee, uint16_t short_addr)
 {
-    static zbc_device_t dev;
-    uint8_t             found[ZBC_IEEE_LEN];
+    zbc_device_t dev;
+    uint8_t      found[ZBC_IEEE_LEN];
     if (!ieee && device_db_ieee_by_short(short_addr, found)) {
         ieee = found;
     }
@@ -2275,7 +2274,7 @@ static void add_device_ref(cJSON *o, const char *key, const uint8_t *ieee, uint1
  * name and address, or null for none. */
 static void add_parent_ref(cJSON *o, const char *key, uint16_t short_addr)
 {
-    static zbc_device_t dev;
+    zbc_device_t dev;
     if (short_addr == ZB_PARENT_UNKNOWN) {
         cJSON_AddNullToObject(o, key);
         return;
@@ -2296,14 +2295,21 @@ static void add_parent_ref(cJSON *o, const char *key, uint16_t short_addr)
 
 static esp_err_t remotes_get(httpd_req_t *req)
 {
+    /* Copies of two logs, too big for the stack. From the heap and for this
+     * request only: static, they would hold 2 KB for a route hardly ever asked. */
+    zb_remote_frame_t *frames = malloc(ZBC_REMOTE_FRAMES_LEN * sizeof(*frames));
+    zb_parent_note_t  *moves  = malloc(ZB_PARENT_LOG_LEN * sizeof(*moves));
+    if (!frames || !moves) {
+        free(frames);
+        free(moves);
+        return send_error(req, "500 Internal Server Error", "out of memory");
+    }
     cJSON *root = cJSON_CreateObject();
     cJSON_AddItemToObject(root, "remotes", remotes_array());
 
     /* Every decoded command frame, oldest first - what a whole turn of a dial
      * looked like, Stops and all. Here only, not in /api/state: the page polls
-     * that every two seconds and has no use for it. Static because it is 1.5 KB
-     * and httpd serves one request at a time. */
-    static zb_remote_frame_t frames[ZBC_REMOTE_FRAMES_LEN];
+     * that every two seconds and has no use for it. */
     const size_t  fn  = zb_recent_remote_frames(frames, ZBC_REMOTE_FRAMES_LEN);
     const int64_t now = esp_timer_get_time();
     cJSON *farr = cJSON_CreateArray();
@@ -2329,10 +2335,10 @@ static esp_err_t remotes_get(httpd_req_t *req)
         cJSON_AddItemToArray(farr, o);
     }
     cJSON_AddItemToObject(root, "frames", farr);
+    free(frames);
 
     /* Which parent each device moved to, and when - see zb_parent_changes. Here
      * with the frames, for the same reason. */
-    static zb_parent_note_t moves[ZB_PARENT_LOG_LEN];
     const size_t mn   = zb_parent_changes(moves, ZB_PARENT_LOG_LEN);
     cJSON       *marr = cJSON_CreateArray();
     for (size_t i = 0; i < mn; i++) {
@@ -2348,6 +2354,7 @@ static esp_err_t remotes_get(httpd_req_t *req)
         cJSON_AddItemToArray(marr, o);
     }
     cJSON_AddItemToObject(root, "parent_changes", marr);
+    free(moves);
     return send_json(req, root, "200 OK");
 }
 
@@ -3878,7 +3885,16 @@ static esp_err_t restore_post(httpd_req_t *req)
 
 #endif /* CONFIG_ZBC_CONFIG_BACKUP */
 
-static mctl_status_t s_cs;         /* static for the same reason as matter_get's */
+/* The controller's status, for the caller to free, or NULL without the memory.
+ * 1 KB: too big for the stack, and static it would be held all the time. */
+static mctl_status_t *controller_status(void)
+{
+    mctl_status_t *cs = malloc(sizeof(*cs));
+    if (cs) {
+        mctl_get_status(cs);
+    }
+    return cs;
+}
 
 /* The last pairing, or the one running. */
 static cJSON *pairing_json(const mctl_status_t *cs)
@@ -3918,16 +3934,23 @@ static cJSON *pairing_json(const mctl_status_t *cs)
  * the whole of /api/matter takes several KB to put together. */
 static esp_err_t matter_pair_get(httpd_req_t *req)
 {
-    mctl_get_status(&s_cs);
-    return send_json(req, pairing_json(&s_cs), "200 OK");
+    mctl_status_t *cs = controller_status();
+    if (!cs) {
+        return send_error(req, "500 Internal Server Error", "out of memory");
+    }
+    cJSON *p = pairing_json(cs);
+    free(cs);
+    return send_json(req, p, "200 OK");
 }
 
 /* The Matter lamps' side of /api/matter: our fabric, each device with its
- * subscription, and the pairing in progress. */
+ * subscription, and the pairing in progress. NULL without the memory. */
 static cJSON *controller_json(void)
 {
-    mctl_get_status(&s_cs);
-    const mctl_status_t *const cs = &s_cs;
+    mctl_status_t *cs = controller_status();
+    if (!cs) {
+        return NULL;
+    }
     /* The clock the nodes' times were taken from, whole: milliseconds in 32 bits
      * wrap after 49.7 days, and every age below came out negative from then on. */
     const int64_t now_us = esp_timer_get_time();
@@ -3966,6 +3989,7 @@ static cJSON *controller_json(void)
         cJSON_AddItemToArray(nodes, o);
     }
     cJSON_AddItemToObject(c, "pairing", pairing_json(cs));
+    free(cs);
     return c;
 }
 
@@ -3990,34 +4014,38 @@ static void stream_list_begin(json_stream_t *js, bool *first, const char *name, 
  * it - and the pairing dialog asks for it every second while a pairing runs. */
 static esp_err_t matter_get(httpd_req_t *req)
 {
-    /* Static: close to 1 KB, and httpd serves one request at a time. */
-    static matter_status_t st;
-    matter_bridge_get_status(&st);
+    /* 2 KB, from the heap and only until the last of it is sent. */
+    matter_status_t *st = malloc(sizeof(*st));
+    if (!st) {
+        return send_error(req, "500 Internal Server Error", "out of memory");
+    }
+    matter_bridge_get_status(st);
     json_stream_t js;
     if (!json_stream_begin(&js, req)) {
+        free(st);
         return send_error(req, "500 Internal Server Error", "out of memory");
     }
     bool first = true;
     bool el    = true;
     json_stream_raw(&js, "{");
-    json_stream_member(&js, &first, "running", cJSON_CreateBool(st.running));
-    json_stream_member(&js, &first, "fabrics", cJSON_CreateNumber(st.fabric_count));
+    json_stream_member(&js, &first, "running", cJSON_CreateBool(st->running));
+    json_stream_member(&js, &first, "fabrics", cJSON_CreateNumber(st->fabric_count));
     /* Who they are. A controller can add more than one fabric, so "2" on its own
      * does not say whether that is two ecosystems or one that took two. */
     stream_list_begin(&js, &first, "fabric_list", &el);
-    for (int i = 0; i < st.fabric_listed; i++) {
+    for (int i = 0; i < st->fabric_listed; i++) {
         cJSON *f = cJSON_CreateObject();
         char   vid[7];
-        snprintf(vid, sizeof(vid), "0x%04X", st.fabrics[i].vendor_id);
-        cJSON_AddNumberToObject(f, "index", st.fabrics[i].index);
+        snprintf(vid, sizeof(vid), "0x%04X", st->fabrics[i].vendor_id);
+        cJSON_AddNumberToObject(f, "index", st->fabrics[i].index);
         cJSON_AddStringToObject(f, "vendor_id", vid);
-        cJSON_AddStringToObject(f, "label", st.fabrics[i].label);
+        cJSON_AddStringToObject(f, "label", st->fabrics[i].label);
         /* This box's own, for the Matter lamps: not a controller. */
-        cJSON_AddBoolToObject(f, "ours", st.fabrics[i].ours);
+        cJSON_AddBoolToObject(f, "ours", st->fabrics[i].ours);
         /* Whether the controller can see the bridge, and how soon after boot it
          * could again. `kept` is what CHIP resumes after a restart; the intervals
          * are the controller's, and `resume_tries` counts failed attempts. */
-        const matter_fabric_t *fb = &st.fabrics[i];
+        const matter_fabric_t *fb = &st->fabrics[i];
         cJSON *subs = cJSON_AddObjectToObject(f, "subscriptions");
         cJSON_AddNumberToObject(subs, "live", fb->subs_live);
         cJSON_AddNumberToObject(subs, "kept", fb->subs_kept);
@@ -4034,13 +4062,13 @@ static esp_err_t matter_get(httpd_req_t *req)
         json_stream_element(&js, &el, f);
     }
     json_stream_raw(&js, "]");
-    json_stream_member(&js, &first, "window_open", cJSON_CreateBool(st.window_open));
-    json_stream_member(&js, &first, "groups", cJSON_CreateNumber(st.groups));
+    json_stream_member(&js, &first, "window_open", cJSON_CreateBool(st->window_open));
+    json_stream_member(&js, &first, "groups", cJSON_CreateNumber(st->groups));
     /* Per group: the group's state, Matter's copy of it, and the write between
      * them - so "the controller does not follow" says which of the three is off. */
     stream_list_begin(&js, &first, "group_list", &el);
-    for (int i = 0; i < st.groups; i++) {
-        const matter_group_t *d = &st.group_list[i];
+    for (int i = 0; i < st->groups; i++) {
+        const matter_group_t *d = &st->group_list[i];
         cJSON *g = cJSON_CreateObject();
         cJSON_AddNumberToObject(g, "group", d->group_id);
         cJSON_AddNumberToObject(g, "endpoint", d->endpoint_id);
@@ -4065,13 +4093,13 @@ static esp_err_t matter_get(httpd_req_t *req)
     json_stream_raw(&js, "]");
     /* The device endpoints shown on their own (mexp_db.h), as the bridge has them,
      * and how many asked for have none: a sensor not set up yet, or no room. */
-    json_stream_member(&js, &first, "devices", cJSON_CreateNumber(st.devices));
-    json_stream_member(&js, &first, "devices_skipped", cJSON_CreateNumber(st.devices_skipped));
-    json_stream_member(&js, &first, "devices_low_memory", cJSON_CreateBool(st.devices_heap_short));
+    json_stream_member(&js, &first, "devices", cJSON_CreateNumber(st->devices));
+    json_stream_member(&js, &first, "devices_skipped", cJSON_CreateNumber(st->devices_skipped));
+    json_stream_member(&js, &first, "devices_low_memory", cJSON_CreateBool(st->devices_heap_short));
     static const char *const DEV_KINDS[] = { "", "light", "switch", "occupancy", "remote" };
     stream_list_begin(&js, &first, "device_list", &el);
-    for (int i = 0; i < st.devices; i++) {
-        const matter_device_t *d = &st.device_list[i];
+    for (int i = 0; i < st->devices; i++) {
+        const matter_device_t *d = &st->device_list[i];
         cJSON *o = cJSON_CreateObject();
         char   ieee[19];
         zbc_ieee_to_str(d->ieee, ieee);
@@ -4100,16 +4128,16 @@ static esp_err_t matter_get(httpd_req_t *req)
         json_stream_element(&js, &el, o);
     }
     json_stream_raw(&js, "]");
-    json_stream_member(&js, &first, "manual_code", cJSON_CreateString(st.manual_code));
-    json_stream_member(&js, &first, "qr_code", cJSON_CreateString(st.qr_code));
+    json_stream_member(&js, &first, "manual_code", cJSON_CreateString(st->manual_code));
+    json_stream_member(&js, &first, "qr_code", cJSON_CreateString(st->qr_code));
     /* The last commands controllers sent, oldest first, as they arrived - which
      * two controllers disagreeing about the same light comes down to. */
     const uint32_t now  = (uint32_t)(esp_timer_get_time() / 1000);
-    const uint32_t seen = st.commands_seen;
+    const uint32_t seen = st->commands_seen;
     const uint32_t kept = seen < MATTER_RECENT_COMMANDS ? seen : MATTER_RECENT_COMMANDS;
     stream_list_begin(&js, &first, "commands", &el);
     for (uint32_t i = seen - kept; i != seen; i++) {
-        const matter_command_t *c = &st.commands[i % MATTER_RECENT_COMMANDS];
+        const matter_command_t *c = &st->commands[i % MATTER_RECENT_COMMANDS];
         cJSON *o = cJSON_CreateObject();
         cJSON_AddNumberToObject(o, "ago_ms", now - c->at_ms);
         cJSON_AddNumberToObject(o, "fabric", c->fabric);
@@ -4129,6 +4157,7 @@ static esp_err_t matter_get(httpd_req_t *req)
         json_stream_element(&js, &el, o);
     }
     json_stream_raw(&js, "]");
+    free(st);
     json_stream_member(&js, &first, "controller", controller_json());
 #if CONFIG_ZBC_THREAD
     json_stream_member(&js, &first, "thread", thread_json());
