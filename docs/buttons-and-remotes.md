@@ -70,11 +70,12 @@ local Thread network — each switch endpoint arrives as key `0` on its own endp
 - **E2489 dual button**: endpoint 1 is the top button and endpoint 2 is the bottom button. Both
   report single click, double click, triple click and hold (`MultiPressComplete` / `LongPress` /
   `LongRelease`).
-- **E2490 scroll wheel**: endpoints 1–3 are channel 1 (endpoint 1 wheel click, endpoint 2 turn up,
-  endpoint 3 turn down), with channels 2 and 3 on endpoints 4–6 and 7–9. Turning the wheel sends
-  repeated `InitialPress` / `MultiPressOngoing` ticks followed by `MultiPressComplete`, which the
-  coordinator turns into continuous hold-dimming that stops promptly when the wheel stops. *Set up*
-  creates channel 1's three buttons; additional wheel channels can be added with *Add a button*.
+- **E2490 scroll wheel**: endpoints 1–3 are channel 1 (endpoint 1 turned clockwise, endpoint 2
+  turned anticlockwise, endpoint 3 pressed), with channels 2 and 3 on endpoints 4–6 and 7–9.
+  Turning the wheel sends repeated `InitialPress` / `MultiPressOngoing` ticks followed by
+  `MultiPressComplete`, which the coordinator turns into continuous hold-dimming that stops promptly
+  when the wheel stops. *Set up* creates channel 1's three buttons; additional wheel channels can be
+  added with *Add a button*.
 
 The page shows the buttons of one remote as one card (`web/src/lib/remotes.ts` holds the table of
 known remotes). The API and the firmware still see one button per key/endpoint, at most

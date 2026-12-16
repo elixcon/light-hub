@@ -434,7 +434,22 @@ export interface MatterController {
   node_id: string;
   nodes: { node_id: string; lamps: number; remotes?: number; is_icd?: boolean; online: boolean; subscribed: boolean; drops: number;
     reports: number; last_seen_s_ago: number; down_s: number; last_error: string }[];
-  pairing: { state: MatterPairState; step: string; error: string; node_id: string; lamps: number; remotes?: number; s_ago: number };
+  pairing: MatterPairing;
+}
+
+/* The last Matter pairing or the one running; GET /api/matter/pair is this alone. */
+export interface MatterPairing {
+  state: MatterPairState;
+  step: string;
+  error: string;
+  node_id: string;
+  lamps: number;
+  remotes?: number;
+  /* 1 once the handshake failed and was started again. */
+  retries?: number;
+  s_ago: number;
+  /* What went wrong, from the box's own log; not while one runs. */
+  log?: string[];
 }
 
 /* A device endpoint the bridge shows on its own, as GET /api/matter has it. */
@@ -552,4 +567,10 @@ export interface StateUnchanged {
   auth: AuthState;
   rev: string;
   unchanged: true;
+}
+
+/* And what it answers while a Matter device is paired that may need Bluetooth,
+ * when the coordinator has no memory to spare for the rest. */
+export interface StateBusy {
+  busy: "pairing";
 }

@@ -96,6 +96,16 @@ uint8_t   mctl_fabric_index(void);
  * the first time, before the device is looked for. Progress is in mctl_get_status. */
 esp_err_t mctl_pair(const char *code);
 
+/* True while a pairing needs the heap for itself: one that may go over Bluetooth,
+ * from its start until it has ended and Bluetooth is down. Not one whose device
+ * was found on the network. */
+bool mctl_pair_needs_heap(void);
+
+/* Line i of what the last pairing left in its error log, oldest first: CHIP's own
+ * error lines, and one for each failed handshake. False past the end. */
+#define MCTL_PAIR_LOG_LEN 100
+bool mctl_pair_log(int i, char out[MCTL_PAIR_LOG_LEN]);
+
 /* Reads a device's endpoints again - a lamp added to a hub after it was paired
  * appears only this way. ESP_ERR_NOT_FOUND for a node with no rows. */
 esp_err_t mctl_rescan_node(uint64_t node_id);
@@ -144,6 +154,7 @@ typedef struct {
     uint64_t pair_node_id;
     uint8_t  pair_lamps;      /* lamps the last successful pairing added */
     uint8_t  pair_remotes;    /* remotes the last successful pairing added */
+    uint8_t  pair_retries;    /* handshakes the last pairing started again, 0 or 1 */
     uint32_t pair_ago_s;      /* since the last pairing started */
     /* The boot-wide lowest free heap as each step of the last pairing ended,
      * by step (MCTL_PAIR_STEPS, the order of `pair_step` names; 0 not reached).

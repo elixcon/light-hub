@@ -136,7 +136,9 @@ The updater compiles shared modules (`wifi_manager.c`, `settings.c`, `auth.c`, `
 - `main/CMakeLists.txt` links several `-Wl,--wrap=` hooks: the 802.15.4 driver (`radio_ed.c`
   restarts energy scans the driver abandons, `radio_coex.c` counts frames and adjusts send
   priority), `ChipDnssdResolve` (`matter_srp.cpp` resolves local Thread `_matter._tcp` nodes from
-  OpenThread's SRP Server before falling back to Wi-Fi mDNS), `esp_panic_handler` (`crash_log.c`),
+  OpenThread's SRP Server before falling back to Wi-Fi mDNS), `ble_gap_disc` and `peer_init`
+  (`matter_ble.cpp`: CHIP's BLE scan ended unnoticed after 60 s and left Wi-Fi no airtime, and its
+  GATT tables kept 6 KB after a pairing), `esp_panic_handler` (`crash_log.c`),
   the heap per-task hooks (`heap_watch.c`), and lwIP's ICMP errors (`icmp_limit.c` sends at most
   ten a second, so a flood of datagrams to a closed port cannot fill the Wi-Fi transmit queue with
   replies).

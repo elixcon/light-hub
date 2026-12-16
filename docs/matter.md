@@ -104,7 +104,13 @@ Two kinds of Matter devices can be paired:
   or 11-digit setup code. Pairing starts over the board's own Bluetooth, so have the device near the
   board. The coordinator switches Bluetooth on only for this, gives the device the Thread network's
   credentials, switches Bluetooth off again to free the memory and the radio, and then reads the
-  device's lights and buttons over Thread.
+  device's lights and buttons over Thread. It first looks on the network, for 15 seconds with an
+  11-digit code, and then over Bluetooth for two and a half minutes, so the device can also be put
+  into pairing mode after you press *Pair*. Bluetooth takes most of the free memory, so until the
+  pairing is over every open page of the coordinator shows *Pairing a Matter device* and stops
+  updating. A handshake that fails is tried once more without your doing anything. If the second one
+  fails too, check the code and start the device's pairing mode again; after *this box ran out of
+  memory*, restart the coordinator first.
 - **Devices already in Apple Home, Home Assistant or another app** (on Wi-Fi, on an external Thread
   border router, or behind a hub such as a Hue Bridge). Open the device in that app, choose *Turn On
   Pairing Mode* (or *Share device*), and enter the temporary code on *Lights → + → Add a Matter

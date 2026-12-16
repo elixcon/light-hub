@@ -1,16 +1,19 @@
 <script lang="ts">
 	/* Pairing a Matter lamp from a code another app gives out. The box finds the
 	 * device on the network, pairs it and reads which of its endpoints are lamps;
-	 * the steps are polled from /api/matter while it runs, which takes a few
-	 * seconds for a Wi-Fi lamp and can take longer for one on Thread. */
+	 * the steps are polled from /api/matter/pair while it runs, which takes a few
+	 * seconds for a Wi-Fi lamp and can take longer for one on Thread. The page's
+	 * own polling stops meanwhile: pairing over Bluetooth takes most of the memory
+	 * the box has, and answering the page takes memory too. */
+	import { onDestroy } from "svelte";
 	import * as Dialog from "$lib/components/ui/dialog";
 	import { Button } from "$lib/components/ui/button";
 	import { Input } from "$lib/components/ui/input";
 	import { api, post } from "$lib/api.ts";
-	import { refresh } from "$lib/state.svelte.ts";
+	import { refresh, setPaused } from "$lib/state.svelte.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { plural } from "$lib/format.ts";
-	import type { MatterStatus } from "$lib/types.ts";
+	import type { MatterPairing } from "$lib/types.ts";
 
 	let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -34,19 +37,23 @@
 		read: "Finding the lights and switches on it",
 	};
 
+	/* Every answer costs the box several KB for a moment, and the handshake needs
+	 * all it has, so ask seldom. */
+	const POLL_MS = 5000;
+
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	function stop() { clearTimeout(timer); timer = undefined; }
+	function ended() { busy = false; setPaused(false); refresh(); }
 
 	async function poll() {
 		try {
-			const m = await api<MatterStatus>("/api/matter");
-			const p = m.controller?.pairing;
-			if (!p || p.state === "running") {
-				step = p ? STEPS[p.step] ?? "" : "";
-				timer = setTimeout(poll, 1000);
+			const p = await api<MatterPairing>("/api/matter/pair");
+			if (p.state === "running") {
+				step = (p.retries ? "Second try: " : "") + (STEPS[p.step] ?? "");
+				timer = setTimeout(poll, POLL_MS);
 				return;
 			}
-			busy = false;
+			ended();
 			if (p.state === "done") {
 				const parts: string[] = [];
 				if (p.lamps) parts.push(plural(p.lamps, "lamp"));
@@ -54,13 +61,12 @@
 				toast(`Paired: ${parts.join(", ") || "device"}`);
 				code = "";
 				open = false;
-				refresh();
 			} else {
 				error = p.error || "Pairing failed";
 			}
 		} catch (err: any) {
 			/* One failed poll is not the pairing failing: keep asking. */
-			timer = setTimeout(poll, 2000);
+			timer = setTimeout(poll, POLL_MS);
 		}
 	}
 
@@ -70,17 +76,20 @@
 		error = "";
 		step = STEPS.find;
 		busy = true;
+		setPaused(true);
 		try {
 			await post("/api/matter/lamps/pair", { code: c });
 			stop();
-			timer = setTimeout(poll, 1000);
+			timer = setTimeout(poll, POLL_MS);
 		} catch (err: any) {
-			busy = false;
+			ended();
 			error = err.message;
 		}
 	}
 
 	$effect(() => { if (!open) stop(); });
+	/* Left while a pairing runs (the browser's back button): the page goes on. */
+	onDestroy(() => { stop(); if (busy) ended(); });
 </script>
 
 <Dialog.Root {open} onOpenChange={(o) => { if (!busy) open = o; }}>

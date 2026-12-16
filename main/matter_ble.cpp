@@ -22,12 +22,52 @@
 #include <platform/CHIPDeviceLayer.h>
 #include <platform/ESP32/BLEManagerImpl.h>
 #include <platform/ESP32/ChipDeviceScanner.h>
+#include <platform/ESP32/nimble/blecent.h>
 
 extern "C" void ble_store_config_init(void);
 
 using namespace chip;
 using namespace chip::DeviceLayer;
 using namespace chip::DeviceLayer::Internal;
+
+/* Two of CHIP's BLE central fixed from outside (--wrap, main/CMakeLists.txt). */
+
+/* CHIP's scan ends after 60 s and tells nobody, so a pairing went on "looking"
+ * for minutes with nothing listening. The pairing's own limit stops it instead
+ * (matter_commission.cpp). It also listened without a pause: on the shared radio
+ * that held Wi-Fi's frames back at the access point, and they arrived as a burst
+ * of 10 KB of heap just when the device was found. Half the time is enough; a
+ * device in pairing mode advertises many times a second. In units of 0.625 ms. */
+#define SCAN_ITVL   160      /* 100 ms */
+#define SCAN_WINDOW 80
+
+extern "C" int __real_ble_gap_disc(uint8_t own_addr_type, int32_t duration_ms,
+                                   const struct ble_gap_disc_params *params, ble_gap_event_fn *cb, void *cb_arg);
+extern "C" int __wrap_ble_gap_disc(uint8_t own_addr_type, int32_t duration_ms,
+                                   const struct ble_gap_disc_params *params, ble_gap_event_fn *cb, void *cb_arg)
+{
+    (void)duration_ms;
+    struct ble_gap_disc_params p = *params;
+    p.itvl   = SCAN_ITVL;
+    p.window = SCAN_WINDOW;
+    return __real_ble_gap_disc(own_addr_type, BLE_HS_FOREVER, &p, cb, cb_arg);
+}
+
+/* The tables a device's GATT services are read into: CHIP asks for 64 of each
+ * kind, 6 KB, at the moment the heap is shortest. A Matter device has a handful;
+ * the room here is for one that offers another protocol's services as well. */
+#define PEER_SVCS 16
+#define PEER_CHRS 48
+#define PEER_DSCS 24
+
+extern "C" int __real_peer_init(int max_peers, int max_svcs, int max_chrs, int max_dscs);
+extern "C" int __wrap_peer_init(int max_peers, int max_svcs, int max_chrs, int max_dscs)
+{
+    (void)max_svcs;
+    (void)max_chrs;
+    (void)max_dscs;
+    return __real_peer_init(max_peers, PEER_SVCS, PEER_CHRS, PEER_DSCS);
+}
 
 namespace {
 
@@ -118,6 +158,17 @@ void close_chip_ble_endpoints(void)
     }
 }
 
+/* CHIP keeps the tables above until the next pairing. peer_init frees the old
+ * ones before it makes new, and nothing else does, so tables of one entry are
+ * asked for: about 100 bytes. With the host stopped, under the CHIP stack lock. */
+void free_peer_tables(void)
+{
+    for (uint16_t conn = 0; conn <= CONFIG_BT_NIMBLE_MAX_CONNECTIONS; conn++) {
+        (void)peer_delete(conn);      /* one the stop left listed would point into them */
+    }
+    (void)__real_peer_init(1, 1, 1, 1);
+}
+
 void chip_barrier_work(intptr_t arg)
 {
     SemaphoreHandle_t sem = reinterpret_cast<SemaphoreHandle_t>(arg);
@@ -181,6 +232,9 @@ esp_err_t matter_ble_start(void)
 
     /* If a previous async teardown left NimBLE stopped, bring it up fresh. */
     if (!ble_hs_is_enabled()) {
+        /* CHIP's scanner logs every advertisement around, in hex. */
+        esp_log_level_set("BLE Scanner", ESP_LOG_WARN);
+
         s_sync_sem = xSemaphoreCreateBinary();
         if (!s_sync_sem) {
             xSemaphoreGive(s_mtx);
@@ -262,6 +316,9 @@ void matter_ble_stop(void)
     vTaskDelay(pdMS_TO_TICKS(30));
 
     stop_nimble_hw();
+    PlatformMgr().LockChipStack();
+    free_peer_tables();
+    PlatformMgr().UnlockChipStack();
     s_active = false;
     ESP_LOGI(BLE_TAG, "On-demand CHIPoBLE Central stopped");
     xSemaphoreGive(s_mtx);

@@ -1,10 +1,10 @@
 /* Pairing a Matter device, and finding the lamps on it.
  *
- * On the network only, from a code another app gives out: somebody picks "Turn
- * on pairing mode" in Apple Home (multi-admin), and types the code into our page.
- * BLE stays off. The device is found over DNS-SD, then commissioned the way
- * CHIP's own DeviceCommissioner does it, on the Server's objects instead of a
- * controller stack's (see matter_fabric.cpp for why):
+ * From a code another app gives out ("Turn on pairing mode" in Apple Home), or
+ * the one printed on a new device. It is looked for over DNS-SD, then over BLE,
+ * which is up only for that, and commissioned the way CHIP's DeviceCommissioner
+ * does it, on the Server's objects instead of a controller stack's (see
+ * matter_fabric.cpp for why):
  *
  *   PASE (as initiator) -> ArmFailSafe -> CSRRequest -> AddTrustedRootCertificate
  *   -> AddNOC -> CASE on our fabric -> CommissioningComplete -> endpoint discovery
@@ -16,14 +16,17 @@
  * Device attestation is not checked (a decision, not an omission): a lamp whose
  * certificate was not verified is paired, and shown as such.
  *
- * One pairing at a time; the page polls its progress from /api/matter. */
+ * One pairing at a time; the page polls its progress from /api/matter/pair. */
 #include <inttypes.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -39,8 +42,10 @@
 #include <controller/InvokeInteraction.h>
 #include <credentials/CHIPCert.h>
 #include <lib/core/TLV.h>
+#include <lib/support/logging/CHIPLogging.h>
 #include <messaging/ReliableMessageProtocolConfig.h>
 #include <platform/CHIPDeviceLayer.h>
+#include <platform/logging/LogV.h>
 #include <protocols/secure_channel/PASESession.h>
 #include <setup_payload/ManualSetupPayloadParser.h>
 #include <setup_payload/QRCodeSetupPayloadParser.h>
@@ -273,9 +278,17 @@ const char *const STEP_NAMES[] = { "idle", "find", "ble", "pase", "arm", "csr", 
                                    "thread", "case", "complete", "read", "done", "failed" };
 static_assert(sizeof(STEP_NAMES) / sizeof(STEP_NAMES[0]) == MCTL_PAIR_STEPS, "a step without a name");
 
-/* How long a pairing may take, all steps together. BLE scan, PASE with a slow
- * PBKDF, Thread attachment and SRP registration can take up to two minutes. */
+/* How long the BLE scan may take, and then the steps after it, all together:
+ * PASE with a slow PBKDF, Thread attachment and SRP registration can take up to
+ * two minutes. The limit starts again once the device has been found. */
 constexpr uint32_t kPairTimeoutS  = 150;
+/* How long to look for a device again whose handshake failed: it was there a
+ * moment ago, and starts advertising again once its Bluetooth link is down. */
+constexpr uint32_t kRetryScanS    = 60;
+/* How long the link stays after a failed handshake, for the status report that
+ * ends it to reach the device. One that never hears of the failure waits a minute
+ * for the rest of that handshake, and answers no other. */
+constexpr uint32_t kPaseEndMs     = 2000;
 /* The device's fail-safe. Long enough for every step after PASE, including
  * Thread network attachment; should the box die halfway, the device forgets
  * the half-done pairing by itself after this long. */
@@ -314,12 +327,74 @@ struct {
     bool     qr_ble_hint;
     bool     via_ble;
     bool     found;
+    uint8_t  retries;            /* handshakes started again, 0 or 1 */
     uint8_t  ext_pan_id[8];
     uint32_t heap_low[MCTL_PAIR_STEPS];
     uint8_t  addr[16];           /* IPv6, or IPv4-mapped */
     uint16_t port;
     void    *netif;              /* lwIP netif of the answer, for a link-local address */
 } s_p;
+
+/* ------------------------------------------------ what went wrong, kept
+ *
+ * CHIP answers most failures of the handshake with one code (ac, internal): a
+ * wrong code, a crypto call that got no memory and a device that refuses look the
+ * same. Its log tells them apart, and the log is gone unless a cable is attached,
+ * so the last error lines of a pairing are kept, with our own account of each
+ * failed handshake, for GET /api/matter/pair. */
+constexpr int kLogLines = 8;
+char     s_log[kLogLines][MCTL_PAIR_LOG_LEN];   /* under s_mux, oldest at s_log_n % kLogLines */
+uint32_t s_log_n;
+
+/* Allocations that failed in the step that is running. Plain words written by
+ * whichever task ran out: a torn read costs a wrong number in a log line. */
+volatile uint32_t s_alloc_fails;
+volatile uint32_t s_alloc_size;
+char              s_alloc_task[12];
+
+void log_line(const char *fmt, va_list args, bool from_case_on = false)
+{
+    char line[MCTL_PAIR_LOG_LEN];
+    vsnprintf(line, sizeof(line), fmt, args);
+    portENTER_CRITICAL(&s_mux);
+    if (s_p.state == MCTL_PAIR_RUNNING && (!from_case_on || s_p.step >= ST_CASE)) {
+        memcpy(s_log[s_log_n % kLogLines], line, sizeof(line));
+        s_log_n++;
+    }
+    portEXIT_CRITICAL(&s_mux);
+}
+
+void __attribute__((format(printf, 1, 2))) note(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    log_line(fmt, args);
+    va_end(args);
+}
+
+/* CHIP's log goes through here while a pairing runs, and on to the console. */
+void on_chip_log(const char *module, uint8_t category, const char *msg, va_list args)
+{
+    if (category == Logging::kLogCategory_Error) {
+        va_list copy;
+        va_copy(copy, args);
+        /* Up to CASE, discovery and the data model only speak of other devices:
+         * a paired one that is away, looked for again every minute or so. */
+        log_line(msg, copy, strcmp(module, "DIS") == 0 || strcmp(module, "DMG") == 0);
+        va_end(copy);
+    }
+    Logging::Platform::LogV(module, category, msg, args);
+}
+
+/* In IRAM: an interrupt can run out while the flash cache is off. */
+void IRAM_ATTR on_alloc_failed(size_t size, uint32_t, const char *)
+{
+    s_alloc_fails = s_alloc_fails + 1;
+    s_alloc_size  = (uint32_t)size;
+    if (!xPortInIsrContext()) {
+        strlcpy(s_alloc_task, pcTaskGetName(nullptr), sizeof(s_alloc_task));
+    }
+}
 
 /* CHIP thread only. */
 PASESession  *s_pase;
@@ -357,6 +432,7 @@ void set_step(step_t st)
     note_heap_locked();
     s_p.step = st;
     portEXIT_CRITICAL(&s_mux);
+    s_alloc_fails = 0;
     ESP_LOGI(TAG, "Pairing: %s", STEP_NAMES[st]);
 }
 
@@ -383,6 +459,7 @@ void srp_poll_cb(System::Layer *, void *);
  * inside a PASE or invoke callback: the object calling us is still on the stack. */
 void cleanup_work(intptr_t)
 {
+    Logging::SetLogRedirectCallback(nullptr);
     if (s_pase) {
         Platform::Delete(s_pase);
         s_pase = nullptr;
@@ -430,13 +507,26 @@ void finish(mctl_pair_state_t state, const char *error)
 void fail(const char *what, CHIP_ERROR err)
 {
     char msg[96];
+    /* Whatever the step: not the device's doing, nor the code's, and the next try
+     * needs the same memory. */
+    if (err == CHIP_ERROR_NO_MEMORY) {
+        ESP_LOGW(TAG, "Out of memory: %s", what);
+        what = "this box ran out of memory; restart it and try again";
+    }
     snprintf(msg, sizeof(msg), "%s (%" CHIP_ERROR_FORMAT ")", what, err.Format());
     finish(MCTL_PAIR_FAILED, msg);
 }
 
 void timeout_cb(System::Layer *, void *)
 {
-    fail("the device stopped answering", CHIP_ERROR_TIMEOUT);
+    portENTER_CRITICAL(&s_mux);
+    const bool scanning = s_p.step == ST_BLE;
+    const bool again    = s_p.retries > 0;
+    portEXIT_CRITICAL(&s_mux);
+    fail(!scanning ? "the device stopped answering"
+         : again   ? "the handshake failed, and the device did not show up again for another"
+                   : "no device with that code in pairing mode was found",
+         CHIP_ERROR_TIMEOUT);
 }
 
 /* One command to the device, its answer handed to `ok` - unless the pairing has
@@ -834,14 +924,109 @@ void on_armed(const GeneralCommissioning::Commands::ArmFailSafeResponse::Decodab
     invoke(pase.Value(), req, "CSRRequest failed", on_csr);
 }
 
+void pase_work(intptr_t gen);
+#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
+void ble_retry_task(void *arg);
+
+/* On the CHIP thread, with Bluetooth down and its memory back. Bringing it up
+ * blocks, so that is a task's, as it is the first time. */
+void retry_ble_down(intptr_t gen)
+{
+    if (pairing_live((uint32_t)gen) &&
+        xTaskCreate(ble_retry_task, "mpair_ble", 4096, (void *)gen, 3, nullptr) != pdPASS) {
+        fail("no memory for a second try", CHIP_ERROR_NO_MEMORY);
+    }
+}
+#endif
+
+/* The second handshake. Over Bluetooth the whole link is made again: the device
+ * drops it after a failed handshake and advertises anew. */
+void retry_cb(System::Layer *, void *arg)
+{
+    const intptr_t gen = (intptr_t)arg;
+    if (!pairing_live((uint32_t)gen)) {
+        return;
+    }
+#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
+    portENTER_CRITICAL(&s_mux);
+    const bool via_ble = s_p.via_ble;
+    portEXIT_CRITICAL(&s_mux);
+    if (via_ble) {
+        matter_ble_stop_async(retry_ble_down, gen);
+        return;
+    }
+#endif
+    pase_work(gen);
+}
+
+CHIP_ERROR s_pase_err = CHIP_NO_ERROR;   /* why the second handshake failed; CHIP thread only */
+
+void give_up_cb(System::Layer *, void *arg)
+{
+    if (!pairing_live((uint32_t)(uintptr_t)arg)) {
+        return;
+    }
+    if (s_pase_err == CHIP_ERROR_NO_MEMORY) {
+        fail("the handshake", s_pase_err);
+    } else if (s_pase_err == CHIP_ERROR_TIMEOUT) {
+        fail("the device stopped answering", s_pase_err);
+    } else if (s_pase_err == CHIP_ERROR_INVALID_PASE_PARAMETER) {
+        fail("the device did not accept the code", s_pase_err);
+    } else {
+        fail("the handshake failed twice; check the code and start pairing mode again", s_pase_err);
+    }
+}
+
+/* In its own event, since the session that failed is still on the stack when it
+ * says so. */
+void pase_end_work(intptr_t gen)
+{
+    if (!pairing_live((uint32_t)gen)) {
+        return;
+    }
+    if (s_pase) {
+        Platform::Delete(s_pase);
+        s_pase = nullptr;
+    }
+    const auto next = s_pase_err == CHIP_NO_ERROR ? retry_cb : give_up_cb;
+    if (DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32(kPaseEndMs), next, (void *)gen) !=
+        CHIP_NO_ERROR) {
+        next(nullptr, (void *)gen);
+    }
+}
+
+/* A handshake that failed, whoever ended it. The first time it is started once
+ * more: the device stays in pairing mode, and a lost frame or a moment without
+ * memory is over by then. */
+void pase_failed(CHIP_ERROR err)
+{
+    const uint32_t alloc_fails = s_alloc_fails;
+    portENTER_CRITICAL(&s_mux);
+    const uint32_t gen   = s_p.gen;
+    const bool     first = s_p.state == MCTL_PAIR_RUNNING && s_p.retries == 0;
+    if (first) {
+        s_p.retries = 1;
+    }
+    portEXIT_CRITICAL(&s_mux);
+
+    note("handshake %d failed: %" CHIP_ERROR_FORMAT ", %u bytes free, %u in one piece", first ? 1 : 2, err.Format(),
+         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    if (alloc_fails) {
+        note("%u allocation(s) failed, the last of %u bytes in task %s", (unsigned)alloc_fails, (unsigned)s_alloc_size,
+             s_alloc_task);
+    }
+    ESP_LOGW(TAG, "The handshake failed (%" CHIP_ERROR_FORMAT ")%s", err.Format(), first ? "; trying once more" : "");
+    s_pase_err = first ? CHIP_NO_ERROR : alloc_fails ? CHIP_ERROR_NO_MEMORY : err;
+    if (DeviceLayer::PlatformMgr().ScheduleWork(pase_end_work, (intptr_t)gen) != CHIP_NO_ERROR) {
+        fail("the Matter task did not take the end of the handshake", err);
+    }
+}
+
 class PaseDelegate : public SessionEstablishmentDelegate
 {
 public:
-    void OnSessionEstablishmentError(CHIP_ERROR err) override
-    {
-        /* A wrong code shows up here, as a failed PAKE exchange. */
-        fail("the device did not accept the code", err);
-    }
+    void OnSessionEstablishmentError(CHIP_ERROR err) override { pase_failed(err); }
 
     void OnSessionEstablished(const SessionHandle & session) override
     {
@@ -867,12 +1052,12 @@ void start_pase(const Transport::PeerAddress & peer, uint32_t pin)
     SessionManager & sessions = Server::GetInstance().GetSecureSessionManager();
     auto session = sessions.CreateUnauthenticatedSession(peer, GetDefaultMRPConfig());
     if (!session.HasValue()) {
-        fail("no session slot for the pairing", CHIP_ERROR_NO_MEMORY);
+        pase_failed(CHIP_ERROR_NO_MEMORY);
         return;
     }
     s_pase = Platform::New<PASESession>();
     if (!s_pase) {
-        fail("no memory for the pairing", CHIP_ERROR_NO_MEMORY);
+        pase_failed(CHIP_ERROR_NO_MEMORY);
         return;
     }
     /* The three calls DeviceCommissioner::EstablishPASEConnection makes, on the
@@ -880,12 +1065,12 @@ void start_pase(const Transport::PeerAddress & peer, uint32_t pin)
      * it over and frees it on failure. */
     Messaging::ExchangeContext * exch = Server::GetInstance().GetExchangeManager().NewContext(session.Value(), s_pase);
     if (!exch) {
-        fail("no exchange for the pairing", CHIP_ERROR_NO_MEMORY);
+        pase_failed(CHIP_ERROR_NO_MEMORY);
         return;
     }
     CHIP_ERROR err = s_pase->Pair(sessions, pin, GetLocalMRPConfig(), exch, &s_pase_delegate);
     if (err != CHIP_NO_ERROR) {
-        fail("PASE did not start", err);
+        pase_failed(err);
     }
 }
 
@@ -961,6 +1146,7 @@ void on_ble_conn_ok(void *appState, BLE_CONNECTION_OBJECT connObj)
     pin = s_p.pin;
     portEXIT_CRITICAL(&s_mux);
     ESP_LOGI(TAG, "Connected over BLE (con %u); PASE", static_cast<unsigned>(connObj));
+    DeviceLayer::SystemLayer().StartTimer(System::Clock::Seconds32(kPairTimeoutS), timeout_cb, nullptr);
     start_pase(Transport::PeerAddress::BLE(), pin);
 }
 
@@ -968,7 +1154,8 @@ void on_ble_conn_err(void *appState, CHIP_ERROR err)
 {
     const uint32_t gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(appState));
     if (pairing_live(gen)) {
-        fail("no device with that code answered over Bluetooth", err);
+        fail(err == CHIP_ERROR_INTERNAL ? "Bluetooth did not start looking"
+                                        : "no device with that code answered over Bluetooth", err);
     }
 }
 
@@ -984,6 +1171,7 @@ void ble_connect_work(intptr_t arg)
     portENTER_CRITICAL(&s_mux);
     short_disc = s_p.short_disc;
     disc       = s_p.disc;
+    const uint32_t limit_s = s_p.retries ? kRetryScanS : kPairTimeoutS;
     portEXIT_CRITICAL(&s_mux);
 
     Ble::BleLayer *ble = DeviceLayer::Internal::BLEMgr().GetBleLayer();
@@ -992,7 +1180,7 @@ void ble_connect_work(intptr_t arg)
         return;
     }
 
-    DeviceLayer::SystemLayer().StartTimer(System::Clock::Seconds32(kPairTimeoutS), timeout_cb, nullptr);
+    DeviceLayer::SystemLayer().StartTimer(System::Clock::Seconds32(limit_s), timeout_cb, nullptr);
 
     SetupDiscriminator sd;
     if (short_disc) {
@@ -1007,6 +1195,32 @@ void ble_connect_work(intptr_t arg)
     if (err != CHIP_NO_ERROR) {
         fail("could not start Bluetooth scan", err);
     }
+}
+#endif
+
+#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
+/* In a task of its own: waits for the NimBLE host to come up. */
+void bring_up_ble(uint32_t gen)
+{
+    set_step(ST_BLE);
+    if (matter_ble_start() != ESP_OK) {
+        finish(MCTL_PAIR_FAILED, "could not start Bluetooth for pairing");
+    } else if (pairing_live(gen)) {
+        portENTER_CRITICAL(&s_mux);
+        s_p.via_ble = true;
+        portEXIT_CRITICAL(&s_mux);
+        if (DeviceLayer::PlatformMgr().ScheduleWork(ble_connect_work, (intptr_t)gen) != CHIP_NO_ERROR) {
+            finish(MCTL_PAIR_FAILED, "the Matter task did not take the BLE pairing");
+        }
+    } else {
+        matter_ble_stop();
+    }
+}
+
+void ble_retry_task(void *arg)
+{
+    bring_up_ble((uint32_t)(uintptr_t)arg);
+    vTaskDelete(nullptr);
 }
 #endif
 
@@ -1156,19 +1370,7 @@ void find_task(void *arg)
         }
 #if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
     } else if (try_ble && pairing_live(gen)) {
-        set_step(ST_BLE);
-        if (matter_ble_start() != ESP_OK) {
-            finish(MCTL_PAIR_FAILED, "could not start Bluetooth for pairing");
-        } else if (pairing_live(gen)) {
-            portENTER_CRITICAL(&s_mux);
-            s_p.via_ble = true;
-            portEXIT_CRITICAL(&s_mux);
-            if (DeviceLayer::PlatformMgr().ScheduleWork(ble_connect_work, (intptr_t)gen) != CHIP_NO_ERROR) {
-                finish(MCTL_PAIR_FAILED, "the Matter task did not take the BLE pairing");
-            }
-        } else {
-            matter_ble_stop();
-        }
+        bring_up_ble(gen);
 #endif
     } else if (pairing_live(gen)) {
         finish(MCTL_PAIR_FAILED, "no device in pairing mode with that code was found on the network");
@@ -1777,9 +1979,14 @@ esp_err_t commission_start(uint32_t pin, bool short_disc, uint16_t disc, bool tr
     s_p.qr_ble_hint = qr_ble_hint;
     s_p.via_ble     = false;
     s_p.found       = false;
+    s_p.retries     = 0;
+    s_log_n         = 0;
     memset(s_p.ext_pan_id, 0, sizeof(s_p.ext_pan_id));
     portEXIT_CRITICAL(&s_mux);
 
+    s_alloc_fails = 0;
+    (void)heap_caps_register_failed_alloc_callback(on_alloc_failed);
+    Logging::SetLogRedirectCallback(on_chip_log);
     heap_watch_mark("mpair_start", disc);
     ESP_LOGI(TAG, "Pairing: looking for a device with %s discriminator %u (ble=%d qr_ble=%d)",
              short_disc ? "short" : "long", disc, (int)try_ble, (int)qr_ble_hint);
@@ -1800,6 +2007,7 @@ void commission_status(mctl_status_t *out)
     out->pair_node_id = s_p.node;
     out->pair_lamps   = s_p.lamps;
     out->pair_remotes = s_p.remotes;
+    out->pair_retries = s_p.retries;
     out->pair_ago_s   = s_p.started_us ? (uint32_t)((esp_timer_get_time() - s_p.started_us) / 1000000) : 0;
     memcpy(out->pair_heap_low, s_p.heap_low, sizeof(out->pair_heap_low));
     for (int i = 0; i < MCTL_PAIR_STEPS; i++) {
@@ -1809,6 +2017,26 @@ void commission_status(mctl_status_t *out)
 }
 
 } // namespace mctl
+
+extern "C" bool mctl_pair_log(int i, char out[MCTL_PAIR_LOG_LEN])
+{
+    portENTER_CRITICAL(&s_mux);
+    const uint32_t kept = s_log_n < kLogLines ? s_log_n : kLogLines;
+    const bool     have = i >= 0 && (uint32_t)i < kept;
+    if (have) {
+        memcpy(out, s_log[(s_log_n - kept + (uint32_t)i) % kLogLines], MCTL_PAIR_LOG_LEN);
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return have;
+}
+
+extern "C" bool mctl_pair_needs_heap(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    const bool running = s_p.state == MCTL_PAIR_RUNNING && s_p.try_ble && !s_p.found;
+    portEXIT_CRITICAL(&s_mux);
+    return running || matter_ble_is_active();
+}
 
 /* Parses the code on the caller's task - the parsers are plain functions - and
  * hands the rest to the browse. */

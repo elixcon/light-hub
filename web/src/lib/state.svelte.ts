@@ -4,14 +4,15 @@
 import { SvelteMap } from "svelte/reactivity";
 import { api, post } from "./api.ts";
 import { toast } from "./toast.svelte.ts";
-import type { Device, Endpoint, Group, ButtonDef, RemoteEvent, Status, StateResponse, StateUnchanged, AuthState } from "./types.ts";
+import type { Device, Endpoint, Group, ButtonDef, RemoteEvent, Status, StateResponse, StateBusy, StateUnchanged, AuthState } from "./types.ts";
 
-export const IDLE_POLL = 2000, PAIR_POLL = 1000;
+export const IDLE_POLL = 2000, PAIR_POLL = 1000, BUSY_POLL = 5000;
 
 export const app = $state({
   status: null as Status | null,
   name: "Elixcon Light Hub",
   unreachable: false,
+  busy: false,               /* a Matter pairing has the memory: /api/state waits */
   firstLoad: true,
   pairing: false,
   capturing: false,   /* the button editor is listening for a remote press */
@@ -209,7 +210,13 @@ export async function refresh() {
     /* One request, not three. esp_http_server answers them one at a time, so
      * three polls every two seconds queue behind each other and spend airtime
      * the Zigbee mesh needs - see /api/state. */
-    const r = await api<StateResponse | StateUnchanged>(rev ? `/api/state?rev=${encodeURIComponent(rev)}` : "/api/state");
+    const r = await api<StateResponse | StateUnchanged | StateBusy>(rev ? `/api/state?rev=${encodeURIComponent(rev)}` : "/api/state");
+    app.busy = "busy" in r;
+    if ("busy" in r) {
+      app.unreachable = false;
+      schedule(BUSY_POLL);
+      return;
+    }
     const { status, auth } = r;
     app.status = status;
     onStatus?.(status);

@@ -2365,6 +2365,15 @@ static void state_rev_string(char *out, size_t len)
 
 static esp_err_t state_get(httpd_req_t *req)
 {
+    /* A pairing over Bluetooth leaves some 20 KB of heap and needs half of it,
+     * and one full answer can take more than that, for every page open anywhere.
+     * So none is given until it is over: the pages keep what they have. */
+    if (mctl_pair_needs_heap()) {
+        static const char BUSY[] = "{\"busy\":\"pairing\"}";
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_send(req, BUSY, sizeof(BUSY) - 1);
+    }
+
     char rev[24];
     state_rev_string(rev, sizeof(rev));
 
@@ -3865,31 +3874,75 @@ static esp_err_t restore_post(httpd_req_t *req)
 
 #endif /* CONFIG_ZBC_CONFIG_BACKUP */
 
+static mctl_status_t s_cs;         /* static for the same reason as matter_get's */
+
+/* The last pairing, or the one running. */
+static cJSON *pairing_json(const mctl_status_t *cs)
+{
+    static const char *const PAIR_STATES[] = { "idle", "running", "done", "failed" };
+    char hex[19];
+    cJSON *p = cJSON_CreateObject();
+    cJSON_AddStringToObject(p, "state", PAIR_STATES[cs->pair_state < 4 ? cs->pair_state : 0]);
+    cJSON_AddStringToObject(p, "step", cs->pair_step);
+    cJSON_AddStringToObject(p, "error", cs->pair_error);
+    snprintf(hex, sizeof(hex), "%016llX", (unsigned long long)cs->pair_node_id);
+    cJSON_AddStringToObject(p, "node_id", cs->pair_node_id ? hex : "");
+    cJSON_AddNumberToObject(p, "lamps", cs->pair_lamps);
+    cJSON_AddNumberToObject(p, "remotes", cs->pair_remotes);
+    cJSON_AddNumberToObject(p, "retries", cs->pair_retries);
+    cJSON_AddNumberToObject(p, "s_ago", cs->pair_ago_s);
+    /* Where the heap went during it, step by step. */
+    cJSON *hl = cJSON_AddObjectToObject(p, "heap_low");
+    for (int i = 0; i < MCTL_PAIR_STEPS; i++) {
+        if (cs->pair_heap_low[i] && cs->pair_step_names[i]) {
+            cJSON_AddNumberToObject(hl, cs->pair_step_names[i], cs->pair_heap_low[i]);
+        }
+    }
+    /* What went wrong, once there is memory to say it in. */
+    if (cs->pair_state != MCTL_PAIR_RUNNING) {
+        char   line[MCTL_PAIR_LOG_LEN];
+        cJSON *log = cJSON_AddArrayToObject(p, "log");
+        for (int i = 0; mctl_pair_log(i, line); i++) {
+            cJSON_AddItemToArray(log, cJSON_CreateString(line));
+        }
+    }
+    return p;
+}
+
+/* GET /api/matter/pair - how the pairing is getting on, and nothing else: the
+ * page asks every few seconds while one runs, when the heap is at its shortest, and
+ * the whole of /api/matter takes several KB to put together. */
+static esp_err_t matter_pair_get(httpd_req_t *req)
+{
+    mctl_get_status(&s_cs);
+    return send_json(req, pairing_json(&s_cs), "200 OK");
+}
+
 /* The Matter lamps' side of /api/matter: our fabric, each device with its
  * subscription, and the pairing in progress. */
 static cJSON *controller_json(void)
 {
-    static mctl_status_t cs;       /* static for the same reason as matter_get's */
-    mctl_get_status(&cs);
+    mctl_get_status(&s_cs);
+    const mctl_status_t *const cs = &s_cs;
     /* The clock the nodes' times were taken from, whole: milliseconds in 32 bits
      * wrap after 49.7 days, and every age below came out negative from then on. */
     const int64_t now_us = esp_timer_get_time();
     char hex[19];
     cJSON *c = cJSON_CreateObject();
-    cJSON_AddBoolToObject(c, "running", cs.running);
-    cJSON_AddNumberToObject(c, "fabric_index", cs.fabric_index);
-    cJSON_AddStringToObject(c, "fabric_error", cs.fabric_error);
-    snprintf(hex, sizeof(hex), "%016llX", (unsigned long long)cs.own_node_id);
-    cJSON_AddStringToObject(c, "node_id", cs.fabric_index ? hex : "");
-    cJSON_AddNumberToObject(c, "commands_sent", cs.commands_sent);
-    cJSON_AddNumberToObject(c, "commands_failed", cs.commands_failed);
-    cJSON_AddNumberToObject(c, "commands_resent", cs.commands_resent);
-    cJSON_AddNumberToObject(c, "commands_dropped", cs.commands_dropped);
-    cJSON_AddNumberToObject(c, "gate_timeouts", cs.gate_timeouts);
-    cJSON_AddNumberToObject(c, "chip_stack_unused", cs.chip_stack_unused);
+    cJSON_AddBoolToObject(c, "running", cs->running);
+    cJSON_AddNumberToObject(c, "fabric_index", cs->fabric_index);
+    cJSON_AddStringToObject(c, "fabric_error", cs->fabric_error);
+    snprintf(hex, sizeof(hex), "%016llX", (unsigned long long)cs->own_node_id);
+    cJSON_AddStringToObject(c, "node_id", cs->fabric_index ? hex : "");
+    cJSON_AddNumberToObject(c, "commands_sent", cs->commands_sent);
+    cJSON_AddNumberToObject(c, "commands_failed", cs->commands_failed);
+    cJSON_AddNumberToObject(c, "commands_resent", cs->commands_resent);
+    cJSON_AddNumberToObject(c, "commands_dropped", cs->commands_dropped);
+    cJSON_AddNumberToObject(c, "gate_timeouts", cs->gate_timeouts);
+    cJSON_AddNumberToObject(c, "chip_stack_unused", cs->chip_stack_unused);
     cJSON *nodes = cJSON_AddArrayToObject(c, "nodes");
-    for (int i = 0; i < cs.nodes; i++) {
-        const mctl_node_status_t *n = &cs.node[i];
+    for (int i = 0; i < cs->nodes; i++) {
+        const mctl_node_status_t *n = &cs->node[i];
         cJSON *o = cJSON_CreateObject();
         snprintf(hex, sizeof(hex), "%016llX", (unsigned long long)n->node_id);
         cJSON_AddStringToObject(o, "node_id", hex);
@@ -3908,23 +3961,7 @@ static cJSON *controller_json(void)
         cJSON_AddNumberToObject(o, "heap_low_up", n->heap_low_up);
         cJSON_AddItemToArray(nodes, o);
     }
-    static const char *const PAIR_STATES[] = { "idle", "running", "done", "failed" };
-    cJSON *p = cJSON_AddObjectToObject(c, "pairing");
-    cJSON_AddStringToObject(p, "state", PAIR_STATES[cs.pair_state < 4 ? cs.pair_state : 0]);
-    cJSON_AddStringToObject(p, "step", cs.pair_step);
-    cJSON_AddStringToObject(p, "error", cs.pair_error);
-    snprintf(hex, sizeof(hex), "%016llX", (unsigned long long)cs.pair_node_id);
-    cJSON_AddStringToObject(p, "node_id", cs.pair_node_id ? hex : "");
-    cJSON_AddNumberToObject(p, "lamps", cs.pair_lamps);
-    cJSON_AddNumberToObject(p, "remotes", cs.pair_remotes);
-    cJSON_AddNumberToObject(p, "s_ago", cs.pair_ago_s);
-    /* Where the heap went during the last pairing, step by step. */
-    cJSON *hl = cJSON_AddObjectToObject(p, "heap_low");
-    for (int i = 0; i < MCTL_PAIR_STEPS; i++) {
-        if (cs.pair_heap_low[i] && cs.pair_step_names[i]) {
-            cJSON_AddNumberToObject(hl, cs.pair_step_names[i], cs.pair_heap_low[i]);
-        }
-    }
+    cJSON_AddItemToObject(c, "pairing", pairing_json(cs));
     return c;
 }
 
@@ -4729,7 +4766,7 @@ esp_err_t http_server_start(void)
 {
     httpd_config_t config   = HTTPD_DEFAULT_CONFIG();
     config.open_fn          = socket_opened;
-    /* A hard cap, not a hint: a route past it simply fails to register. 49 in
+    /* A hard cap, not a hint: a route past it simply fails to register. 50 in
      * the table below (two fewer without CONFIG_ZBC_CONFIG_BACKUP, three fewer
      * without CONFIG_ZBC_WLED), one more with CONFIG_ZBC_WLED_WS. */
     config.max_uri_handlers = 52;
@@ -4803,6 +4840,7 @@ esp_err_t http_server_start(void)
 #endif
         GUARDED("/api/restart",       HTTP_POST,   restart_post),
         GUARDED("/api/matter",        HTTP_GET,    matter_get),
+        GUARDED("/api/matter/pair",   HTTP_GET,    matter_pair_get),
         GUARDED("/api/matter/*",      HTTP_POST,   matter_post_dispatch),
         GUARDED("/api/update/prepare", HTTP_POST,  ota_handle_prepare),
         GUARDED("/api/updater/*",     HTTP_POST,   updater_dispatch),

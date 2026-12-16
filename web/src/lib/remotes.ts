@@ -53,11 +53,12 @@ export const KNOWN_REMOTES: KnownRemote[] = [
   {
     title: "IKEA BILRESA scroll wheel", models: ["BILRESA#scroll"],
     note: "Pressing the wheel switches, a double click sets full brightness, a triple click 20 %, and turning dims. Channel 1 uses endpoints 1–3; additional wheel channels can be added with Add a button.",
+    /* Per channel: turned clockwise, turned anticlockwise, pressed. */
     keys: [
-      { key: 0, ep: 1, label: "Wheel press", does: { short: ["toggle", 0], double: ["set", 100], triple: ["set", 20] },
+      { key: 0, ep: 3, label: "Wheel press", does: { short: ["toggle", 0], double: ["set", 100], triple: ["set", 20] },
         gestures: { short: "Click", double: "Double click", triple: "Triple click", long: "Hold" } },
-      { key: 0, ep: 2, label: "Turn up", does: { long: ["dim_up", 8] }, gestures: { long: "Turn up" } },
-      { key: 0, ep: 3, label: "Turn down", does: { long: ["dim_down", 8] }, gestures: { long: "Turn down" } },
+      { key: 0, ep: 1, label: "Turn up", does: { long: ["dim_up", 8] }, gestures: { long: "Turn up" } },
+      { key: 0, ep: 2, label: "Turn down", does: { long: ["dim_down", 8] }, gestures: { long: "Turn down" } },
     ],
   },
   {

@@ -92,6 +92,15 @@ if(CONFIG_ZBC_THREAD)
         "-Wl,--undefined=__wrap_${zbc_dnssd_resolve_sym}")
 endif()
 
+# CHIP's BLE central: a scan that ends early without a word, and 6 KB of tables
+# it never gives back (matter_ble.cpp).
+if(CONFIG_ENABLE_CHIPOBLE AND CONFIG_ENABLE_ESP32_BLE_CONTROLLER)
+    foreach(zbc_sym peer_init ble_gap_disc)
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${zbc_sym}"
+                                                         "-Wl,--undefined=__wrap_${zbc_sym}")
+    endforeach()
+endif()
+
 # lwIP's ICMP errors - "port unreachable" for every datagram nobody listens for -
 # go out at a bounded rate (icmp_limit.c), so a flood cannot fill the Wi-Fi
 # transmit queue with replies. Nothing else calls into icmp_limit.c, and lwIP's

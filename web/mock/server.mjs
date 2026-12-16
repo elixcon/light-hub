@@ -262,6 +262,7 @@ http.createServer(async (req, res) => {
       nodes: [{ node_id: "80106DE83124FF1E", lamps: 1, online: true, subscribed: true, drops: 0, reports: 12, last_seen_s_ago: 20, down_s: 0, last_error: "" }],
       pairing: pairingNow() } });
   if (u.pathname === "/api/matter/window") return json(res, 200, { ok: true });
+  if (u.pathname === "/api/matter/pair" && m === "GET") return json(res, 200, pairingNow());
   if (u.pathname === "/api/matter/lamps/pair" && m === "POST") {
     const code = String((await body(req)).code ?? "").replace(/[\s-]/g, "");
     if (!/^(\d{11}|\d{21}|MT:.+)$/.test(code)) return json(res, 400, { error: "that is not a Matter pairing code" });
