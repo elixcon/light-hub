@@ -55,9 +55,10 @@ So with a fade set, switching does not rely on those attributes:
 This needs nothing from a lamp beyond the Level Control cluster, which every dimmable light has, and
 it makes lamps from different makers behave the same way.
 
-The level a light returns to is remembered while the coordinator runs, but not across a restart.
-After one, a light comes back at the level it holds, or at full if it was left at the bottom of its
-range.
+The level a light returns to is remembered, also across a restart of the coordinator: it is stored
+about two seconds after the light is switched off. A light that is lit during the restart keeps the
+level it has. Without a remembered level, a light comes back at the level it holds, or at full if it
+was left at the bottom of its range.
 
 Set the fade to *Instant* to go back to plain On/Off commands. Lights that cannot dim always get
 those.

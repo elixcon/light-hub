@@ -27,6 +27,7 @@ idf_component_register(
         "mlight_db.c"
         "mremote_db.c"
         "mexp_db.c"
+        "level_db.c"
         "local_lights.c"
         "lighting.c"
         "btn_gesture.c"

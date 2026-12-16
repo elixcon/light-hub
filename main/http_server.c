@@ -39,6 +39,7 @@
 #include "matter_bridge.h"
 #include "matter_ctl.h"
 #include "matter_switch.h"
+#include "level_db.h"
 #include "mexp_db.h"
 #include "mlight_db.h"
 #include "mremote_db.h"
@@ -3702,6 +3703,7 @@ static esp_err_t factory_reset_post(httpd_req_t *req)
     al_db_erase();
     mexp_db_erase();      /* the devices it names leave with the network */
     curve_db_erase();
+    level_db_erase();
     button_db_erase();
     buttons_reload();
     zb_factory_reset();  /* leaves the Zigbee network and reboots */

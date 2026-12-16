@@ -207,6 +207,7 @@ main/
   mlight_db.c        Matter lamps: the device and endpoint each one is, in NVS
   mremote_db.c       Matter remotes: paired Generic Switch nodes and endpoints, in NVS
   mexp_db.c          which Zigbee device endpoints Matter shows on their own, in NVS
+  level_db.c         the brightness each dark lamp comes back at, in NVS
   remote.c           what a Zigbee remote's frames mean, as a press; no dependencies
   matter_switch.c    what Matter Switch (0x003B) events mean, as a press; no dependencies
   colorspace.c       Planckian locus and hue/saturation <-> CIE xy, no dependencies

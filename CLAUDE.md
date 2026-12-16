@@ -101,7 +101,8 @@ The updater compiles shared modules (`wifi_manager.c`, `settings.c`, `auth.c`, `
 - `*_db.c` are NVS-backed registries: devices keyed by IEEE address, groups of (device, endpoint),
   curves, buttons, wired lights, Matter lamps (`mlight_db.c`), Matter remotes (`mremote_db.c`,
   synthetic IEEE `02:5A:42:43:52:00:<id>`), Adaptive Lighting, and which device endpoints Matter
-  shows on their own (`mexp_db.c`). `device_db.c` stores a record per device, written field by
+  shows on their own (`mexp_db.c`), and the level each dark lamp comes back at (`level_db.c`,
+  written by `lighting.c` after an off). `device_db.c` stores a record per device, written field by
   field, so a change rewrites that device alone; a whole table under the old key `devices` (from an
   older build, or a restore) replaces the records at boot (host-tested by `test_devrow`).
   `button_db.c` keeps every button's rules in one pool behind

@@ -45,6 +45,16 @@ static void believe(const char *what, int reported_on, bool sent_off, int64_t se
     }
 }
 
+static void stale(const char *what, bool from_flash, int reported_on, int level, bool want)
+{
+    const bool got = zbc_stored_level_stale(from_flash, reported_on, level);
+    checks++;
+    if (got != want) {
+        failures++;
+        printf("\n  %-38s expected %d, got %d", what, want, got);
+    }
+}
+
 int main(void)
 {
     const int64_t now = 100 * S;
@@ -135,6 +145,20 @@ int main(void)
     believe("nothing sent, lamp says on",     1, false, 0, now, 1);
     believe("nothing sent, lamp says off",    0, false, 0, now, 0);
     believe("nothing sent, 2 s after boot",   0, false, 0, 2 * S, 0);
+
+    /* A level to come back at that was loaded at boot. It is for a dark lamp,
+     * whatever level that lamp holds: a warm off cuts its own dim short, and a
+     * lamp brought back at what it holds lost brightness with every restart. */
+    stale("dark, left half way down",         true, 0, 110, false);
+    stale("dark, parked",                     true, 0, PARKED_LEVEL, false);
+    stale("not read yet",                     true, ZBC_UNKNOWN, ZBC_UNKNOWN, false);
+    stale("lit, level not read yet",          true, 1, ZBC_UNKNOWN, false);
+    /* Lit, it has a level of its own, perhaps given after the last off. */
+    stale("lit at another level",             true, 1, 200, true);
+    /* Lit at the bottom may be a warm off caught half way. */
+    stale("lit at the bottom",                true, 1, PARKED_LEVEL, false);
+    /* A level commanded since the boot outranks any report: that one lags. */
+    stale("commanded, report lags",           false, 1, 200, false);
 
     if (failures) {
         printf("\n%d of %d checks failed\n", failures, checks);

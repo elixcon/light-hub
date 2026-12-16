@@ -19,6 +19,7 @@
 #include "device_db.h"
 #include "group_db.h"
 #include "light_db.h"
+#include "level_db.h"
 #include "mexp_db.h"
 #include "mlight_db.h"
 #include "mremote_db.h"
@@ -64,7 +65,7 @@ typedef struct {
  * - zb_chan, zb_upd_id: the Zigbee network's, not the configuration's.
  *   Restored onto a live network, channel_restore() would move the coordinator
  *   alone and leave every lamp behind on the old channel.
- * - al_running, lstate<id>, light<id>: runtime state.
+ * - al_running, levels, lstate<id>, light<id>: runtime state.
  * - crash, zota_len, zota_crc, upd_wait, wifi_setup1: diagnostics and one-shots.
  * A new setting or table belongs here, or a backup silently leaves it out. */
 static const cb_entry_t CB_ENTRIES[] = {
@@ -867,11 +868,13 @@ static esp_err_t copy_entry(nvs_handle_t from, nvs_handle_t to, const cb_entry_t
     return err == ESP_OK ? set_scalar(to, e, v) : err;
 }
 
-/* The ids in a restored table are the file's: a saved state, or a running
- * Adaptive Lighting set, would now describe some other light or room. */
+/* The ids in a restored table are the file's: a saved state, a level to come back
+ * at, or a running Adaptive Lighting set, would now describe some other light or
+ * room. */
 static void forget_runtime_keys(nvs_handle_t live)
 {
     nvs_erase_key(live, "al_running");
+    nvs_erase_key(live, LEVEL_DB_NVS_KEY);
     char        keys[2 * CONFIG_ZBC_MAX_LIGHTS + 8][NVS_KEY_NAME_MAX_SIZE];
     size_t      n  = 0;
     nvs_iterator_t it = NULL;

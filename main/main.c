@@ -153,6 +153,7 @@ void app_main(void)
     /* Adaptive Lighting carries on where it was before the restart. Flags only,
      * so before Matter: the bridge reports the mode from its first pass. */
     lighting_al_resume();
+    lighting_levels_load();
 
     /* The time of day, for Adaptive Lighting and nothing else. UTC is all it
      * needs - the sun model has no timezone in it. Here rather than in

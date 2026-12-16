@@ -208,6 +208,9 @@ void      lighting_al_wake(void);
  * one waits to be lit, as a running group always does. Before Matter starts, so
  * the bridge never reports the mode off and then on; not in the setup portal. */
 void      lighting_al_resume(void);
+/* Loads the brightness each dark lamp is to come back at (level_db). Before
+ * anything switches a lamp. */
+void      lighting_levels_load(void);
 /* Starts the once-a-minute task. Call after Zigbee and Matter are up. */
 esp_err_t lighting_al_start(void);
 /* Stores the group's day (al_db_set_day) and re-evaluates the group now.
