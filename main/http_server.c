@@ -1975,7 +1975,9 @@ static const char *button_from_json(const cJSON *json, zbc_button_t *out, uint16
             memcpy(out->ieee, ieee, ZBC_BTN_IEEE_LEN);
             out->zb_ep  = ep;
             out->zb_key = (uint8_t)key;
-            if (!device_db_get(ieee, NULL)) {
+            /* A Matter remote has a table of its own. */
+            const uint16_t mremote_id = zbc_mremote_id_from_ieee(ieee);
+            if (mremote_id ? !mremote_db_get(mremote_id, NULL) : !device_db_get(ieee, NULL)) {
                 return "that button names a remote that is not paired";
             }
             if (button_db_key_taken(out->ieee, out->zb_ep, out->zb_key, id)) {
