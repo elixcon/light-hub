@@ -2529,9 +2529,8 @@ typedef enum {
  * and their deadbands forgotten, so whatever comes next is sent in full. */
 static void stream_end_locked(lighting_stream_end_t why, stream_after_t after)
 {
-    stream_lamp_t lamps[ZB_ENT_MAX_LAMPS];
-    uint8_t       n;
-    uint16_t      group;
+    uint8_t  n;
+    uint16_t group;
     portENTER_CRITICAL(&s_stream_mux);
     if (!s_stream.active) {
         portEXIT_CRITICAL(&s_stream_mux);
@@ -2540,11 +2539,17 @@ static void stream_end_locked(lighting_stream_end_t why, stream_after_t after)
     s_stream.active      = false;
     n                    = s_stream.n;
     group                = s_stream.group_id;
-    memcpy(lamps, s_stream.lamp, sizeof(lamps));
     s_stream.st.active   = false;
     s_stream.st.ended_us = esp_timer_get_time();
     s_stream.st.last_end = why;
     portEXIT_CRITICAL(&s_stream_mux);
+
+    /* Both sets are read in place rather than copied: nothing changes them once
+     * the stream is marked ended - a hand only takes from a running one, and a
+     * new stream starts under s_stream_lock, which is held here. A copy would
+     * cost 240 bytes of stack under every hand command, which comes through
+     * here on the buttons', the bridge's and Adaptive Lighting's tasks. */
+    const stream_lamp_t *const lamps = s_stream.lamp;
 
     zb_ent_end(true);
     for (int i = 0; i < n; i++) {
@@ -2570,9 +2575,6 @@ static void stream_end_locked(lighting_stream_end_t why, stream_after_t after)
         for (int i = 0; i < n; i++) {
             stream_restore_lamp(&lamps[i], al_on ? al_pct : 0, al);
         }
-        /* Read in place rather than copied: nothing changes the set once the
-         * stream is marked ended - a hand only takes from a running one, and a
-         * new stream starts under s_stream_lock, which is held here. */
         for (int i = 0; i < s_stream.n_dark; i++) {
             stream_relight(&s_stream.dark[i], al_on ? al_pct : 0, al);
         }
@@ -2658,9 +2660,11 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t timeout_us)
     if (n == 0) {
         return ESP_ERR_NOT_FOUND;
     }
-    stream_lamp_t snap[ZB_ENT_MAX_LAMPS];
+    /* Straight into the set, and the room's other lights below: nothing reads
+     * either while no stream is active, and starts are serialised by
+     * s_stream_lock, held here. */
     for (size_t i = 0; i < n; i++) {
-        stream_snapshot(&lamps[i], &snap[i]);
+        stream_snapshot(&lamps[i], &s_stream.lamp[i]);
     }
 
     esp_err_t err = zb_ent_begin(lamps, (uint8_t)n);
@@ -2674,9 +2678,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t timeout_us)
     }
 
     /* The room's other lights, before the stream is published: from then on the
-     * transports refuse them, as they refuse its lamps. Listed in place: nothing
-     * reads the set while no stream is active, and starts are serialised by
-     * s_stream_lock, held here. */
+     * transports refuse them, as they refuse its lamps. */
     const uint8_t n_dark = settings_wled_others_off() ? stream_darken(group_id, lamps, n, s_stream.dark) : 0;
 
     const int64_t now_us = esp_timer_get_time();
@@ -2685,7 +2687,6 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t timeout_us)
     s_stream.gen++;
     s_stream.group_id   = group_id;
     s_stream.n          = (uint8_t)n;
-    memcpy(s_stream.lamp, snap, sizeof(snap[0]) * n);
     s_stream.n_dark     = n_dark;
     memset(s_stream.rgb, 0, sizeof(s_stream.rgb));
     s_stream.last_rx_us = now_us;
@@ -3048,7 +3049,8 @@ esp_err_t lighting_al_start(void)
     if (s_al_task) {
         return ESP_OK;
     }
-    return xTaskCreate(al_task, "adaptive", 6144, NULL, 3, &s_al_task) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    /* 1.4 KB used; the longest path through a room's command is under 4 KB. */
+    return xTaskCreate(al_task, "adaptive", 4096, NULL, 3, &s_al_task) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 void lighting_al_wake(void)

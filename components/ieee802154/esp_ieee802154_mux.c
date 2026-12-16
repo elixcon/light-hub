@@ -294,7 +294,7 @@ static uint32_t                    s_zb_ed_abort_mask = 0;
 
 /* Dedicated high-priority worker task for queued TX & deferred virtual events. */
 #define MUX_WORKER_PRIO   18
-#define MUX_WORKER_STACK  3072
+#define MUX_WORKER_STACK  2048    /* 0.5 KB used */
 static TaskHandle_t s_mux_task = NULL;
 
 /* Shared RX buffer reference table (only populated for 2-client fan-out). */

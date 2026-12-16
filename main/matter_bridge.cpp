@@ -3127,7 +3127,8 @@ esp_err_t matter_bridge_start(void)
     s_status.running = true;
     xSemaphoreGive(s_status_mtx);
 
-    if (xTaskCreate(bridge_task, "matter_br", 6144, nullptr, 4, nullptr) != pdPASS) {
+    /* 2.6 KB used, most of it while endpoints are made. */
+    if (xTaskCreate(bridge_task, "matter_br", 5120, nullptr, 4, nullptr) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

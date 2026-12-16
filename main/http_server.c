@@ -45,6 +45,7 @@
 #include "mremote_db.h"
 #include "ota.h"
 #include "settings.h"
+#include "stack_watch.h"
 #include "state_rev.h"
 #include "thread_mgr.h"
 #if CONFIG_IEEE802154_RADIO_MUX
@@ -309,6 +310,21 @@ static void heap_table_row(void *ctx, cJSON *item)
     json_stream_element(h->js, &h->row_first, item);
 }
 
+#if CONFIG_ZBC_STACK_WATCH
+static void stack_row(void *ctx, const char *name, uint32_t size, uint32_t unused, uint32_t ended)
+{
+    heap_tables_t *h = ctx;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "task", name);
+    cJSON_AddNumberToObject(o, "size", size);
+    cJSON_AddNumberToObject(o, "unused", unused);
+    if (ended) {
+        cJSON_AddNumberToObject(o, "ended", ended);
+    }
+    heap_table_row(h, o);
+}
+#endif
+
 /* Internal RAM, in bytes. `min_free` is the low-water mark since boot, the
  * number that says whether something new fits; `largest` is what one
  * allocation can still get. `tables_too` adds heap_watch's: only on /api/status.
@@ -329,6 +345,10 @@ static void stream_heap(json_stream_t *js, bool tables_too)
     heap_watch_sink_t sink   = { .ctx = &tables, .table = heap_table_begin, .row = heap_table_row };
     if (tables_too) {
         heap_watch_stream_json(&sink);   /* nothing at all without CONFIG_ZBC_HEAP_WATCH */
+#if CONFIG_ZBC_STACK_WATCH
+        heap_table_begin(&tables, "stacks");
+        stack_watch_each(stack_row, &tables);
+#endif
     }
     if (tables.open) {
         json_stream_raw(js, "]");

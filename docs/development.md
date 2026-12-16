@@ -127,6 +127,28 @@ So keep `build/elixcon_light_hub.elf` of every image that goes onto a box; a rel
 `POST /api/restart` takes `{"crash": "abort"}`, `{"crash": "fault"}` or `{"crash": "stack"}` (an
 overflow as FreeRTOS's check finds it, or as the stack guard does in a build with it) and crashes half a second later.
 
+## Task stacks
+
+A task's stack is held for as long as the task runs, about 75 KB for all of them. Build with
+`CONFIG_ZBC_STACK_WATCH` to see how much of each is needed: `heap.stacks` in `GET /api/status` then
+has every task's `size` and the bytes `unused` since it started, also for tasks that have ended
+(`ended` counts them). Put the box through everything first, since a path that has not run is not
+counted. Measured on an ESP32-C6 with Zigbee and Matter-over-Thread devices, in bytes:
+
+| Task | Stack | Used | |
+| --- | --- | --- | --- |
+| `ot_main` | 6144 | 3284 | verifying a Thread device's signed registration |
+| `sys_evt` | 5632 | 1008 | starting the setup hotspot needs the most, not measured |
+| `matter_br` | 5120 | 2544 | making Matter endpoints |
+| `adaptive` | 4096 | 1392 | a room's command |
+| `buttons` | 4096 | 2384 | a button's rules |
+| `mdns`, `esp_timer` | 3072 | 1204, 544 | |
+| `lights`, `thermal` | 2560 | 1284, 820 | storing a light's state |
+| `i154_mux` | 2048 | 420 | |
+
+`CHIP` (8192, 5248 used), `httpd` (6144, 3696 used) and `zigbee_main` (6144, 2160 used) are larger
+because a pairing, a restore and a joining Zigbee device go deeper than what was measured.
+
 ## Continuous integration
 
 `.github/workflows/firmware.yml` runs the host tests and the web page's tests, checks that the

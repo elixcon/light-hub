@@ -292,5 +292,6 @@ subtracting one from `ra` and each `stack` entry (see `docs/development.md`). A 
 fault` with `guard.sp_in_bounds` true is the stack guard's false alarm (esp-idf#14456), not an
 overflow: do not grow a stack for it. `sdkconfig.defaults` turns the guard off for that, so only
 older builds record one, and FreeRTOS's canary reports a real overflow as an abort.
-`CONFIG_ZBC_CRASH_TEST` enables a test crash via `POST /api/restart`, and `CONFIG_ZBC_HEAP_WATCH`
-records per-request heap lows.
+`CONFIG_ZBC_CRASH_TEST` enables a test crash via `POST /api/restart`, `CONFIG_ZBC_HEAP_WATCH`
+records per-request heap lows, and `CONFIG_ZBC_STACK_WATCH` each task's deepest stack use. Measure
+with it before making a task's stack smaller, or its work deeper (`docs/development.md`).

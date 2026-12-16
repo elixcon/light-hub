@@ -238,6 +238,16 @@ menu "Elixcon Light Hub"
             keeps a list entry per allocation (about 24 bytes each) and walks it
             on every free. What is left costs 4 bytes per block and about 2 KB.
 
+    config ZBC_STACK_WATCH
+        bool "Show how much of its stack each task has used"
+        default n
+        help
+            Adds `stacks` to `heap` in /api/status: every task's stack size and
+            the bytes of it never used since the task started, also for tasks
+            that have ended. For checking the sizes after an ESP-IDF, Zigbee or
+            Matter update: put the box through everything it can do, then read
+            it. A diagnostic: it costs about 2 KB of RAM.
+
     config ZBC_CRASH_TEST
         bool "Crash on request, to test the crash record"
         default n

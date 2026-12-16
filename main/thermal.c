@@ -196,7 +196,7 @@ esp_err_t thermal_start(void)
     }
     zbc_thermal_init(&s_st);
     const bool adc_ok = configure();
-    if (xTaskCreate(thermal_task, "thermal", 3072, (void *)(intptr_t)adc_ok, 2, &s_task) != pdPASS) {
+    if (xTaskCreate(thermal_task, "thermal", 2560, (void *)(intptr_t)adc_ok, 2, &s_task) != pdPASS) {
         ESP_LOGE(TAG, "Could not start the overheat sampler");
         return ESP_ERR_NO_MEM;
     }

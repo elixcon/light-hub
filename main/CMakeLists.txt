@@ -8,6 +8,7 @@ idf_component_register(
         "settings.c"
         "state_rev.c"
         "heap_watch.c"
+        "stack_watch.c"
         "crash_log.c"
         "config_backup.c"
         "auth.c"
@@ -116,6 +117,12 @@ endforeach()
 # wrapped so the registers, the task and the stack's code addresses are copied
 # to RTC memory before IDF's handler prints them to a serial port nobody reads.
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+
+# With CONFIG_ZBC_STACK_WATCH a task's stack is read as the task ends - see
+# stack_watch.h.
+if(CONFIG_ZBC_STACK_WATCH)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=vTaskDelete")
+endif()
 
 # With CONFIG_ZBC_HEAP_WATCH_TASKS the heap's per-task bookkeeping goes to
 # heap_watch.c, which keeps a few counters per task where IDF keeps a list entry
