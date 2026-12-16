@@ -26,6 +26,11 @@
  * rollback (~1 s) without OpenThread clamping mDelayTimer up to 30 s. */
 #define OPENTHREAD_CONFIG_TMF_PENDING_DATASET_MINIMUM_DELAY   1000
 
+/* No periodic MLE Announce on every channel: the radio mux keeps the hardware on
+ * Zigbee's channel, so 15 of the 16 could never be sent, and each was tried 80
+ * times, about 1200 failed sends in a round of six minutes. */
+#define OPENTHREAD_CONFIG_ANNOUNCE_SENDER_ENABLE              0
+
 /* Disable Border Router / Backbone / NAT64 / DHCPv6 / test-harness / HDLC features
  * that a standalone local Thread network does not use. */
 #define OPENTHREAD_CONFIG_BORDER_ROUTING_ENABLE               0
