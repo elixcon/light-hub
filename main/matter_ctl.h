@@ -74,6 +74,11 @@ bool      mctl_get(uint16_t id, mctl_state_t *out);
 /* Subscription liveness for a Matter remote (mremote_db id). Returns true if
  * online; sets *last_seen_us when non-NULL (0 if never heard since boot). */
 bool      mctl_remote_online(uint16_t id, int64_t *last_seen_us);
+/* True when `node_id` is paired on light-hub's own local Thread network (from
+ * persisted Thread flag or local SRP resolution). */
+bool      mctl_node_is_thread(uint64_t node_id);
+/* True when `node_id` advertises ICDManagement (sleepy Thread remote). */
+bool      mctl_node_is_icd(uint64_t node_id);
 
 /* Whether this box has a fabric of its own at all: without one, every stored lamp
  * needs pairing again (a Matter reset erased it). */
@@ -140,6 +145,7 @@ typedef struct {
     uint8_t  lamps;           /* rows in mlight_db */
     uint8_t  remotes;         /* 1 when node has a row in mremote_db */
     bool     is_icd;          /* ICDManagement cluster advertised */
+    bool     on_thread;       /* paired onto light-hub's local Thread network */
     bool     online;
     bool     subscribed;      /* a subscription exists, up or retrying */
     uint32_t drops;           /* times the subscription went down since boot */

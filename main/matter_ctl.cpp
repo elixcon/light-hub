@@ -434,6 +434,10 @@ public:
             changed_ = false;
             zbc_state_bump();
         }
+        if (n.on_thread) {
+            auto sess = n.session.Get();
+            mctl::thread_ota_on_node_awake(n.node_id, sess.HasValue() ? &sess.Value() : nullptr, false);
+        }
     }
 
     void NotifySubscriptionStillActive(const ReadClient &) override
@@ -442,6 +446,10 @@ public:
         portENTER_CRITICAL(&s_mux);
         n.last_seen_us = now_us();
         portEXIT_CRITICAL(&s_mux);
+        if (n.on_thread && n.is_icd) {
+            auto sess = n.session.Get();
+            mctl::thread_ota_on_node_awake(n.node_id, sess.HasValue() ? &sess.Value() : nullptr, false);
+        }
     }
 
     void OnSubscriptionEstablished(SubscriptionId) override
@@ -451,6 +459,10 @@ public:
         n.sub_priming = false;
         n.retries     = 0;
         set_up(n, true);
+        if (n.on_thread) {
+            auto sess = n.session.Get();
+            mctl::thread_ota_on_node_awake(n.node_id, sess.HasValue() ? &sess.Value() : nullptr, true);
+        }
         kick();                  /* commands held for the session go now */
     }
 
@@ -991,7 +1003,7 @@ bool node_network_ready(node_t & n, int64_t now, bool wifi_ok, bool thread_ok)
             snprintf(inst, sizeof(inst), "%016" PRIX64 "-%016" PRIX64,
                      fi->GetCompressedFabricId(), n.node_id);
             if (thread_mgr_srp_resolve(inst, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL) == ESP_OK) {
-                n.on_thread = true;
+                mctl::note_thread_node(n.node_id);
                 return true;
             }
         }
@@ -1171,6 +1183,7 @@ void clear_state(lamp_t & l)
 
 void drop_node(node_t & n)
 {
+    const uint64_t nid = n.node_id;
     stop_sub(n);
     n.on_conn.Cancel();
     n.on_fail.Cancel();
@@ -1183,6 +1196,9 @@ void drop_node(node_t & n)
     n.used = false;
     n.up   = false;
     portEXIT_CRITICAL(&s_mux);
+    if (nid != 0) {
+        mctl::thread_ota_note_node_removed(nid);
+    }
 }
 
 int node_for(uint64_t node_id, uint8_t lamp_fabric)
@@ -1257,12 +1273,37 @@ namespace mctl {
 
 void note_thread_node(NodeId node)
 {
+    bool newly = false;
+    portENTER_CRITICAL(&s_mux);
     for (auto & n : s_nodes) {
         if (n.used && n.node_id == node) {
-            n.on_thread = true;
-            return;
+            if (!n.on_thread) {
+                n.on_thread = true;
+                newly       = true;
+            }
+            break;
         }
     }
+    portEXIT_CRITICAL(&s_mux);
+    if (newly) {
+        mlight_db_mark_thread(node);
+        mremote_db_mark_thread(node);
+        zbc_state_bump();
+    }
+}
+
+bool node_active_session(NodeId node, SessionHolder & out)
+{
+    for (auto & n : s_nodes) {
+        if (n.used && n.node_id == node && session_ready(n)) {
+            auto sess = n.session.Get();
+            if (sess.HasValue()) {
+                out.Grab(sess.Value());
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void ctl_reload_now()
@@ -1285,6 +1326,7 @@ void ctl_reload_now()
     bool     has_rem[kNodes]    = {};
     uint16_t rem_id[kNodes]     = {};
     bool     is_icd[kNodes]     = {};
+    bool     on_thread[kNodes]  = {};
     int      node_of[kLamps];
     for (size_t r = 0; r < count; r++) {
         const int ni = node_for(rows[r].node_id, rows[r].lamp_fabric);
@@ -1295,7 +1337,8 @@ void ctl_reload_now()
         }
         keep[ni] = true;
         lamps[ni]++;
-        colour[ni] |= (rows[r].features & (ZBC_FEAT_ANY_COLOR | ZBC_FEAT_COLOR_TEMP)) != 0;
+        colour[ni]    |= (rows[r].features & (ZBC_FEAT_ANY_COLOR | ZBC_FEAT_COLOR_TEMP)) != 0;
+        on_thread[ni] |= (rows[r].flags & ZBC_MLIGHT_THREAD) != 0;
     }
     for (size_t r = 0; r < rcount; r++) {
         const int ni = node_for(rems[r].node_id, rems[r].lamp_fabric);
@@ -1303,10 +1346,11 @@ void ctl_reload_now()
             ESP_LOGW(TAG, "Too many Matter devices: remote %u is left out", rems[r].id);
             continue;
         }
-        keep[ni]    = true;
-        has_rem[ni] = true;
-        rem_id[ni]  = rems[r].id;
-        is_icd[ni]  = (rems[r].flags & ZBC_MREMOTE_FLAG_ICD) != 0;
+        keep[ni]       = true;
+        has_rem[ni]    = true;
+        rem_id[ni]     = rems[r].id;
+        is_icd[ni]     = (rems[r].flags & ZBC_MREMOTE_FLAG_ICD) != 0;
+        on_thread[ni] |= (rems[r].flags & ZBC_MREMOTE_FLAG_THREAD) != 0;
     }
     for (int i = 0; i < kNodes; i++) {
         node_t & n = s_nodes[i];
@@ -1325,6 +1369,11 @@ void ctl_reload_now()
         }
         if (n.used) {
             n.remote_id = rem_id[i];
+            if (on_thread[i]) {
+                portENTER_CRITICAL(&s_mux);
+                n.on_thread = true;
+                portEXIT_CRITICAL(&s_mux);
+            }
         }
     }
 
@@ -1576,6 +1625,7 @@ esp_err_t mctl_start(void)
     {
         esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
         mctl::fabric_load();
+        mctl::thread_ota_start();
         s_running = true;
         mctl::ctl_reload_now();
         DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32(kTickMs), tick_cb, nullptr);
@@ -1749,6 +1799,40 @@ bool mctl_remote_online(uint16_t id, int64_t *last_seen_us)
     return up;
 }
 
+bool mctl_node_is_thread(uint64_t node_id)
+{
+    if (node_id == 0) {
+        return false;
+    }
+    bool on_thread = false;
+    portENTER_CRITICAL(&s_mux);
+    for (const auto & n : s_nodes) {
+        if (n.used && n.node_id == node_id) {
+            on_thread = n.on_thread;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return on_thread;
+}
+
+bool mctl_node_is_icd(uint64_t node_id)
+{
+    if (node_id == 0) {
+        return false;
+    }
+    bool icd = false;
+    portENTER_CRITICAL(&s_mux);
+    for (const auto & n : s_nodes) {
+        if (n.used && n.node_id == node_id) {
+            icd = n.is_icd;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return icd;
+}
+
 bool mctl_has_fabric(void)
 {
     return s_running && mctl::fabric_index() != kUndefinedFabricIndex;
@@ -1837,6 +1921,7 @@ void mctl_get_status(mctl_status_t *out)
         o.lamps         = n.lamps;
         o.remotes       = n.has_remote ? 1 : 0;
         o.is_icd        = n.is_icd;
+        o.on_thread     = n.on_thread;
         o.online        = n.up;
         o.subscribed    = n.sub != nullptr;
         o.drops         = n.drops;

@@ -129,6 +129,12 @@ typedef struct {
     char     product[MCTL_DISC_STR];
     uint16_t vendor_id, product_id;
     bool     is_icd;          /* ICDManagement (0x0046) in endpoint 0 ServerList */
+    bool     has_ota_req;     /* OtaSoftwareUpdateRequestor (0x002A) in ep 0 ServerList */
+    bool     sw_ver_known;
+    uint32_t sw_version;
+    char     sw_version_str[65];
+    bool     hw_ver_known;
+    uint16_t hw_version;
 } mctl_disc_node_t;
 
 static bool mctl_disc_light_type(uint32_t type)
@@ -1551,8 +1557,9 @@ private:
             path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
             if (path.IsListItemOperation()) {
                 ClusterId c;
-                if (Decode(data, c) && c == IcdManagement::Id) {
-                    basic.is_icd = true;
+                if (Decode(data, c)) {
+                    if (c == IcdManagement::Id) basic.is_icd = true;
+                    if (c == OtaSoftwareUpdateRequestor::Id) basic.has_ota_req = true;
                 }
                 return;
             }
@@ -1560,9 +1567,8 @@ private:
             if (Decode(data, list)) {
                 auto it = list.begin();
                 while (it.Next()) {
-                    if (it.GetValue() == IcdManagement::Id) {
-                        basic.is_icd = true;
-                    }
+                    if (it.GetValue() == IcdManagement::Id) basic.is_icd = true;
+                    if (it.GetValue() == OtaSoftwareUpdateRequestor::Id) basic.has_ota_req = true;
                 }
             }
             return;
@@ -1659,17 +1665,17 @@ private:
             path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
             if (path.IsListItemOperation()) {
                 ClusterId c;
-                if (Decode(data, c) && c == IcdManagement::Id) {
-                    basic.is_icd = true;
+                if (Decode(data, c)) {
+                    if (c == IcdManagement::Id) basic.is_icd = true;
+                    if (c == OtaSoftwareUpdateRequestor::Id) basic.has_ota_req = true;
                 }
             } else {
                 Descriptor::Attributes::ServerList::TypeInfo::DecodableType list;
                 if (Decode(data, list)) {
                     auto it = list.begin();
                     while (it.Next()) {
-                        if (it.GetValue() == IcdManagement::Id) {
-                            basic.is_icd = true;
-                        }
+                        if (it.GetValue() == IcdManagement::Id) basic.is_icd = true;
+                        if (it.GetValue() == OtaSoftwareUpdateRequestor::Id) basic.has_ota_req = true;
                     }
                 }
             }
@@ -1694,6 +1700,15 @@ private:
             }
             case BasicInformation::Attributes::ProductID::Id:
                 Decode(data, basic.product_id);
+                break;
+            case BasicInformation::Attributes::SoftwareVersion::Id:
+                if (Decode(data, basic.sw_version)) basic.sw_ver_known = true;
+                break;
+            case BasicInformation::Attributes::SoftwareVersionString::Id:
+                if (Decode(data, s)) copy_span(basic.sw_version_str, sizeof(basic.sw_version_str), s);
+                break;
+            case BasicInformation::Attributes::HardwareVersion::Id:
+                if (Decode(data, basic.hw_version)) basic.hw_ver_known = true;
                 break;
             default:
                 break;
@@ -1895,6 +1910,11 @@ private:
     {
         const int stored_lamps   = err == CHIP_NO_ERROR ? StoreLamps() : 0;
         const int stored_remotes = err == CHIP_NO_ERROR ? StoreRemote() : 0;
+        if (err == CHIP_NO_ERROR && (stored_lamps > 0 || stored_remotes > 0)) {
+            mctl::thread_ota_note_discovered(node, basic.has_ota_req,
+                                             basic.sw_ver_known, basic.sw_version, basic.sw_version_str,
+                                             basic.hw_ver_known, basic.hw_version);
+        }
         busy = false;
         session_.Release();
         mctl::discover_done_fn cb = done;

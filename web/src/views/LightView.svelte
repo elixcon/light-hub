@@ -15,6 +15,7 @@
 	import SwitchPointEditor from "$lib/components/SwitchPointEditor.svelte";
 	import MixCurves from "$lib/components/MixCurves.svelte";
 	import FirmwareRow from "$lib/components/FirmwareRow.svelte";
+	import ThreadFirmwareRow from "$lib/components/ThreadFirmwareRow.svelte";
 	import NodeWifiCard from "$lib/components/NodeWifiCard.svelte";
 	import MatterExposeRow from "$lib/components/MatterExposeRow.svelte";
 	import { isNode } from "$lib/utils.ts";
@@ -284,7 +285,7 @@
 				{/if}
 				{#if !node}<dt>Address</dt><dd class="text-foreground font-mono text-xs">{d.ieee} · endpoint {e.ep}</dd>{/if}
 				{#if matter}
-					<dt>Matter</dt><dd class="text-foreground">node <span class="font-mono text-xs">{d.node_id}</span> · endpoint {d.remote_ep}{d.bridged ? " · behind a hub" : ""}</dd>
+					<dt>Matter</dt><dd class="text-foreground">node <span class="font-mono text-xs">{d.node_id}</span> · endpoint {d.remote_ep}{d.bridged ? " · behind a hub" : d.thread ? " · Thread" : ""}</dd>
 					<dt>Vendor</dt><dd class="text-foreground font-mono text-xs">{hex4(d.vendor_id ?? 0)} · product {hex4(d.product_id ?? 0)}</dd>
 					<dt>Certificate</dt><dd class="text-foreground">{d.verified ? "verified" : "not verified"}</dd>
 					<dt>Connection</dt><dd class="text-foreground">{d.needs_pairing ? "needs pairing again: Matter was reset" : d.online ? "subscribed" : "offline"}</dd>
@@ -303,6 +304,7 @@
 					help={`Apple Home, Home Assistant and Alexa get this light by itself as well as in its rooms${canColor ? ", with its colour" : canCt ? ", with its colour temperature" : ""}. Its curves and the fade time still apply.`} />
 			{/if}
 			{#if !wired && !matter && !isNode(d)}<FirmwareRow device={d} />{/if}
+			{#if matter && d.thread && !d.bridged && !d.needs_pairing}<ThreadFirmwareRow device={d} />{/if}
 			<div class="flex flex-wrap gap-2">
 				{#if matter && !d.needs_pairing}<Button variant="outline" onclick={rescan}>Rescan device</Button>{/if}
 				<Button variant="destructive" onclick={remove}><Trash /> Remove device</Button>

@@ -37,6 +37,7 @@ extern "C" {
 /* flags */
 #define ZBC_MLIGHT_BRIDGED  (1u << 0)   /* behind a hub: one of its bridged endpoints */
 #define ZBC_MLIGHT_VERIFIED (1u << 1)   /* its device attestation was checked - never, yet */
+#define ZBC_MLIGHT_THREAD   (1u << 2)   /* paired onto light-hub's own local Thread network */
 
 typedef struct {
     bool     in_use;
@@ -69,6 +70,8 @@ esp_err_t mlight_db_init(void);
 esp_err_t mlight_db_put(const zbc_mlight_t *in, uint16_t *out_id);
 esp_err_t mlight_db_rename(uint16_t id, const char *name);
 esp_err_t mlight_db_remove(uint16_t id);
+/* Persists ZBC_MLIGHT_THREAD on all non-bridged rows of `node_id` (no-op if already set). */
+void      mlight_db_mark_thread(uint64_t node_id);
 
 bool      mlight_db_get(uint16_t id, zbc_mlight_t *out);
 /* 0 when the node has no row for that endpoint. */

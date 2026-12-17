@@ -165,4 +165,5 @@ It is separate from any Thread network you already have, such as one run by a Ho
   border router.
 
 [Radio and Wi-Fi](radio.md#zigbee-and-thread-on-one-radio) describes how the two networks share the
-radio.
+radio. Local Thread lights and remotes can also receive Matter OTA firmware updates directly from
+the coordinator — see [Updating Thread devices](thread-device-updates.md).

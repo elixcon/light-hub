@@ -80,6 +80,13 @@ esp_err_t thread_mgr_srp_resolve(const char *instance_name,
                                  char *host_out, size_t host_cap,
                                  uint8_t *txt_out, size_t *txt_len_inout);
 
+/* Advertises light-hub's own Matter operational service (`<cfid>-<own_node_id>._matter._tcp`)
+ * via OpenThread's DNS-SD Server so local Thread devices (e.g. OTA Requestors
+ * initiating CASE for QueryImage, BDX, or post-reboot NotifyUpdateApplied) can
+ * resolve the hub's on-mesh IPv6 address and Matter UDP port. Safe to call
+ * before or after thread_mgr_start(). Pass 0 to clear. */
+void thread_mgr_set_matter_service(uint64_t compressed_fabric_id, uint64_t own_node_id, uint16_t port);
+
 #ifdef __cplusplus
 }
 #endif

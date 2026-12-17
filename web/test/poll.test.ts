@@ -18,6 +18,15 @@ test("only a device being sent firmware slows the poll", () => {
 
 test("a file sent from the browser keeps the poll that feeds it", () => {
   assert.equal(pollGap({ ...quiet, ota: { state: "serving", source: "push" } }), IDLE_POLL);
+  assert.equal(pollGap({ ...quiet, threadOta: { state: "serving", source: "push" } }), IDLE_POLL);
+});
+
+test("a Thread device downloading from a URL also slows the poll", () => {
+  assert.equal(pollGap({ ...quiet, threadOta: { state: "serving", source: "url" } }), UPDATE_POLL);
+  for (const state of ["fetching", "ready", "stalled", "applying", "finished", "failed"] as const) {
+    assert.equal(pollGap({ ...quiet, threadOta: { state, source: "url" } }), IDLE_POLL, state);
+  }
+  assert.equal(pollGap({ ...quiet, pending: true, threadOta: { state: "serving", source: "url" } }), IDLE_POLL);
 });
 
 test("somebody waiting for an answer gets it as quickly during an update", () => {

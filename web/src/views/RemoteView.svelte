@@ -12,6 +12,7 @@
 	import ViewHeader from "$lib/components/ViewHeader.svelte";
 	import ButtonRow from "$lib/components/ButtonRow.svelte";
 	import FirmwareRow from "$lib/components/FirmwareRow.svelte";
+	import ThreadFirmwareRow from "$lib/components/ThreadFirmwareRow.svelte";
 	import NodeWifiCard from "$lib/components/NodeWifiCard.svelte";
 	import MatterExposeRow from "$lib/components/MatterExposeRow.svelte";
 	import { isNode } from "$lib/utils.ts";
@@ -201,11 +202,17 @@
 		</Card.Content>
 	</Card.Root>
 
-	{#if c.device?.ota}
-		{#if !isNode(c.device)}
-		<Card.Root class="mt-4">
-			<Card.Content><FirmwareRow device={c.device} /></Card.Content>
-		</Card.Root>
+	{#if c.device?.ota && !isNode(c.device)}
+		{#if c.device.source === "matter"}
+			{#if c.device.thread && !c.device.needs_pairing}
+				<Card.Root class="mt-4">
+					<Card.Content><ThreadFirmwareRow device={c.device} /></Card.Content>
+				</Card.Root>
+			{/if}
+		{:else}
+			<Card.Root class="mt-4">
+				<Card.Content><FirmwareRow device={c.device} /></Card.Content>
+			</Card.Root>
 		{/if}
 	{/if}
 {/if}

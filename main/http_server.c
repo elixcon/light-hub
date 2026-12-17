@@ -49,6 +49,7 @@
 #include "stack_watch.h"
 #include "state_rev.h"
 #include "thread_mgr.h"
+#include "thread_ota.h"
 #if CONFIG_IEEE802154_RADIO_MUX
 #include "esp_ieee802154_mux.h"
 #endif
@@ -388,6 +389,7 @@ static cJSON *thread_json(void)
     cJSON_AddNumberToObject(m, "tx_fail_zigbee", ms.tx_fail[ESP_IEEE802154_MUX_ZB]);
     cJSON_AddNumberToObject(m, "tx_queued", ms.tx_queued[ESP_IEEE802154_MUX_OT] + ms.tx_queued[ESP_IEEE802154_MUX_ZB]);
 #endif
+    cJSON_AddItemToObject(t, "ota", thread_ota_status_json());
     return t;
 }
 
@@ -467,6 +469,8 @@ static cJSON *device_to_json(const zbc_device_t *dev, int64_t now)
     const uint16_t mlight_id = zbc_mlight_id_from_ieee(dev->ieee);
     zbc_light_t    light;
     zbc_mlight_t   mlight;
+    bool           mlight_on_thread = false;
+    uint64_t       mlight_node_id   = 0;
     cJSON_AddStringToObject(d, "source", light_id ? "gpio" : (mlight_id ? "matter" : "zigbee"));
     if (mlight_id && mlight_db_get(mlight_id, &mlight)) {
         /* What pairing learnt, and whether the lamp can be reached at all: after
@@ -474,12 +478,16 @@ static cJSON *device_to_json(const zbc_device_t *dev, int64_t now)
          * id is a string - JSON numbers stop being exact at 2^53. */
         char node[19];
         snprintf(node, sizeof(node), "%016llX", (unsigned long long)mlight.node_id);
+        mlight_node_id   = mlight.node_id;
+        mlight_on_thread = !(mlight.flags & ZBC_MLIGHT_BRIDGED) &&
+                           ((mlight.flags & ZBC_MLIGHT_THREAD) || mctl_node_is_thread(mlight.node_id));
         cJSON_AddNumberToObject(d, "id", mlight_id);
         cJSON_AddStringToObject(d, "node_id", node);
         cJSON_AddNumberToObject(d, "remote_ep", mlight.remote_ep);
         cJSON_AddNumberToObject(d, "vendor_id", mlight.vendor_id);
         cJSON_AddNumberToObject(d, "product_id", mlight.product_id);
         cJSON_AddBoolToObject(d, "bridged", (mlight.flags & ZBC_MLIGHT_BRIDGED) != 0);
+        cJSON_AddBoolToObject(d, "thread", mlight_on_thread);
         cJSON_AddBoolToObject(d, "verified", (mlight.flags & ZBC_MLIGHT_VERIFIED) != 0);
         cJSON_AddBoolToObject(d, "needs_pairing", mctl_running() && !mctl_has_fabric());
     }
@@ -553,9 +561,15 @@ static cJSON *device_to_json(const zbc_device_t *dev, int64_t now)
         cJSON_AddNullToObject(d, "child");
         cJSON_AddNullToObject(d, "parent");
     }
-    /* The firmware it said it runs, when it has an OTA client. */
-    if (light_id || mlight_id) {
+    /* The firmware it said it runs, when it has an OTA client (Zigbee or local Thread). */
+    if (light_id) {
         cJSON_AddNullToObject(d, "ota");
+    } else if (mlight_id) {
+        if (mlight_on_thread) {
+            thread_ota_add_device_json(d, mlight_node_id);
+        } else {
+            cJSON_AddNullToObject(d, "ota");
+        }
     } else {
         zb_ota_add_device_json(d, dev->ieee);
     }
@@ -747,7 +761,9 @@ static cJSON *mremote_to_json(const zbc_mremote_t *rem, int64_t now)
     cJSON_AddStringToObject(d, "node_id", node);
     cJSON_AddNumberToObject(d, "vendor_id", rem->vendor_id);
     cJSON_AddNumberToObject(d, "product_id", rem->product_id);
+    const bool on_thread = (rem->flags & ZBC_MREMOTE_FLAG_THREAD) || mctl_node_is_thread(rem->node_id);
     cJSON_AddBoolToObject(d, "icd", (rem->flags & ZBC_MREMOTE_FLAG_ICD) != 0);
+    cJSON_AddBoolToObject(d, "thread", on_thread);
     cJSON_AddBoolToObject(d, "needs_pairing", mctl_running() && !mctl_has_fabric());
 
     int64_t    last_seen = 0;
@@ -759,7 +775,11 @@ static cJSON *mremote_to_json(const zbc_mremote_t *rem, int64_t now)
     cJSON_AddNullToObject(d, "rssi");
     cJSON_AddNullToObject(d, "child");
     cJSON_AddNullToObject(d, "parent");
-    cJSON_AddNullToObject(d, "ota");
+    if (on_thread) {
+        thread_ota_add_device_json(d, rem->node_id);
+    } else {
+        cJSON_AddNullToObject(d, "ota");
+    }
 
     cJSON *eps = cJSON_AddArrayToObject(d, "endpoints");
     for (uint8_t i = 0; i < rem->ep_count; i++) {
@@ -4001,6 +4021,7 @@ static cJSON *controller_json(void)
         cJSON_AddNumberToObject(o, "lamps", n->lamps);
         cJSON_AddNumberToObject(o, "remotes", n->remotes);
         cJSON_AddBoolToObject(o, "is_icd", n->is_icd);
+        cJSON_AddBoolToObject(o, "thread", n->on_thread);
         cJSON_AddBoolToObject(o, "online", n->online);
         cJSON_AddBoolToObject(o, "subscribed", n->subscribed);
         cJSON_AddNumberToObject(o, "drops", n->drops);
@@ -4219,7 +4240,7 @@ static esp_err_t matter_pair_post(httpd_req_t *req)
     }
     if (err == MCTL_ERR_OTA_BUSY) {
         return send_error(req, "409 Conflict",
-                          "a Zigbee device is getting new firmware right now - pair when it is done, "
+                          "a device is getting new firmware right now - pair when it is done, "
                           "or some seconds after cancelling it");
     }
     if (err != ESP_OK) {
@@ -4505,6 +4526,247 @@ static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
     }
     return send_error(req, "404 Not Found", "no such route");
 }
+
+#if CONFIG_ZBC_THREAD
+/* ------------------------------------------------ Thread device firmware */
+
+/* /api/thread/ota                 GET     the stream, target, DCL check and transfer
+ * /api/thread/ota/ask             POST    {"node_id": "..."} reads ep0 versions & OTA state
+ * /api/thread/ota/check           POST    {"node_id": "..."} queries CSA MainNet DCL
+ * /api/thread/ota/url             POST    {"node_id": "...", "url": "...", ...}
+ * /api/thread/ota/stream          POST    {"node_id": "...", "header_b64": "..."}
+ * /api/thread/ota/chunk?offset=N  POST    raw bytes pushed into the ring
+ * /api/thread/ota/notify          POST    {"node_id": "..."} sends AnnounceOTAProvider
+ * /api/thread/ota/target          POST    {"node_id": "..." | null}
+ * /api/thread/ota/image           DELETE  cancel the stream and forget the image */
+
+static const char *thread_ota_refusal_status(const char *why)
+{
+    if (strstr(why, "unknown Matter device")) {
+        return "404 Not Found";
+    }
+    if (strstr(why, "right now") || strstr(why, "is not running") ||
+        strstr(why, "no Thread firmware") || strstr(why, "not known yet") ||
+        strstr(why, "is busy") || strstr(why, "already") ||
+        strstr(why, "not enabled")) {
+        return "409 Conflict";
+    }
+    if (strstr(why, "not enough memory") || strstr(why, "out of memory")) {
+        return "500 Internal Server Error";
+    }
+    return "400 Bad Request";
+}
+
+static bool parse_ota_node_id_field(const cJSON *body, uint64_t *node_out, bool *named,
+                                    const char **status_out, const char **err_out)
+{
+    *node_out = 0;
+    *named    = false;
+    const cJSON *j = cJSON_GetObjectItem(body, "node_id");
+    if (!j || cJSON_IsNull(j)) {
+        return true;
+    }
+    if (!cJSON_IsString(j) || !j->valuestring || j->valuestring[0] == '\0') {
+        *status_out = "400 Bad Request";
+        *err_out    = "node_id must be a 64-bit hex string or null";
+        return false;
+    }
+    const char *s = j->valuestring;
+    if (s[0] == '-' || s[0] == '+' || s[0] == ' ' || s[0] == '\t') {
+        *status_out = "400 Bad Request";
+        *err_out    = "malformed node_id";
+        return false;
+    }
+    char *end = NULL;
+    const unsigned long long v = strtoull(s, &end, 16);
+    if (!end || *end != '\0' || v == 0) {
+        *status_out = "400 Bad Request";
+        *err_out    = "malformed node_id";
+        return false;
+    }
+    *node_out = (uint64_t)v;
+    *named    = true;
+    return true;
+}
+
+static esp_err_t thread_ota_dispatch(httpd_req_t *req)
+{
+    char what[16];
+    const bool has_what = uri_segment(req->uri, 3, what, sizeof(what));
+    if (uri_has_segment(req->uri, 4)) {
+        return send_error(req, "404 Not Found", "no such route");
+    }
+    if (req->method != HTTP_GET && !(has_what && strcmp(what, "chunk") == 0)) {
+        ESP_LOGI(TAG, "<- %s", req->uri);
+    }
+    if (!has_what) {
+        if (req->method != HTTP_GET) {
+            return send_error(req, "405 Method Not Allowed", "GET only");
+        }
+        return send_json(req, thread_ota_status_json(), "200 OK");
+    }
+
+    if (strcmp(what, "url") == 0 && req->method == HTTP_POST) {
+        cJSON *body = read_json_body(req);
+        if (!body) {
+            return ESP_OK;
+        }
+        const cJSON *u = cJSON_GetObjectItem(body, "url");
+        if (!cJSON_IsString(u) || u->valuestring[0] == '\0') {
+            cJSON_Delete(body);
+            return send_error(req, "400 Bad Request", "url is required");
+        }
+        uint64_t    node_id = 0;
+        bool        named   = false;
+        const char *st      = NULL;
+        const char *why     = NULL;
+        if (!parse_ota_node_id_field(body, &node_id, &named, &st, &why)) {
+            cJSON_Delete(body);
+            return send_error(req, st, why);
+        }
+        if (!named) {
+            cJSON_Delete(body);
+            return send_error(req, "400 Bad Request", "node_id is required");
+        }
+        zbc_mota_expect_t expect = { 0 };
+        const cJSON      *j;
+        j = cJSON_GetObjectItem(body, "vendor_id");
+        if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 65535.0) {
+            expect.has_vendor = true;
+            expect.vendor_id  = (uint16_t)j->valuedouble;
+        }
+        j = cJSON_GetObjectItem(body, "product_id");
+        if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 65535.0) {
+            expect.has_product = true;
+            expect.product_id  = (uint16_t)j->valuedouble;
+        }
+        j = cJSON_GetObjectItem(body, "software_version");
+        if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 4294967295.0) {
+            expect.has_version = true;
+            expect.sw_version  = (uint32_t)j->valuedouble;
+        }
+        j = cJSON_GetObjectItem(body, "file_size");
+        if (cJSON_IsNumber(j) && j->valuedouble > 0.0 && j->valuedouble <= 4294967295.0) {
+            expect.has_file_size = true;
+            expect.file_size     = (uint32_t)j->valuedouble;
+        }
+        why = thread_ota_start_url(node_id, u->valuestring, &expect);
+        cJSON_Delete(body);
+        if (why) {
+            return send_error(req, thread_ota_refusal_status(why), why);
+        }
+        return send_json(req, thread_ota_status_json(), "202 Accepted");
+    }
+
+    if (strcmp(what, "stream") == 0 && req->method == HTTP_POST) {
+        cJSON *body = read_json_body(req);
+        if (!body) {
+            return ESP_OK;
+        }
+        const cJSON *h64 = cJSON_GetObjectItem(body, "header_b64");
+        if (!cJSON_IsString(h64) || h64->valuestring[0] == '\0') {
+            cJSON_Delete(body);
+            return send_error(req, "400 Bad Request", "header_b64 is required");
+        }
+        uint64_t    node_id = 0;
+        bool        named   = false;
+        const char *st      = NULL;
+        const char *why     = NULL;
+        if (!parse_ota_node_id_field(body, &node_id, &named, &st, &why)) {
+            cJSON_Delete(body);
+            return send_error(req, st, why);
+        }
+        if (!named) {
+            cJSON_Delete(body);
+            return send_error(req, "400 Bad Request", "node_id is required");
+        }
+        /* Up to 1040 bytes: heap-allocated to keep httpd's 6 KiB stack safe. */
+        uint8_t *hdr_bytes = malloc(ZBC_MOTA_HDR_MAX);
+        if (!hdr_bytes) {
+            cJSON_Delete(body);
+            return send_error(req, "500 Internal Server Error", "out of memory");
+        }
+        size_t    hdr_len = 0;
+        const int dec = mbedtls_base64_decode(hdr_bytes, ZBC_MOTA_HDR_MAX, &hdr_len,
+                                              (const unsigned char *)h64->valuestring,
+                                              strlen(h64->valuestring));
+        cJSON_Delete(body);
+        if (dec != 0 || hdr_len < ZBC_MOTA_FIXED_LEN || hdr_len > ZBC_MOTA_HDR_MAX) {
+            free(hdr_bytes);
+            return send_error(req, "400 Bad Request",
+                              "header_b64 must decode to a valid Matter OTA header");
+        }
+        why = thread_ota_start_push(node_id, hdr_bytes, hdr_len, NULL);
+        free(hdr_bytes);
+        if (why) {
+            return send_error(req, thread_ota_refusal_status(why), why);
+        }
+        return send_json(req, thread_ota_status_json(), "200 OK");
+    }
+
+    if (strcmp(what, "chunk") == 0 && req->method == HTTP_POST) {
+        char query[64];
+        char off_str[16];
+        if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+            httpd_query_key_value(query, "offset", off_str, sizeof(off_str)) != ESP_OK ||
+            off_str[0] == '\0' || off_str[0] == '-') {
+            return send_error(req, "400 Bad Request", "offset query parameter is required");
+        }
+        char               *end = NULL;
+        const unsigned long off = strtoul(off_str, &end, 10);
+        if (!end || *end != '\0') {
+            return send_error(req, "400 Bad Request", "malformed offset");
+        }
+        return thread_ota_handle_chunk(req, (uint32_t)off);
+    }
+
+    if (strcmp(what, "image") == 0 && req->method == HTTP_DELETE) {
+        thread_ota_forget();
+        return send_ok(req, "200 OK");
+    }
+
+    const bool ask    = strcmp(what, "ask") == 0;
+    const bool check  = strcmp(what, "check") == 0;
+    const bool notify = strcmp(what, "notify") == 0;
+    const bool target = strcmp(what, "target") == 0;
+    if ((ask || check || notify || target) && req->method == HTTP_POST) {
+        uint64_t node_id = 0;
+        bool     named   = false;
+        if (req->content_len > 0) {
+            cJSON *body = read_json_body(req);
+            if (!body) {
+                return ESP_OK;
+            }
+            const char *st  = NULL;
+            const char *why = NULL;
+            if (!parse_ota_node_id_field(body, &node_id, &named, &st, &why)) {
+                cJSON_Delete(body);
+                return send_error(req, st, why);
+            }
+            cJSON_Delete(body);
+        }
+        if ((ask || check || notify) && !named) {
+            return send_error(req, "400 Bad Request", "node_id is required");
+        }
+        const char *why = NULL;
+        if (ask) {
+            why = thread_ota_ask(node_id);
+        } else if (check) {
+            why = thread_ota_check(node_id);
+        } else if (notify) {
+            why = thread_ota_notify(node_id);
+        } else {
+            why = thread_ota_set_target(named ? node_id : 0);
+        }
+        if (why) {
+            return send_error(req, thread_ota_refusal_status(why), why);
+        }
+        return send_json(req, thread_ota_status_json(), target ? "200 OK" : "202 Accepted");
+    }
+
+    return send_error(req, "404 Not Found", "no such route");
+}
+#endif /* CONFIG_ZBC_THREAD */
 
 static esp_err_t matter_reset_post(httpd_req_t *req)
 {
@@ -4836,10 +5098,11 @@ esp_err_t http_server_start(void)
 {
     httpd_config_t config   = HTTPD_DEFAULT_CONFIG();
     config.open_fn          = socket_opened;
-    /* A hard cap, not a hint: a route past it simply fails to register. 50 in
-     * the table below (two fewer without CONFIG_ZBC_CONFIG_BACKUP, three fewer
-     * without CONFIG_ZBC_WLED), one more with CONFIG_ZBC_WLED_WS. */
-    config.max_uri_handlers = 52;
+    /* A hard cap, not a hint: a route past it simply fails to register. Up to 54
+     * in the table below (three fewer without CONFIG_ZBC_THREAD, two fewer
+     * without CONFIG_ZBC_CONFIG_BACKUP, three fewer without CONFIG_ZBC_WLED,
+     * one fewer without CONFIG_ZBC_WLED_WS). */
+    config.max_uri_handlers = 56;
     config.lru_purge_enable = true;
     config.uri_match_fn     = httpd_uri_match_wildcard;
     config.stack_size       = 6144;
@@ -4919,6 +5182,11 @@ esp_err_t http_server_start(void)
         GUARDED("/api/zigbee/ota*",   HTTP_GET,    zigbee_ota_dispatch),
         GUARDED("/api/zigbee/ota*",   HTTP_POST,   zigbee_ota_dispatch),
         GUARDED("/api/zigbee/ota*",   HTTP_DELETE, zigbee_ota_dispatch),
+#if CONFIG_ZBC_THREAD
+        GUARDED("/api/thread/ota*",   HTTP_GET,    thread_ota_dispatch),
+        GUARDED("/api/thread/ota*",   HTTP_POST,   thread_ota_dispatch),
+        GUARDED("/api/thread/ota*",   HTTP_DELETE, thread_ota_dispatch),
+#endif
         /* Outside /api on purpose: this is the path ESPHome's web_server OTA
          * platform uses, so the same upload works against either. The
          * coordinator cannot write the partition it runs from, so this hands

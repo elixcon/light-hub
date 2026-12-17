@@ -31,7 +31,8 @@ extern "C" {
 #endif
 
 /* flags */
-#define ZBC_MREMOTE_FLAG_ICD (1u << 0)   /* ICDManagement cluster present (sleepy remote) */
+#define ZBC_MREMOTE_FLAG_ICD    (1u << 0)   /* ICDManagement cluster present (sleepy remote) */
+#define ZBC_MREMOTE_FLAG_THREAD (1u << 1)   /* paired onto light-hub's own local Thread network */
 
 typedef struct {
     uint16_t ep;                         /* Matter endpoint ID (e.g. 1..9) */
@@ -65,6 +66,8 @@ esp_err_t mremote_db_init(void);
 esp_err_t mremote_db_put(const zbc_mremote_t *in, uint16_t *out_id);
 esp_err_t mremote_db_rename(uint16_t id, const char *name);
 esp_err_t mremote_db_remove(uint16_t id);
+/* Persists ZBC_MREMOTE_FLAG_THREAD on `node_id`'s remote row (no-op if already set). */
+void      mremote_db_mark_thread(uint64_t node_id);
 
 bool      mremote_db_get(uint16_t id, zbc_mremote_t *out);
 uint16_t  mremote_db_find_by_node(uint64_t node_id);

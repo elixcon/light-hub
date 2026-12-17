@@ -2,9 +2,80 @@
 #include "thread_mgr.h"
 
 #include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 #include "sdkconfig.h"
 #include "esp_log.h"
+
+/* >>> host-test region: thread-dnssd <<< */
+/* Matches an OpenThread DNS-SD Server query name against light-hub's own
+ * Matter operational service (`<CFID>-<NODEID>._matter._tcp.<domain>`) or host
+ * (`light-hub.<domain>`). Pure C, so test/test_thread_dnssd.c can exercise it. */
+typedef enum {
+    THREAD_DNSSD_NONE = 0,
+    THREAD_DNSSD_SERVICE_INSTANCE,
+    THREAD_DNSSD_SERVICE_BROWSE,
+    THREAD_DNSSD_HOST,
+} thread_dnssd_match_t;
+
+static bool td_eq_ci(const char *a, const char *b, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Extracts the domain suffix after `_matter._tcp.` or `light-hub.` (always
+ * includes trailing dot if present in `full_name`). */
+static thread_dnssd_match_t thread_dnssd_classify(const char *full_name, const char *own_inst,
+                                                  const char **domain_out)
+{
+    if (domain_out) {
+        *domain_out = NULL;
+    }
+    if (!full_name || !full_name[0] || !own_inst || !own_inst[0]) {
+        return THREAD_DNSSD_NONE;
+    }
+
+    static const char kHostPrefix[] = "light-hub.";
+    const size_t      host_len      = sizeof(kHostPrefix) - 1u;
+    const size_t      name_len      = strlen(full_name);
+    if (name_len > host_len && td_eq_ci(full_name, kHostPrefix, host_len)) {
+        if (domain_out) {
+            *domain_out = full_name + host_len;
+        }
+        return THREAD_DNSSD_HOST;
+    }
+
+    static const char kSvcType[] = "_matter._tcp.";
+    const size_t      svc_len    = sizeof(kSvcType) - 1u;
+    if (name_len > svc_len && td_eq_ci(full_name, kSvcType, svc_len)) {
+        if (domain_out) {
+            *domain_out = full_name + svc_len;
+        }
+        return THREAD_DNSSD_SERVICE_BROWSE;
+    }
+
+    const size_t inst_len = strlen(own_inst);
+    if (name_len > inst_len + 1u + svc_len &&
+        td_eq_ci(full_name, own_inst, inst_len) &&
+        full_name[inst_len] == '.' &&
+        td_eq_ci(full_name + inst_len + 1u, kSvcType, svc_len)) {
+        if (domain_out) {
+            *domain_out = full_name + inst_len + 1u + svc_len;
+        }
+        return THREAD_DNSSD_SERVICE_INSTANCE;
+    }
+    return THREAD_DNSSD_NONE;
+}
+/* >>> end host-test region: thread-dnssd <<< */
 
 #if CONFIG_ZBC_THREAD
 
@@ -23,6 +94,7 @@
 #include "openthread/border_router.h"
 #include "openthread/dataset.h"
 #include "openthread/dataset_ftd.h"
+#include "openthread/dnssd_server.h"
 #include "openthread/instance.h"
 #include "openthread/ip6.h"
 #include "openthread/link.h"
@@ -40,6 +112,114 @@ static volatile uint8_t s_pending_lock_ch = 0;
 static uint8_t          s_target_ch       = 0;
 static uint16_t         s_zb_pan_id       = 0;
 static esp_netif_t     *s_ot_netif        = NULL;
+
+static portMUX_TYPE     s_dnssd_mux       = portMUX_INITIALIZER_UNLOCKED;
+static char             s_matter_inst[40];
+static uint16_t         s_matter_port     = 5540;
+
+static int ot_addr_rank(const otIp6Address *a);
+
+static uint8_t collect_own_ot_addrs(otInstance *inst, otIp6Address out[THREAD_SRP_MAX_ADDRS])
+{
+    uint8_t count = 0;
+    for (int want_rank = 3; want_rank >= 2 && count < THREAD_SRP_MAX_ADDRS; want_rank--) {
+        for (const otNetifAddress *a = otIp6GetUnicastAddresses(inst);
+             a != NULL && count < THREAD_SRP_MAX_ADDRS; a = a->mNext) {
+            if (!a->mValid || a->mRloc) {
+                continue;
+            }
+            if (ot_addr_rank(&a->mAddress) != want_rank) {
+                continue;
+            }
+            bool dup = false;
+            for (uint8_t i = 0; i < count; i++) {
+                if (memcmp(out[i].mFields.m8, a->mAddress.mFields.m8, 16) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                out[count++] = a->mAddress;
+            }
+        }
+    }
+    if (count == 0) {
+        const otIp6Address *mleid = otThreadGetMeshLocalEid(inst);
+        if (mleid) {
+            out[count++] = *mleid;
+        }
+    }
+    return count;
+}
+
+static void dnssd_subscribe_cb(void *ctx, const char *full_name)
+{
+    (void)ctx;
+    otInstance *inst = esp_openthread_get_instance();
+    if (!inst || !full_name) {
+        return;
+    }
+
+    char     own_inst[sizeof(s_matter_inst)];
+    uint16_t port = 0;
+    portENTER_CRITICAL(&s_dnssd_mux);
+    memcpy(own_inst, s_matter_inst, sizeof(own_inst));
+    port = s_matter_port;
+    portEXIT_CRITICAL(&s_dnssd_mux);
+
+    const char                *domain = NULL;
+    const thread_dnssd_match_t match  = thread_dnssd_classify(full_name, own_inst, &domain);
+    if (match == THREAD_DNSSD_NONE || !domain || !domain[0]) {
+        return;
+    }
+
+    otIp6Address  addrs[THREAD_SRP_MAX_ADDRS];
+    const uint8_t n_addrs = collect_own_ot_addrs(inst, addrs);
+    if (n_addrs == 0) {
+        ESP_LOGW(TAG, "Thread DNS-SD query '%s' matched (%d) but hub has no OT IPv6 address", full_name, (int)match);
+        return;
+    }
+    ESP_LOGI(TAG, "Thread DNS-SD answering '%s' (%d, %u addrs, port %u)",
+             full_name, (int)match, (unsigned)n_addrs, (unsigned)(port ? port : 5540));
+
+    const size_t dom_len = strlen(domain);
+    const char  *dot     = (dom_len > 0 && domain[dom_len - 1] == '.') ? "" : ".";
+    char         host_fqdn[96];
+    snprintf(host_fqdn, sizeof(host_fqdn), "light-hub.%s%s", domain, dot);
+
+    if (match == THREAD_DNSSD_HOST) {
+        otDnssdHostInfo hinfo;
+        memset(&hinfo, 0, sizeof(hinfo));
+        hinfo.mAddressNum = n_addrs;
+        hinfo.mAddresses  = addrs;
+        hinfo.mTtl        = 120;
+        otDnssdQueryHandleDiscoveredHost(inst, full_name, &hinfo);
+        return;
+    }
+
+    char svc_fqdn[128];
+    snprintf(svc_fqdn, sizeof(svc_fqdn), "%s._matter._tcp.%s%s", own_inst, domain, dot);
+
+    otDnssdServiceInstanceInfo sinfo;
+    memset(&sinfo, 0, sizeof(sinfo));
+    sinfo.mFullName   = svc_fqdn;
+    sinfo.mHostName   = host_fqdn;
+    sinfo.mAddressNum = n_addrs;
+    sinfo.mAddresses  = addrs;
+    sinfo.mPort       = port ? port : 5540;
+    sinfo.mPriority   = 0;
+    sinfo.mWeight     = 0;
+    sinfo.mTxtLength  = 0;
+    sinfo.mTxtData    = NULL;
+    sinfo.mTtl        = 120;
+    otDnssdQueryHandleDiscoveredServiceInstance(inst, full_name, &sinfo);
+}
+
+static void dnssd_unsubscribe_cb(void *ctx, const char *full_name)
+{
+    (void)ctx;
+    (void)full_name;
+}
 
 static void ot_state_changed_cb(otChangedFlags flags, void *ctx)
 {
@@ -196,6 +376,7 @@ static void ot_task_main(void *arg)
         (void)otSetStateChangedCallback(inst, ot_state_changed_cb, NULL);
         otSrpServerSetAddressMode(inst, OT_SRP_SERVER_ADDRESS_MODE_UNICAST);
         otSrpServerSetEnabled(inst, true);
+        otDnssdQuerySetCallbacks(inst, dnssd_subscribe_cb, dnssd_unsubscribe_cb, NULL);
         otIp6SetEnabled(inst, true);
         otThreadSetEnabled(inst, true);
         s_cached_ch   = otLinkGetChannel(inst);
@@ -519,6 +700,23 @@ esp_err_t thread_mgr_srp_resolve(const char *instance_name,
     return res;
 }
 
+void thread_mgr_set_matter_service(uint64_t compressed_fabric_id, uint64_t own_node_id, uint16_t port)
+{
+    char inst[sizeof(s_matter_inst)];
+    if (compressed_fabric_id != 0 && own_node_id != 0) {
+        snprintf(inst, sizeof(inst), "%016" PRIX64 "-%016" PRIX64, compressed_fabric_id, own_node_id);
+    } else {
+        inst[0] = '\0';
+    }
+    portENTER_CRITICAL(&s_dnssd_mux);
+    memcpy(s_matter_inst, inst, sizeof(s_matter_inst));
+    s_matter_port = port ? port : 5540;
+    portEXIT_CRITICAL(&s_dnssd_mux);
+    if (inst[0]) {
+        ESP_LOGI(TAG, "Thread DNS-SD advertising hub Matter service %s (port %u)", inst, (unsigned)(port ? port : 5540));
+    }
+}
+
 #else
 
 esp_err_t thread_mgr_start(uint8_t channel, uint16_t zb_pan_id)
@@ -589,6 +787,13 @@ esp_err_t thread_mgr_srp_resolve(const char *instance_name,
     (void)txt_out;
     (void)txt_len_inout;
     return ESP_ERR_NOT_FOUND;
+}
+
+void thread_mgr_set_matter_service(uint64_t compressed_fabric_id, uint64_t own_node_id, uint16_t port)
+{
+    (void)compressed_fabric_id;
+    (void)own_node_id;
+    (void)port;
 }
 
 #endif /* CONFIG_ZBC_THREAD */

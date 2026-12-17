@@ -50,11 +50,11 @@ let dataAt = 0;
 const throttles = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>();
 let offEpoch = 0;                /* bumped on every explicit switch; stale nudges check it */
 let onAuth: ((a: AuthState) => void) | null = null;
-let onStatus: ((s: Status) => void) | null = null;
+const statusHooks: ((s: Status) => void)[] = [];
 let isLocked: () => boolean = () => false;
 
 export const setAuthHooks = (poll: (a: AuthState) => void, locked: () => boolean) => { onAuth = poll; isLocked = locked; };
-export const setStatusHook = (fn: (s: Status) => void) => { onStatus = fn; };
+export const setStatusHook = (fn: (s: Status) => void) => { statusHooks.push(fn); };
 export const getOffEpoch = () => offEpoch;
 export function setPaused(b: boolean) { paused = b; if (b) clearTimeout(timer); }
 
@@ -205,7 +205,7 @@ export function setGroupLevel(g: Group, pct: number) {
 }
 
 const nextPoll = (s: Status) =>
-  pollGap({ pairing: app.pairing, capturing: app.capturing, pending: pending.size > 0, ota: s.zigbee?.ota });
+  pollGap({ pairing: app.pairing, capturing: app.capturing, pending: pending.size > 0, ota: s.zigbee?.ota, threadOta: s.thread?.ota });
 
 export async function refresh() {
   try {
@@ -221,7 +221,7 @@ export async function refresh() {
     }
     const { status, auth } = r;
     app.status = status;
-    onStatus?.(status);
+    for (const fn of statusHooks) fn(status);
     if (status.name && app.name !== status.name) {
       app.name = status.name;
       document.title = status.name;
@@ -244,6 +244,7 @@ export async function refresh() {
         for (const d of data.devices) {
           if (d.last_seen_s_ago >= 0) d.last_seen_s_ago += dtS;
           if (d.ota && d.ota.queried_s_ago != null) d.ota.queried_s_ago += dtS;
+          if (d.ota && d.ota.read_s_ago != null) d.ota.read_s_ago += dtS;
         }
         for (const e of data.remotes) e.ago_ms += dtS * 1000;
         for (const b of data.buttons) {

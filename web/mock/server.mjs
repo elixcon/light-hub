@@ -15,8 +15,13 @@ const devices = [
     endpoints: [{ ep: 1, device_id: 0x0830, features: ["switch"], on: null, brightness_pct: null, kelvin: null, min_kelvin: null, max_kelvin: null, hue: null, sat: null, color_mode: null, curves: { level: false, chroma: false }, input_pct: null }] },
   /* A Matter lamp behind a hub: a made-up address, and where it really is. */
   { ieee: "0x025a42434d000001", short_addr: 0, name: "Kitchen ceiling", manufacturer: "Signify Netherlands B.V.", model: "Hue color lamp", online: true, last_seen_s_ago: 20, lqa: null,
-    source: "matter", id: 1, node_id: "80106DE83124FF1E", remote_ep: 12, vendor_id: 0x100b, product_id: 3, bridged: true, verified: false, needs_pairing: false, ota: null,
+    source: "matter", id: 1, node_id: "80106DE83124FF1E", remote_ep: 12, vendor_id: 0x100b, product_id: 3, bridged: true, thread: false, verified: false, needs_pairing: false, ota: null,
     endpoints: [{ ep: 1, device_id: 0, features: ["onoff", "brightness", "color_temp", "color"], on: true, brightness_pct: 80, kelvin: 3000, min_kelvin: 2000, max_kelvin: 6500, hue: 30, sat: 50, color_mode: "color_temp", curves: { level: false, chroma: false }, input_pct: null }] },
+  /* A local Matter-over-Thread lamp (KAJPLATS): supports Thread OTA. */
+  { ieee: "0x025a42434d000002", short_addr: 0, name: "Desk bulb", manufacturer: "IKEA of Sweden", model: "KAJPLATS E27 WS", online: true, last_seen_s_ago: 12, lqa: null,
+    source: "matter", id: 2, node_id: "0000000000000007", remote_ep: 1, vendor_id: 0x117c, product_id: 0x4111, bridged: false, thread: true, verified: false, needs_pairing: false,
+    ota: { protocol: "matter", software_version: 16777220, software_version_string: "1.0.4", hw_version: 1, has_requestor: true, update_possible: true, read_s_ago: 60, queried_s_ago: null },
+    endpoints: [{ ep: 1, device_id: 0, features: ["onoff", "brightness", "color_temp"], on: true, brightness_pct: 70, kelvin: 2700, min_kelvin: 2200, max_kelvin: 4000, hue: null, sat: null, color_mode: "color_temp", curves: { level: false, chroma: false }, input_pct: null }] },
 ];
 /* A pairing walks through the firmware's steps, a second or so each. */
 const PAIR_STEPS = ["find", "pase", "arm", "csr", "root", "noc", "case", "complete", "read"];
@@ -186,7 +191,8 @@ const surveyNow = () => {
 };
 const status = () => ({ name: "Living Room Hub", wifi: { mode: wifiMode, connected: true, ssid: "elixcon", ip: "192.168.1.42", hostname: "living-room-hub", rssi: -61, channel: 6, weak_uplink: false, temporary_hotspot: false },
   zigbee: { network_up: true, pan_id: 0x5fb3, channel: (moveNow(), zbChannel), channel_move: moveNow(), permit_join_remaining_s: Math.max(0, Math.round((permit - Date.now()) / 1000)), ieee: "0x404ccafffe5a1b2c", radio: { cmd_undelivered: 0, read_undelivered: 1, cmd_retried_later: 0, went_quiet: 0, corrections: 0, gate_timeouts: 0 }, ota: zotaStatus() },
-  thread: { running: true, network_name: "light-hub", channel: zbChannel, pan_id: "0x5FB4", role: "leader", child_count: 1, srp_hosts: 1 },
+  thread: { running: true, network_name: "light-hub", channel: zbChannel, pan_id: "0x5FB4", role: "leader", child_count: 1, srp_hosts: 1,
+    ota: { state: "idle", ring: 0, buffered: 0, source: null, image: null, error: null, target: null, need_offset: null, need_len: null, fetches: 0, fetch_errors: 0, wait_stalls: 0, transfer: null, check: null, queries: 0, refused: 0, last_query: null } },
   device_count: devices.length, uptime_s: Math.round((Date.now() - boot) / 1000) + 5000, version: "mock-1", build: "deadbeef", ota: { partition: "app", pending_verify: false, updater: "mock-updater-1", updater_valid: true, updater_problem: null, layout: zota.layout, ...(zota.layout === "old" ? { layout_reclaim_kb: 512 } : {}) }, heap: { free: 120000, min_free: 84000, largest: 82000 },
   thermal: thermalCfg.gpio === null ? { state: "off", temp_c: null, max_c: null, trip_c: thermalCfg.trip_c, release_c: thermalCfg.trip_c - 5, trips: 0, mv: -1, held: false }
     : { state: 41.3 >= thermalCfg.trip_c ? "hot" : "ok", temp_c: 41.3, max_c: 52, trip_c: thermalCfg.trip_c, release_c: thermalCfg.trip_c - 5, trips: 0, mv: 1120, held: 41.3 >= thermalCfg.trip_c } });

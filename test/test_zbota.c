@@ -690,28 +690,28 @@ static void buffer(void)
     buf_open(4, IMAGE);
     put(4, 0);
     s_probing = true;
-    CHECK(!zb_ota_hold() && !s_hold && allocs == 1, "the first fetch runs\n");
+    CHECK(!ota_stream_hold() && !s_hold && allocs == 1, "the first fetch runs\n");
     s_probing       = false;
     s_fetch_running = true;
-    CHECK(!zb_ota_hold() && !s_hold && allocs == 1, "a fetch runs\n");
+    CHECK(!ota_stream_hold() && !s_hold && allocs == 1, "a fetch runs\n");
     s_fetch_running    = false;
     s_xfer.phase       = XFER_SENDING;
     s_xfer.progress_us = s_now;
-    CHECK(!zb_ota_hold() && !s_hold && allocs == 1, "a device downloads\n");
+    CHECK(!ota_stream_hold() && !s_hold && allocs == 1, "a device downloads\n");
     /* ... but not for one that stopped asking, or for a stream nobody has asked for. */
     s_now += STALL_US;
-    CHECK(zb_ota_hold() && s_hold && allocs == 0, "a stalled download gives way\n");
-    zb_ota_unhold();
+    CHECK(ota_stream_hold() && s_hold && allocs == 0, "a stalled download gives way\n");
+    ota_stream_unhold();
     buf_open(5, IMAGE);
     put(5, 0);
-    CHECK(zb_ota_hold() && allocs == 0, "a stream nobody reads gives way\n");
+    CHECK(ota_stream_hold() && allocs == 0, "a stream nobody reads gives way\n");
 
     /* Nothing is kept and nothing starts until the pairing is over. */
     CHECK(!put(5, 0) && allocs == 0, "no memory kept meanwhile\n");
     CHECK(!fetch_may_start() && !s_fetch_running, "no fetch meanwhile\n");
-    zb_ota_unhold();
+    ota_stream_unhold();
     CHECK(fetch_may_start() && s_fetch_running && !fetch_may_start(), "one fetch afterwards\n");
-    CHECK(!zb_ota_hold(), "which a pairing waits for in turn\n");
+    CHECK(!ota_stream_hold(), "which a pairing waits for in turn\n");
     CHECK(put(5, 0) && buf_read_locked(0, out, 48), "and the stream goes on\n");
 }
 

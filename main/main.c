@@ -31,6 +31,7 @@
 #include "mlight_db.h"
 #include "mremote_db.h"
 #include "ota.h"
+#include "ota_stream.h"
 #include "settings.h"
 #include "wifi_manager.h"
 #include "wled.h"
@@ -89,8 +90,9 @@ void app_main(void)
     /* Before buttons_start, which reads it: a remote shown in Matter waits for
      * a double press on every button. */
     ESP_ERROR_CHECK(mexp_db_init());
-    /* Zigbee device firmware, before the stack that serves it and the web
-     * server that reports it. */
+    /* Shared firmware streaming ring + Zigbee device firmware, before the stacks
+     * that serve it and the web server that reports it. */
+    ESP_ERROR_CHECK(ota_stream_init());
     ESP_ERROR_CHECK(zb_ota_init());
     /* The table this build was made for, so the updater it ships with is
      * trusted before that table is on flash - see ota_updater_problem. */

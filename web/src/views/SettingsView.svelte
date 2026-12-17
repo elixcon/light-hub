@@ -21,6 +21,8 @@
 	import { ota, uploadFirmware, uploadUpdater, runUpdater } from "$lib/ota.svelte.ts";
 	import { zbota, askEveryone, removeImage, cancelTarget, transferText } from "$lib/zbota.svelte.ts";
 	import { kb, versionText } from "$lib/zbota.ts";
+	import { threadota, removeThreadImage, cancelThreadTarget, threadTransferText } from "$lib/threadota.svelte.ts";
+	import { matterVersionText } from "$lib/threadota.ts";
 	import { backup, downloadBackup, readBackup } from "$lib/backup.svelte.ts";
 	import { backupWarning, type BackupSummary, type Secret } from "$lib/backup.ts";
 	import { auth } from "$lib/auth.svelte.ts";
@@ -40,9 +42,13 @@
 	let fileInput: HTMLInputElement;
 	let updaterInput: HTMLInputElement;
 	const zo = $derived(s?.zigbee.ota);
+	const to = $derived(s?.thread?.ota ?? null);
 	const nameOf = (ieee: string | null | undefined) =>
 		ieee ? (data.devices.find((d) => d.ieee === ieee)?.name ?? ieee) : "";
+	const nameOfNode = (nid: string | null | undefined) =>
+		nid ? (data.devices.find((d) => d.node_id === nid)?.name ?? nid) : "";
 	const targetProgress = $derived(zo?.target ? transferText(zo.target) : zo?.transfer ? transferText(zo.transfer.ieee) : null);
+	const threadTargetProgress = $derived(to?.target ? threadTransferText(to.target) : to?.transfer ? threadTransferText(to.transfer.node_id) : null);
 	function pickUpdater() {
 		const file = updaterInput.files?.[0];
 		updaterInput.value = "";
@@ -415,6 +421,45 @@
 		{/if}
 	</Card.Content>
 </Card.Root>
+
+{#if to}
+<Card.Root class="mt-4">
+	<Card.Header>
+		<Card.Title>Thread device firmware</Card.Title>
+		<Card.Description>Local Matter-over-Thread lights and remotes get their firmware from the CSA Distributed Compliance Ledger or a local .ota file: open a device and check for updates. The hub streams the image directly over Thread via BDX as the device downloads it — you can close this page once a DCL update has started. No Matter device can be paired meanwhile.</Card.Description>
+	</Card.Header>
+	<Card.Content class="flex flex-col gap-3 text-sm">
+		{#if to.image}
+			<dl class="text-muted-foreground grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+				<dt>Image</dt><dd class="text-foreground">{matterVersionText(to.image.software_version, to.image.software_version_string)} · {kb(to.image.size)} ({to.source === "push" ? "browser stream" : "URL stream"}, {kb(to.buffered ?? 0)} buffered)</dd>
+				<dt>For</dt><dd class="text-foreground">vendor {hex4(to.image.vendor_id)}, product {hex4(to.image.product_id)}</dd>
+				<dt>Given to</dt><dd class="text-foreground">{to.target ? nameOfNode(to.target) : "no device — offered to nobody"}</dd>
+			</dl>
+		{:else if to.state === "fetching"}
+			<p class="text-muted-foreground">Fetching the start of the firmware from the server…</p>
+		{:else}
+			<p class="text-muted-foreground">No active Thread firmware stream.{to.error ? ` Last error: ${to.error}.` : ""}</p>
+		{/if}
+		{#if threadTargetProgress}
+			{#if threadTargetProgress.fraction === null}
+				<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
+			{:else if !threadTargetProgress.done}
+				<Progress value={threadTargetProgress.fraction * 100} class="h-2" />
+			{/if}
+			<p class="text-muted-foreground text-xs">{nameOfNode(to.transfer?.node_id ?? to.target)}: {threadTargetProgress.text}</p>
+		{/if}
+		{#if to.last_query}
+			<p class="text-muted-foreground text-xs">Last asked {agoS(to.last_query.s_ago)} by {nameOfNode(to.last_query.node_id)} (running {to.last_query.software_version}): {to.last_query.answer}.</p>
+		{/if}
+		{#if to.target || to.image || to.state === "fetching"}
+			<div class="flex flex-wrap gap-2">
+				{#if to.target}<Button variant="ghost" size="sm" onclick={cancelThreadTarget}>Offer it to nobody</Button>{/if}
+				{#if to.image || to.state === "fetching"}<Button variant="ghost" size="sm" disabled={threadota.busy} onclick={removeThreadImage}>Clear stream</Button>{/if}
+			</div>
+		{/if}
+	</Card.Content>
+</Card.Root>
+{/if}
 
 {#if backupBuilt}
 <Card.Root class="mt-4">

@@ -31,6 +31,7 @@ chip::FabricIndex fabric_index();          /* kUndefinedFabricIndex when none */
 /* Why the last attempt to make it failed, "" when it did not. */
 const char *      fabric_error();
 chip::NodeId      fabric_own_node();       /* our node id on it, 0 when none */
+uint64_t          fabric_compressed_id();  /* compressed fabric id, 0 when none */
 uint16_t          fabric_vendor_id();      /* what we tell a lamp we are */
 /* Our root certificate, Matter TLV encoding - what AddTrustedRootCertificate sends. */
 CHIP_ERROR        fabric_root_cert(chip::MutableByteSpan & out);
@@ -67,5 +68,21 @@ CHIP_ERROR discover_start(chip::NodeId node, uint8_t lamp_fabric, const chip::Se
 void ctl_reload_now();
 /* Marks a Matter node as reachable over the local Thread SRP network (CHIP task). */
 void note_thread_node(chip::NodeId node);
+/* Copies an active CASE session handle for `node` if matter_ctl already holds one. */
+bool node_active_session(chip::NodeId node, chip::SessionHolder & out);
+
+/* --------------------------------------------------------- thread_ota.cpp */
+
+/* Called once under the CHIP lock from mctl_start() to register BDX responder. */
+void thread_ota_start();
+/* Records Endpoint 0 OTA/version attributes read during pairing or rescan. */
+void thread_ota_note_discovered(chip::NodeId node, bool has_ota_req,
+                                bool sw_known, uint32_t sw_ver, const char *sw_str,
+                                bool hw_known, uint16_t hw_ver);
+/* Notifies Thread OTA when a local Thread node's subscription comes up or hears
+ * a report/event (used for post-update version confirmation and ICD wake-announce). */
+void thread_ota_on_node_awake(chip::NodeId node, const chip::SessionHandle *session, bool sub_established);
+/* Clears runtime OTA info/target when a Matter node is removed. */
+void thread_ota_note_node_removed(chip::NodeId node);
 
 } // namespace mctl

@@ -116,18 +116,27 @@ export interface Device {
   vendor_id?: number;
   product_id?: number;
   bridged?: boolean;
+  thread?: boolean;
   verified?: boolean;
   icd?: boolean;
   needs_pairing?: boolean;
 }
 
 export interface DeviceOta {
-  ep: number | null;
-  manufacturer_code: number | null;
-  image_type: number | null;
-  file_version: number | null;
+  protocol?: "zigbee" | "matter";
+  ep?: number | null;
+  manufacturer_code?: number | null;
+  image_type?: number | null;
+  file_version?: number | null;
   hw_version: number | null;
   queried_s_ago: number | null;
+  software_version?: number | null;
+  software_version_string?: string | null;
+  has_requestor?: boolean | null;
+  update_possible?: boolean | null;
+  update_state?: string | null;
+  update_progress?: number | null;
+  read_s_ago?: number | null;
 }
 
 /* The coordinator's one Zigbee device firmware stream and what is happening to it. */
@@ -304,6 +313,74 @@ export interface ChannelSurveyAnswer {
   networks: { channel: number; pan_id: number; ext_pan_id: string; permit_join: boolean }[];
 }
 
+export type ThreadOtaState = "fetching" | "idle" | "ready" | "serving" | "stalled"
+  | "applying" | "finished" | "failed";
+
+export interface ThreadOtaCandidate {
+  vendor_id: number;
+  product_id: number;
+  software_version: number;
+  software_version_string: string;
+  file_size: number;
+  ota_url: string;
+  release_notes_url: string | null;
+}
+
+export interface ThreadOtaCheck {
+  state: "idle" | "checking" | "done" | "error";
+  node_id: string;
+  available: boolean;
+  error: string | null;
+  candidate: ThreadOtaCandidate | null;
+}
+
+export interface ThreadOtaStatus {
+  state: ThreadOtaState;
+  ring?: number;
+  buffered?: number;
+  source?: "url" | "push" | null;
+  image: {
+    vendor_id: number;
+    product_id: number;
+    software_version: number;
+    software_version_string: string;
+    size: number;
+    release_notes_url: string | null;
+  } | null;
+  error: string | null;
+  target: string | null;
+  need_offset?: number | null;
+  need_len?: number | null;
+  fetches?: number;
+  fetch_errors?: number;
+  wait_stalls?: number;
+  transfer: {
+    node_id: string;
+    from_version: number;
+    to_version: number;
+    to_version_string: string;
+    device_version: number | null;
+    device_version_string: string | null;
+    offset: number;
+    size: number;
+    block_size: number;
+    started_s_ago: number;
+    progress_s_ago: number;
+    status: number | null;
+  } | null;
+  check: ThreadOtaCheck | null;
+  queries: number;
+  refused: number;
+  last_query: {
+    node_id: string;
+    vendor_id: number;
+    product_id: number;
+    software_version: number;
+    s_ago: number;
+    answer: string;
+  } | null;
+}
+
 export interface ThreadStatus {
   running: boolean;
   role: string;
@@ -313,6 +390,7 @@ export interface ThreadStatus {
   child_count: number;
   srp_hosts: number;
   radio_mux?: Record<string, number | boolean>;
+  ota?: ThreadOtaStatus | null;
 }
 
 export interface Status {
@@ -432,7 +510,7 @@ export interface MatterController {
   fabric_index: number;      /* 0 until the first pairing makes it */
   fabric_error: string;
   node_id: string;
-  nodes: { node_id: string; lamps: number; remotes?: number; is_icd?: boolean; online: boolean; subscribed: boolean; drops: number;
+  nodes: { node_id: string; lamps: number; remotes?: number; is_icd?: boolean; thread?: boolean; online: boolean; subscribed: boolean; drops: number;
     reports: number; last_seen_s_ago: number; down_s: number; last_error: string }[];
   pairing: MatterPairing;
 }

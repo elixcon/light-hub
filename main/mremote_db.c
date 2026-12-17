@@ -172,9 +172,11 @@ esp_err_t mremote_db_put(const zbc_mremote_t *in, uint16_t *out_id)
     if (row) {
         char name[ZBC_MREMOTE_NAME_LEN];
         memcpy(name, row->name, sizeof(name));
-        const uint16_t id = row->id;
+        const uint16_t id   = row->id;
+        const uint8_t  keep = row->flags & ZBC_MREMOTE_FLAG_THREAD;
         *row = *in;
-        row->id = id;
+        row->id     = id;
+        row->flags |= keep;
         memcpy(row->name, name, sizeof(name));
     } else {
         uint16_t next = 1;
@@ -328,4 +330,18 @@ esp_err_t mremote_db_erase(void)
     esp_err_t err = save_locked();
     MRDB_UNLOCK();
     return err;
+}
+
+void mremote_db_mark_thread(uint64_t node_id)
+{
+    if (!s_lock || node_id == 0) {
+        return;
+    }
+    MRDB_LOCK();
+    zbc_mremote_t *row = find_by_node(node_id);
+    if (row && !(row->flags & ZBC_MREMOTE_FLAG_THREAD)) {
+        row->flags |= ZBC_MREMOTE_FLAG_THREAD;
+        (void)save_locked();
+    }
+    MRDB_UNLOCK();
 }
