@@ -7,11 +7,15 @@
 	import ListHeading from "$lib/components/ListHeading.svelte";
 	import LevelSlider from "$lib/components/LevelSlider.svelte";
 	import MatterPairDialog from "$lib/components/MatterPairDialog.svelte";
-	import { app, data, pending, key, value, epPct, isRemoteEp, setOnOff, setLevel, seenIeee, openPairing } from "$lib/state.svelte.ts";
+	import { app, data, pending, key, value, epPct, isRemoteEp, setOnOff, setLevel, seenIeee, openPairing, refresh } from "$lib/state.svelte.ts";
+	import { del } from "$lib/api.ts";
+	import { toast } from "$lib/toast.svelte.ts";
+	import { confirm } from "$lib/confirm.svelte.ts";
 	import { navigate } from "$lib/router.svelte.ts";
 	import { stateLabel } from "$lib/format.ts";
 	import { lightColour, lampAttrs } from "$lib/glow.ts";
 	import { isSensorEp } from "$lib/sensors.ts";
+	import type { Device } from "$lib/types.ts";
 
 	/* A device that arrived while the page was open is "just joined" until the
 	 * page is next loaded; the poll fills the set on its first pass. */
@@ -24,6 +28,15 @@
 	const lights = $derived(data.devices
 		.map((d) => ({ ...d, endpoints: d.endpoints.filter((e) => !isRemoteEp(e) && !isSensorEp(e)) }))
 		.filter((d, i) => d.endpoints.length || !data.devices[i].endpoints.length));
+
+	/* A device with no endpoints has no page of its own to be removed from. */
+	async function remove(d: Device) {
+		if (!(await confirm(`Remove ${d.name}? It is asked to leave the network. If it is off or asleep it cannot hear that, and may come back until it is reset.`,
+			{ confirmLabel: "Remove", destructive: true }))) return;
+		try { await del(`/api/devices/${d.ieee}`); seenIeee.delete(d.ieee); }
+		catch (err: any) { toast(err.message); }
+		refresh();
+	}
 </script>
 
 <!-- Three ways a light arrives, behind the one button, each with a line on
@@ -48,9 +61,16 @@
 		{#each lights as d (d.ieee)}
 			{@const multi = d.endpoints.length > 1}
 			{#if !d.endpoints.length}
-				<Card.Root><Card.Content>
-					<div class="text-base font-semibold">{d.name}</div>
-					<div class="text-muted-foreground mt-1 text-xs">Still discovering what this device can do…</div>
+				<Card.Root><Card.Content class="flex items-start gap-2">
+					<div class="min-w-0 flex-1">
+						<div class="flex flex-wrap items-center gap-2">
+							<span class="truncate text-base font-semibold">{d.name}</span>
+							{#if !d.online}<Badge variant="outline">offline</Badge>{/if}
+						</div>
+						<div class="text-muted-foreground mt-0.5 truncate text-xs">{d.ieee}</div>
+						<div class="text-muted-foreground mt-1 text-xs">{d.online ? "Still discovering what this device can do…" : "Not identified yet, and not answering."}</div>
+					</div>
+					<Button variant="ghost" size="sm" onclick={() => remove(d)}>Remove</Button>
 				</Card.Content></Card.Root>
 			{/if}
 			{#each d.endpoints as e (e.ep)}
