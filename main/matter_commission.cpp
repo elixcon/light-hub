@@ -1401,6 +1401,8 @@ void copy_span(char *out, size_t cap, const CharSpan & in)
     out[n] = '\0';
 }
 
+void drop_discoverer_soon();
+
 class Discoverer : public ReadClient::Callback
 {
 public:
@@ -1899,10 +1901,28 @@ private:
         if (cb) {
             cb(node, err, stored_lamps, stored_remotes);
         }
+        drop_discoverer_soon();
     }
 };
 
+/* 5 KB, so only there while a device is read: from discover_start until
+ * drop_discoverer runs. CHIP thread only. */
 Discoverer *s_disc;
+
+void drop_discoverer(intptr_t)
+{
+    if (s_disc && !s_disc->busy) {      /* not if the next read has begun */
+        Platform::Delete(s_disc);
+        s_disc = nullptr;
+    }
+}
+
+/* In an event of its own: the object that asks is still on the stack. Should
+ * the event queue be full, it stays for the next read to use and drop. */
+void drop_discoverer_soon()
+{
+    (void)DeviceLayer::PlatformMgr().ScheduleWork(drop_discoverer, 0);
+}
 
 void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
 {
@@ -1938,12 +1958,14 @@ namespace mctl {
 CHIP_ERROR discover_start(NodeId node, uint8_t lamp_fabric, const SessionHandle & session, discover_done_fn done)
 {
     if (!s_disc) {
-        /* About 2.5 KB: allocated for the first pairing or rescan, then kept,
-         * since a box that pairs once usually pairs again. */
         s_disc = Platform::New<Discoverer>();
         VerifyOrReturnError(s_disc, CHIP_ERROR_NO_MEMORY);
     }
-    return s_disc->Start(node, lamp_fabric, session, done);
+    const CHIP_ERROR err = s_disc->Start(node, lamp_fabric, session, done);
+    if (err != CHIP_NO_ERROR) {
+        drop_discoverer_soon();         /* leaves it alone if it is busy with another */
+    }
+    return err;
 }
 
 bool commission_busy()
