@@ -185,7 +185,7 @@ export async function runUpdater() {
           ota.busy = false;
           ota.fraction = 1;
           ota.message = s.ota.layout === "current"
-            ? "Back, with room for Zigbee device firmware."
+            ? "Back, on the current partition table."
             : "Back, but the partition table is unchanged — the updater may be too old. Upload this build's updater first.";
           toast(ota.message);
           setPaused(false);

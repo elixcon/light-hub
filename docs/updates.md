@@ -79,11 +79,16 @@ partitions keep their offsets and sizes on purpose, so the paired devices, their
 the curves, the keys and the Wi-Fi credentials all survive a flash. It writes the bootloader, the
 table, the updater and the coordinator. `idf.py updater-flash` writes only the updater.
 
-A coordinator on the previous table, from before 512 KiB was taken off the end of `app` for Zigbee
-device firmware, gets the current one without a cable, in three steps:
+Earlier versions kept firmware for Zigbee devices in a partition of its own behind `app`. It is
+streamed through RAM now, so that partition is gone and `app` has its room: 2.88 MiB.
 
-1. Install the new coordinator as usual. It runs on the old table, and `/api/status` says `"layout":
-   "old"`.
+| On the flash | Versions | To the current table |
+|---|---|---|
+| 512 KiB `zb_ota` | every release up to v0.6.0 | USB flash. The current coordinator is larger than the `app` of that table, and those releases hand over to no updater with another table |
+| 32 KiB `zb_ota` | development builds after v0.6.0 | without a cable, in the three steps below |
+
+1. Install the new coordinator as usual. It runs on the old table as on the new one, and
+   `/api/status` says `"layout": "old"`.
 2. Replace the updater with `elixcon_light_hub_updater.bin` from the same build: *Settings →
    Firmware → Replace updater*, or `curl -H 'Expect:' -F
    'file=@build/updater/elixcon_light_hub_updater.bin' http://<box>/api/updater/image`. The
@@ -92,10 +97,9 @@ device firmware, gets the current one without a cable, in three steps:
    until it is uploaded again. The same happens with an updater from a build with a different
    partition table, which would not recognise the flash; `updater_problem` says which.
 3. *Settings → Zigbee device firmware → Restart through the updater*, or `POST /api/updater/run`.
-   The updater recognises the old table as this project's own with a longer `app`, writes the new
-   table and starts the coordinator, which comes back with `"layout": "current"`. Writing the table
-   is one flash sector, and it is the only step a power cut could turn into a cable job.
+   The updater recognises the old table as this project's own, writes the new one and starts the
+   coordinator, which comes back with `"layout": "current"`. Writing the table is one flash sector,
+   and it is the only step a power cut could turn into a cable job.
 
-The updater only ever rewrites a table whose other rows are all unchanged and whose new rows lie in
-the space `app` gave up (`cv_relayout_check`, host-tested). It leaves anything else alone. If the
-installed coordinator is larger than the new `app`, the updater keeps the old table.
+The updater only ever rewrites a table that has `zb_ota` right behind `app` and is otherwise the
+same as the new one (`cv_is_older_table`, host-tested). It leaves anything else alone.

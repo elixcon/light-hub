@@ -2,7 +2,7 @@
 # One application partition and a small updater, instead of two equal slots.
 #
 # Two equal slots on 4 MB would cap the coordinator at 1.94 MiB; `app` has
-# 2.84 MiB. The price: a running app cannot overwrite itself, so an update
+# 2.88 MiB. The price: a running app cannot overwrite itself, so an update
 # restarts into `updater` (the factory app), which writes `app` and restarts
 # into it - and an image that never confirms is rolled back to the updater, not
 # to the firmware it replaced. The box stays reachable and takes another upload,
@@ -18,23 +18,15 @@
 # table with the updater row removed (components/partition_layout); that copy
 # must still put `app` at 0x120000.
 #
-# `zb_ota` is a 32 KiB (8 x 4 KiB sector) flash ring buffer for streaming
-# Zigbee device firmware (main/zb_ota.c). The coordinator pulls images on
-# demand via HTTP/HTTPS Range requests (or browser-fed chunks for local files)
-# and serves blocks to the Zigbee device from the ring, so images of any size
-# fit. A box on either older layout (no `zb_ota`, or the earlier 512 KiB
-# `zb_ota`) moves to this table without a cable: its updater recognises both
-# and rewrites 0x8000 once (updater/main/convert.c, cv_relayout_check).
-#
-# Its type is 0x40, application-defined, and deliberately not `data`: converting
-# an ESPHome device erases every data partition of this table first, and one at
-# 0x3F8000 lies in ESPHome's NVS/SPIFFS tail. Its content does not need erasing
-# anyway - sector slots are tracked in RAM per active stream.
+# Earlier versions had a `zb_ota` partition behind `app` for Zigbee device
+# firmware, 512 KiB and later 32 KiB. It is streamed through RAM now
+# (main/zb_ota.h), and `app` has the room back. A box on one of those layouts
+# moves to this table without a cable: its updater recognises them and rewrites
+# 0x8000 once (updater/main/convert.c, cv_is_older_table).
 nvs,        data, nvs,      0x9000,   0x9000,
 phy_init,   data, phy,      0x12000,  0x1000,
 otadata,    data, ota,      0x13000,  0x2000,
 nvs_matter, data, nvs,      0x15000,  0xA000,
 zb_fct,     data, fat,      0x1F000,  1K,
 updater,    app,  factory,  0x20000,  0x100000,
-app,        app,  ota_0,    0x120000, 0x2D8000,
-zb_ota,     0x40, 0x00,     0x3F8000, 0x8000,
+app,        app,  ota_0,    0x120000, 0x2E0000,

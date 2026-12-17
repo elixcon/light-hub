@@ -84,15 +84,17 @@ uint8_t   mctl_fabric_index(void);
 
 /* Why our fabric could not be made - the first pairing makes it: the box's Matter
  * fabric table is full (a controller has to go), or a controller is adding the box
- * at this moment and the table's pending state is theirs. Codes of our own, above
+ * at this moment and the table's pending state is theirs. And why a pairing has to
+ * wait: a Zigbee device is being sent firmware (zb_ota_hold). Codes of our own, above
  * every ESP-IDF range, as ZB_ERR_UNREACHABLE is. */
 #define MCTL_ERR_NO_FABRIC_SLOT ((esp_err_t)0x5A0101)
 #define MCTL_ERR_BRIDGE_BUSY    ((esp_err_t)0x5A0102)
+#define MCTL_ERR_OTA_BUSY       ((esp_err_t)0x5A0103)
 
 /* Pairing: `code` is the 11- or 21-digit manual code or the "MT:" QR payload of a
  * device in pairing mode. ESP_OK when a pairing has started (202), ESP_ERR_INVALID_ARG
  * for a code that does not parse (400), ESP_ERR_INVALID_STATE when one is already
- * running or Matter is not (409), and the two above (409). Our fabric is made here,
+ * running or Matter is not (409), and the three above (409). Our fabric is made here,
  * the first time, before the device is looked for. Progress is in mctl_get_status. */
 esp_err_t mctl_pair(const char *code);
 
@@ -100,6 +102,11 @@ esp_err_t mctl_pair(const char *code);
  * from its start until it has ended and Bluetooth is down. Not one whose device
  * was found on the network. */
 bool mctl_pair_needs_heap(void);
+
+/* Lets Zigbee firmware go on once no pairing runs and Bluetooth is down. The
+ * bridge task calls it on every round, so it cannot be missed by any of the ways
+ * a pairing ends. */
+void mctl_pair_service(void);
 
 /* Line i of what the last pairing left in its error log, oldest first: CHIP's own
  * error lines, and one for each failed handshake. False past the end. */

@@ -89,10 +89,9 @@ void app_main(void)
     /* Before buttons_start, which reads it: a remote shown in Matter waits for
      * a double press on every button. */
     ESP_ERROR_CHECK(mexp_db_init());
-    /* The Zigbee device image, before the stack that serves it and the web
-     * server that reports it. Never fatal: a flash on the older layout has no
-     * partition for it, and runs on without device updates. */
-    zb_ota_init();
+    /* Zigbee device firmware, before the stack that serves it and the web
+     * server that reports it. */
+    ESP_ERROR_CHECK(zb_ota_init());
     /* The table this build was made for, so the updater it ships with is
      * trusted before that table is on flash - see ota_updater_problem. */
     ota_set_own_table(own_table_start, (size_t)(own_table_end - own_table_start));

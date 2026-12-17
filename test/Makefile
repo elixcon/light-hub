@@ -53,7 +53,7 @@ TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant t
            test_mctl_gate test_mctl_disc test_clause test_parent test_crash test_ent test_stream test_wled \
            test_config_backup test_idfver test_motion test_delayed test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch
 REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed levels matter slug \
-           authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan alstate linkgap reach zota-ring zota-wake \
+           authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan alstate linkgap reach zota-ring zota-wake zota-buf \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
            bdb-types bdb-table dev-types devrow radio-mux srp-txt
 INCS     = $(REGIONS:%=%.inc)
@@ -97,6 +97,7 @@ FROM_convert-plan   = $(SRC_CONV)
 FROM_alstate      = $(SRC_LIGHT)
 FROM_zota-ring    = ../main/zb_ota.c
 FROM_zota-wake    = ../main/zb_ota.c
+FROM_zota-buf     = ../main/zb_ota.c
 FROM_mctl-gate    = $(SRC_MCTL)
 FROM_mctl-disc    = $(SRC_MPAIR)
 FROM_crash-scan   = ../main/crash_log.c
@@ -248,8 +249,8 @@ test_config_backup: test_config_backup.c cfg-plan.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 # zb_ota_file.c is a leaf too: OTA file header, Content-Range, and ZCL frames.
-# zota-ring and zota-wake are regions of zb_ota.c, which is not.
-test_zbota: test_zbota.c zota-ring.inc zota-wake.inc ../main/zb_ota_file.c ../main/zb_ota_file.h
+# zota-ring, zota-wake and zota-buf are regions of zb_ota.c, which is not.
+test_zbota: test_zbota.c zota-ring.inc zota-wake.inc zota-buf.inc ../main/zb_ota_file.c ../main/zb_ota_file.h
 	@$(CC) $(CFLAGS) -I../main -o $@ test_zbota.c ../main/zb_ota_file.c
 
 # sun.c is a leaf like remote.c, so it is compiled whole.

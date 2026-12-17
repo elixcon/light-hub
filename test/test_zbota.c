@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "zb_ota_file.h"
@@ -16,6 +17,48 @@
 #define ZBC_IEEE_LEN 8
 #include "zota-ring.inc"
 #include "zota-wake.inc"
+
+#define IMAGE 40000u
+
+/* What zota-buf uses of the rest of zb_ota.c, and a malloc that counts. */
+#define STALL_US                   (120 * 1000000LL)
+#define portENTER_CRITICAL(m)      ((void)(m))
+#define portEXIT_CRITICAL(m)       ((void)(m))
+enum { XFER_NONE = 0, XFER_SENDING, XFER_DONE };
+static int         s_mux;
+static uint32_t    s_gen;
+static zota_ring_t s_ring;
+static bool        s_probing, s_fetch_running, s_need;
+static uint32_t    s_need_offset, s_need_len;
+static struct {
+    int     phase;
+    int64_t progress_us;
+} s_xfer;
+static int64_t s_now;
+static int     allocs;
+
+static int64_t esp_timer_get_time(void) { return s_now; }
+static void    notify_data_ready(void) {}
+static bool    xfer_busy_locked(int64_t now)
+{
+    return s_xfer.phase == XFER_SENDING && now - s_xfer.progress_us < STALL_US;
+}
+static void *test_malloc(size_t n)
+{
+    void *p = malloc(n);
+    allocs += p != NULL;
+    return p;
+}
+static void test_free(void *p)
+{
+    allocs -= p != NULL;
+    free(p);
+}
+#define malloc test_malloc
+#define free   test_free
+#include "zota-buf.inc"
+#undef malloc
+#undef free
 
 static int failures;
 static int checks;
@@ -438,86 +481,195 @@ static void zcl_frames(void)
 
 static void ring(void)
 {
-    /* 8-sector (32 KiB) ring streaming a 600,000-byte image (147 sectors; last sector = 1984 B). */
-    const uint32_t TOTAL = 600000u;
-    const uint32_t TOTAL_SEC = zota_ring_total_sectors(TOTAL);
-    CHECK(TOTAL_SEC == 147 && zota_ring_expected_len(TOTAL, 146) == 1984 &&
-              zota_ring_expected_len(TOTAL, 147) == 0,
-          "sector math for 600 KB\n");
+    /* A 600,000-byte image is 586 pieces, the last one 960 bytes. */
+    const uint32_t TOTAL  = 600000u;
+    const uint32_t P      = ZOTA_PIECE_SIZE;
+    const uint32_t WINDOW = ZOTA_SLOTS - ZOTA_KEEP_BEHIND;
+    CHECK(zota_ring_total_pieces(TOTAL) == 586 && zota_ring_expected_len(TOTAL, 585) == 960 &&
+              zota_ring_expected_len(TOTAL, 586) == 0,
+          "piece math for 600 KB\n");
 
     zota_ring_t r;
-    zota_ring_reset(&r, TOTAL, 8);
+    zota_ring_reset(&r, TOTAL);
     CHECK(!zota_ring_has(&r, 0, 64) && zota_ring_buffered_ahead(&r, 0) == 0, "empty ring\n");
 
-    /* Initial plan at offset 0: keep=1, window=7 -> fetches sectors [0, 7). */
     uint32_t s0 = 99, s1 = 99;
-    CHECK(zota_ring_plan(&r, 0, false, &s0, &s1) && s0 == 0 && s1 == 7,
-          "initial 8-slot plan [%u, %u)\n", s0, s1);
+    CHECK(zota_ring_plan(&r, 0, false, &s0, &s1) && s0 == 0 && s1 == WINDOW, "initial plan [%u, %u)\n", s0, s1);
     for (uint32_t s = s0; s < s1; s++) {
         zota_ring_commit(&r, s, zota_ring_expected_len(TOTAL, s));
     }
-    CHECK(zota_ring_buffered_ahead(&r, 0) == 7u * 4096u, "7 sectors buffered\n");
-    CHECK(zota_ring_has(&r, 4080, 64), "cross-sector hit 0..1\n");
-    CHECK(!zota_ring_has(&r, 7u * 4096u - 32u, 64), "cross-sector miss at edge of slot 6\n");
+    CHECK(zota_ring_buffered_ahead(&r, 0) == WINDOW * P, "the window is buffered\n");
+    CHECK(zota_ring_has(&r, P - 16u, 64), "a block across two pieces\n");
+    CHECK(!zota_ring_has(&r, WINDOW * P - 32u, 64), "a block across the end of the window\n");
 
-    /* Walk sequentially across the entire 600 KB file in 64-byte blocks, simulating
-     * background refills whenever zota_ring_plan asks. Every block must hit AND
-     * sector (cur_sec - 1) must remain cached for retries (keep-behind = 1). */
-    uint32_t fetches = 1;
+    /* Walk across the whole file in 64-byte blocks, refilling whenever the plan
+     * asks. Every block must be there, and so must the piece behind it, which a
+     * device that missed an answer asks for again. */
+    uint32_t fetches = 1, low = UINT32_MAX;
     for (uint32_t off = 0; off < TOTAL; off += 64u) {
         const uint32_t len = (TOTAL - off < 64u) ? (TOTAL - off) : 64u;
-        if (!zota_ring_has(&r, off, len)) {
-            CHECK(zota_ring_plan(&r, off, true, &s0, &s1), "forced refill at off %u\n", off);
-            for (uint32_t s = s0; s < s1; s++) {
-                zota_ring_commit(&r, s, zota_ring_expected_len(TOTAL, s));
-            }
-            fetches++;
-        }
-        CHECK(zota_ring_has(&r, off, len), "block hit at off %u\n", off);
-        /* Keep-behind check: once we are in sector >= 1, the preceding sector stays valid
-         * before any new prefetch that wraps over cur_sec - 2. */
-        const uint32_t cur_sec = off / 4096u;
-        if (cur_sec > 0) {
-            CHECK(zota_ring_has(&r, (cur_sec - 1u) * 4096u, 64),
-                  "keep-behind sector %u still valid at off %u\n", cur_sec - 1u, off);
+        CHECK(zota_ring_has(&r, off, len), "block at %u\n", off);
+        const uint32_t cur = off / P;
+        if (cur > 0) {
+            CHECK(zota_ring_has(&r, (cur - 1u) * P, 64), "the piece behind %u\n", off);
         }
         if (zota_ring_plan(&r, off + len, false, &s0, &s1)) {
-            /* Refill must NEVER overwrite cur_sec or cur_sec - 1! */
-            const uint32_t next_cur = (off + len) / 4096u;
+            const uint32_t left = zota_ring_buffered_ahead(&r, off + len);
+            low                 = left < low && s1 < zota_ring_total_pieces(TOTAL) ? left : low;
+            const uint32_t next = (off + len) / P;
             for (uint32_t s = s0; s < s1; s++) {
-                const uint32_t slot = s % r.num_slots;
-                CHECK(slot != (next_cur % r.num_slots), "plan would clobber cur_sec at off %u\n", off);
-                if (next_cur > 0) {
-                    CHECK(slot != ((next_cur - 1u) % r.num_slots),
-                          "plan would clobber keep-behind at off %u\n", off);
-                }
+                CHECK(s % ZOTA_SLOTS != next % ZOTA_SLOTS, "plan would overwrite the piece being read at %u\n", off);
+                CHECK(next == 0 || s % ZOTA_SLOTS != (next - 1u) % ZOTA_SLOTS,
+                      "plan would overwrite the piece behind %u\n", off);
                 zota_ring_commit(&r, s, zota_ring_expected_len(TOTAL, s));
             }
             fetches++;
         }
     }
-    CHECK(fetches >= 25 && fetches <= 40, "reasonable fetch count for 600 KB on 32 KiB ring (%u)\n", fetches);
+    CHECK(fetches >= 60 && fetches <= 75, "fetches for 600 KB: %u\n", fetches);
+    CHECK(low >= 5u * P, "left to read when a refill starts: %u bytes\n", low);
 
-    /* Seek back to 0 after reaching EOF: must miss and plan from sector 0. */
-    CHECK(!zota_ring_has(&r, 0, 64), "sector 0 evicted after EOF\n");
-    CHECK(zota_ring_plan(&r, 0, true, &s0, &s1) && s0 == 0 && s1 == 7,
-          "seek-back plan [%u, %u)\n", s0, s1);
+    /* Back to 0 after the end, as a device that starts over does. */
+    CHECK(!zota_ring_has(&r, 0, 64), "the start is gone by the end\n");
+    CHECK(zota_ring_plan(&r, 0, true, &s0, &s1) && s0 == 0 && s1 == WINDOW, "start-over plan [%u, %u)\n", s0, s1);
 
-    /* Invalidation drops the slot cleanly. */
-    zota_ring_commit(&r, 0, 4096);
-    CHECK(zota_ring_has(&r, 0, 64), "slot 0 committed\n");
-    zota_ring_invalidate(&r, 0);
-    CHECK(!zota_ring_has(&r, 0, 64), "slot 0 invalidated\n");
+    /* An image that fits whole. */
+    zota_ring_reset(&r, 15000);
+    CHECK(zota_ring_plan(&r, 0, false, &s0, &s1) && s0 == 0 && s1 == 15, "whole-file plan [%u, %u)\n", s0, s1);
+}
 
-    /* Small image (<= 32 KiB, 5 sectors): keep-behind = 0, whole image fits at once. */
-    zota_ring_reset(&r, 20000, 8);
-    CHECK(zota_ring_plan(&r, 0, false, &s0, &s1) && s0 == 0 && s1 == 5,
-          "small image whole-file plan [%u, %u)\n", s0, s1);
+/* Stream `gen` open, with nothing in the ring. */
+static void buf_open(uint32_t gen, uint32_t total)
+{
+    uint8_t *old[ZOTA_SLOTS];
+    buf_take_locked(old);
+    buf_free(old);
+    CHECK(allocs == 0, "%d buffers lost\n", allocs);
+    s_gen           = gen;
+    s_hold          = false;
+    s_probing       = false;
+    s_fetch_running = false;
+    s_xfer.phase    = XFER_NONE;
+    zota_ring_reset(&s_ring, total);
+}
 
-    /* Legacy 16-sector (64 KiB) ring: caps fetch at ZOTA_FETCH_MAX_SECTORS = 8. */
-    zota_ring_reset(&r, TOTAL, 16);
-    CHECK(zota_ring_plan(&r, 0, false, &s0, &s1) && s0 == 0 && s1 == 8,
-          "16-slot initial fetch capped at 8 [%u, %u)\n", s0, s1);
+static const uint8_t *image(void)
+{
+    static uint8_t img[IMAGE];
+    for (size_t i = 0; i < sizeof(img); i++) {
+        img[i] = (uint8_t)(i * 7u + (i >> 8) * 31u);
+    }
+    return img;
+}
+
+/* A fetched piece of it, as the fetch task and an upload put it in. */
+static bool put(uint32_t gen, uint32_t piece)
+{
+    const uint16_t len  = zota_ring_expected_len(IMAGE, piece);
+    uint8_t       *data = test_malloc(len);
+    memcpy(data, image() + piece * ZOTA_PIECE_SIZE, len);
+    const bool ok = commit_piece(gen, piece, data, len);
+    if (!ok) {
+        test_free(data);
+    }
+    return ok;
+}
+
+static void buffer(void)
+{
+    uint8_t out[64];
+
+    /* Every byte read back through the ring is the image's, also across pieces
+     * (48 does not divide one), a block asked for twice is there twice, and each
+     * piece is given back once it is behind the device. */
+    s_now = 1000000;
+    buf_open(1, IMAGE);
+    int most = 0, at_refill = 0;
+    for (uint32_t off = 0; off < IMAGE; off += 48u) {
+        const uint32_t len = IMAGE - off < 48u ? IMAGE - off : 48u;
+        uint32_t       s0, s1;
+        if (zota_ring_plan(&s_ring, off, false, &s0, &s1)) {
+            at_refill = allocs > at_refill ? allocs : at_refill;
+            for (uint32_t p = s0; p < s1; p++) {
+                CHECK(put(1, p), "piece %u\n", p);
+            }
+        }
+        most = allocs > most ? allocs : most;
+        CHECK(buf_read_locked(off, out, len) && memcmp(out, image() + off, len) == 0, "bytes at %u\n", off);
+        test_free(buf_pass_locked(off));
+        CHECK(buf_read_locked(off, out, len) && memcmp(out, image() + off, len) == 0, "again at %u\n", off);
+        if (off >= 64u) {
+            CHECK(buf_read_locked(off - 64u, out, 64) && memcmp(out, image() + off - 64u, 64) == 0,
+                  "the block before %u\n", off);
+        }
+        CHECK((uint32_t)allocs == buf_held_locked(), "every buffer is in the ring\n");
+    }
+    CHECK(most <= (int)ZOTA_SLOTS, "%d pieces held at most\n", most);
+    CHECK(at_refill <= (int)(ZOTA_PREFETCH_LOW + ZOTA_KEEP_BEHIND + 1u), "%d pieces held when a refill starts\n", at_refill);
+    CHECK(!buf_read_locked(0, out, 48), "what was given back is not served\n");
+
+    /* The same piece again takes the place of the first. */
+    const int held = allocs;
+    CHECK(put(1, (IMAGE - 1u) / ZOTA_PIECE_SIZE) && allocs == held, "put in twice\n");
+    /* A stream that was replaced writes nothing any more. */
+    s_gen = 2;
+    CHECK(!put(1, 0) && allocs == held, "the old stream\n");
+    CHECK(!commit_piece(2, 0, out, ZOTA_PIECE_SIZE + 1u) && !commit_piece(2, 0, out, 0) && !commit_piece(2, 0, NULL, 64),
+          "not a piece\n");
+
+    /* Given back when nothing was read for a while, not before, not under a
+     * fetch; and the stream goes on with the next fetch. */
+    buf_open(3, IMAGE);
+    CHECK(put(3, 0), "a piece\n");
+    s_need = true;
+    s_now += STALL_US - 1;
+    buf_release();
+    CHECK(allocs == 1, "still there just before the limit\n");
+    s_now += 1;
+    s_fetch_running = true;
+    buf_release();
+    CHECK(allocs == 1, "a fetch is filling it\n");
+    s_fetch_running = false;
+    buf_release();
+    CHECK(allocs == 0 && !s_need && !buf_read_locked(0, out, 48), "given back\n");
+    CHECK(s_ring.total_size == IMAGE && put(3, 0) && buf_read_locked(0, out, 48), "fetched again\n");
+    /* Reading counts as use. */
+    s_now += STALL_US - 1;
+    (void)buf_read_locked(0, out, 48);
+    s_now += STALL_US - 1;
+    buf_release();
+    CHECK(allocs == 1, "still being read\n");
+    s_xfer.phase = XFER_DONE;
+    buf_release();
+    CHECK(allocs == 0, "the transfer has ended\n");
+
+    /* A pairing is refused while an image is fetched or a device is sent one... */
+    buf_open(4, IMAGE);
+    put(4, 0);
+    s_probing = true;
+    CHECK(!zb_ota_hold() && !s_hold && allocs == 1, "the first fetch runs\n");
+    s_probing       = false;
+    s_fetch_running = true;
+    CHECK(!zb_ota_hold() && !s_hold && allocs == 1, "a fetch runs\n");
+    s_fetch_running    = false;
+    s_xfer.phase       = XFER_SENDING;
+    s_xfer.progress_us = s_now;
+    CHECK(!zb_ota_hold() && !s_hold && allocs == 1, "a device downloads\n");
+    /* ... but not for one that stopped asking, or for a stream nobody has asked for. */
+    s_now += STALL_US;
+    CHECK(zb_ota_hold() && s_hold && allocs == 0, "a stalled download gives way\n");
+    zb_ota_unhold();
+    buf_open(5, IMAGE);
+    put(5, 0);
+    CHECK(zb_ota_hold() && allocs == 0, "a stream nobody reads gives way\n");
+
+    /* Nothing is kept and nothing starts until the pairing is over. */
+    CHECK(!put(5, 0) && allocs == 0, "no memory kept meanwhile\n");
+    CHECK(!fetch_may_start() && !s_fetch_running, "no fetch meanwhile\n");
+    zb_ota_unhold();
+    CHECK(fetch_may_start() && s_fetch_running && !fetch_may_start(), "one fetch afterwards\n");
+    CHECK(!zb_ota_hold(), "which a pairing waits for in turn\n");
+    CHECK(put(5, 0) && buf_read_locked(0, out, 48), "and the stream goes on\n");
 }
 
 int main(void)
@@ -529,6 +681,7 @@ int main(void)
     content_range();
     zcl_frames();
     ring();
+    buffer();
     if (failures) {
         printf("\n%d failure(s)\n", failures);
         return 1;

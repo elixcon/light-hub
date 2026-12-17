@@ -131,12 +131,12 @@ export interface DeviceOta {
 }
 
 /* The coordinator's one Zigbee device firmware stream and what is happening to it. */
-export type ZbOtaState = "no_partition" | "fetching" | "writing" | "idle" | "stored" | "ready" | "serving" | "stalled"
+export type ZbOtaState = "fetching" | "writing" | "idle" | "stored" | "ready" | "serving" | "stalled"
   | "finished" | "failed";
 
 export interface ZbOtaStatus {
   state: ZbOtaState;
-  room: number;
+  /* Bytes of RAM the stream's buffer holds now; 0 while nothing is being sent. */
   ring?: number;
   buffered?: number;
   source?: "url" | "push" | null;
@@ -341,9 +341,9 @@ export interface Status {
     /* The updater image verifies; the coordinator hands no update to one that does not. */
     updater_valid?: boolean;
     updater_problem?: string | null;
-    /* "old" until the updater has made room for Zigbee device firmware. */
+    /* "old" while the flash still has the partition earlier versions kept Zigbee
+     * device firmware in. The updater gives its KB to the coordinator's. */
     layout?: "current" | "old";
-    /* Legacy 512 KiB zb_ota boards can run the updater to shrink it to 32 KiB. */
     layout_reclaim_kb?: number };
   heap?: { free: number; min_free: number; largest: number };
   thermal?: ThermalStatus;

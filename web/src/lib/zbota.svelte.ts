@@ -1,12 +1,12 @@
 /* Updating a Zigbee device: find its image in the Zigbee2MQTT index and hand
  * the URL to the coordinator, which streams the file directly via HTTP/HTTPS
- * Range requests through a 32 KiB flash ring buffer and notifies the device
- * once the opening sectors are cached. The tab can close immediately, images
- * of any size work, and sleepy remotes download unattended whenever they wake.
+ * Range requests through a 16 KiB buffer in RAM and notifies the device once
+ * the start of it is there. The tab can close immediately, images of any size
+ * work, and sleepy remotes download unattended whenever they wake.
  *
  * Local files picked from the user's computer are unwrapped here (trimOta) and
- * pushed in 4 KiB-aligned slices into the same flash ring buffer whenever the
- * coordinator's status asks for `need_offset` / `need_len`.
+ * pushed in slices into the same buffer whenever the coordinator's status asks
+ * for `need_offset` / `need_len`.
  *
  * Module state, so leaving the page and coming back keeps the status bar. */
 import { toast } from "./toast.svelte.ts";
@@ -75,7 +75,7 @@ async function pumpLocalStream(offset: number, length: number) {
 }
 
 /* Called by state.svelte.ts on every poll so a browser-pushed local file keeps
- * the coordinator's 32 KiB flash ring fed while the device downloads. */
+ * the coordinator's buffer fed while the device downloads. */
 export function syncZbOta(ota: ZbOtaStatus | undefined) {
   if (!localStream) return;
   if (!ota || ota.source !== "push" || ota.state === "idle" || ota.state === "finished" || ota.state === "failed") {
@@ -109,7 +109,7 @@ export type UpdateCheck =
   | { kind: "unknown" }                       /* the device has not said what it runs */
   | { kind: "no_answer" }                     /* a remote was asked and did not wake up to answer */
   | { kind: "current" }
-  | { kind: "available"; entry: IndexEntry; fits: boolean };
+  | { kind: "available"; entry: IndexEntry };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -154,9 +154,7 @@ export async function checkForUpdate(device: Device): Promise<UpdateCheck> {
     model: d.model,
   });
   if (!entry) return { kind: "current" };
-  /* Images of any size stream through the flash ring buffer whenever zb_ota exists. */
-  const room = app.status?.zigbee.ota?.room ?? 0;
-  return { kind: "available", entry, fits: room > 0 };
+  return { kind: "available", entry };
 }
 
 const show = (ieee: string, fraction: number | null, message: string) => {
@@ -181,7 +179,7 @@ export const isSleepy = (d: Device) =>
   d.endpoints.length > 0 && d.endpoints.every((e) => e.features.includes("switch") || e.features.includes("motion"));
 
 /* Hands the index entry's URL straight to the coordinator, which fetches the
- * opening sectors via HTTP/HTTPS Range requests and notifies the device itself. */
+ * start of it via HTTP/HTTPS Range requests and notifies the device itself. */
 export async function installEntry(d: Device, entry: IndexEntry) {
   if (zbota.busy) { toast("Another firmware update is starting already"); return; }
   zbota.busy = true;
@@ -216,7 +214,7 @@ export async function installEntry(d: Device, entry: IndexEntry) {
 }
 
 /* A file from this computer: unwrapped locally, header sent to /api/zigbee/ota/stream,
- * and 4 KiB-aligned windows pushed on demand into the coordinator's flash ring. */
+ * and the windows the coordinator asks for pushed into its buffer. */
 export async function installFile(d: Device, picked: File) {
   if (zbota.busy) { toast("Another firmware update is starting already"); return; }
   zbota.busy = true;
@@ -240,7 +238,7 @@ export async function installFile(d: Device, picked: File) {
     if (typeof window !== "undefined") window.addEventListener("beforeunload", onBeforeUnload);
 
     if (st.need_offset != null && st.need_len != null && st.need_len > 0) {
-      show(d.ieee, 0.5, "Buffering opening sectors…");
+      show(d.ieee, 0.5, "Sending the start of the file…");
       await pumpLocalStream(st.need_offset, st.need_len);
     }
 
@@ -301,7 +299,7 @@ export function transferText(ieee: string, sleepy = false): { fraction: number |
   const s = app.status?.zigbee.ota;
   if (!s) return null;
   if (s.state === "fetching" && s.target === ieee) {
-    return { fraction: null, done: false, text: "Fetching firmware header and opening sectors from server…" };
+    return { fraction: null, done: false, text: "Fetching the start of the firmware from the server…" };
   }
   if (s.target === ieee && s.error && !s.image) {
     return { fraction: 0, done: true, text: `Download failed: ${s.error}` };

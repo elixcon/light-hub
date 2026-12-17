@@ -1,33 +1,34 @@
-/* Firmware for Zigbee devices: streamed on demand through a small flash ring
- * buffer in the `zb_ota` partition, which device may have it, how the transfer
- * is going, and what each device said it runs.
+/* Firmware for Zigbee devices: streamed on demand through a small ring buffer in
+ * RAM, which device may have it, how the transfer is going, and what each device
+ * said it runs.
  *
- * Instead of storing a whole firmware file in flash and handing a contiguous
- * flash mapping to esp-zigbee-lib's built-in OTA server, `zb_ota` (32 KiB, 8
- * sectors of 4 KiB; up to 64 KiB used on legacy 512 KiB tables) acts as a
- * circular sector cache. Two sources can feed the ring:
+ * A whole image has no place on this chip, neither in flash nor in RAM, and
+ * esp-zigbee-lib's built-in OTA server wants one. Here a ring of at most 16 KiB
+ * holds the part the device is reading (see zota-ring in zb_ota.c), and each
+ * piece of it only until the device is past it (zota-buf). Two sources can feed it:
  *   - HTTP/HTTPS Range requests (primary, `zb_ota_start_url`): the coordinator
- *     pulls 16-24 KiB windows autonomously as the device downloads, so images of
- *     any size fit, the browser tab can close immediately, and sleepy remotes
- *     work unattended.
+ *     pulls some 9 KiB at a time as the device downloads, so images of any size
+ *     work, the browser tab can close immediately, and sleepy remotes work
+ *     unattended.
  *   - Browser chunk push (`zb_ota_start_push` + `zb_ota_handle_chunk`): used
- *     for local files picked from the user's computer, feeding the exact same
- *     ring buffer on demand while the tab stays open.
+ *     for local files picked from the user's computer, feeding the same ring on
+ *     demand while the tab stays open.
  *
  * Nothing is served without a target. Naming a device admits only that device;
  * every other device that asks is told NO_IMAGE_AVAILABLE.
  *
  * Which task calls what:
  *   HTTP task:   zb_ota_start_url, zb_ota_start_push, zb_ota_handle_chunk,
- *                zb_ota_forget, zb_ota_set_target, zb_ota_status_json, etc.
- *   Fetch task:  on-demand HTTP/HTTPS Range fetches into `zb_ota` flash.
+ *                zb_ota_forget, zb_ota_set_target, zb_ota_hold,
+ *                zb_ota_status_json, etc.
+ *   Fetch task:  on-demand HTTP/HTTPS Range fetches into the ring.
  *   Zigbee task: zb_ota_note_client, zb_ota_note_attr, zb_ota_wake_heard,
- *                zb_ota_notify_confirmed (never takes s_flash_mtx or blocks).
+ *                zb_ota_notify_confirmed.
  *   Work task:   zb_ota_note_query, zb_ota_admit, zb_ota_read_block,
  *                zb_ota_note_end, zb_ota_wake_take/sent.
+ *   Bridge task: zb_ota_unhold.
  *
- * Lock order: s_flash_mtx (flash read/erase/write only, never across network
- * I/O or Zigbee callbacks) -> s_mux (spinlock, RAM state only). This module
+ * One lock, s_mux, a spinlock held for a copy of one block at most. This module
  * never takes the Zigbee stack lock and never includes zb_coordinator.h. */
 #pragma once
 
@@ -45,20 +46,20 @@
 extern "C" {
 #endif
 
-/* Target size of the minimized `zb_ota` ring partition in partitions.csv. */
-#define ZB_OTA_TARGET_PART_SIZE (32u * 1024u)
-
 /* Non-blocking callbacks registered by zb_coordinator.c (posted to work task). */
 typedef void (*zb_ota_cb_t)(void);
 void zb_ota_set_callbacks(zb_ota_cb_t on_data_ready, zb_ota_cb_t on_url_ready);
 
-/* Finds the `zb_ota` partition and initialises the flash ring buffer state.
- * Call once at startup after device_db_init(). */
+/* Call once at startup after device_db_init(). */
 esp_err_t zb_ota_init(void);
 
-/* Whether this flash has the `zb_ota` partition at all, and its size in bytes. */
-bool     zb_ota_has_partition(void);
-uint32_t zb_ota_partition_size(void);
+/* A pairing over Bluetooth and a firmware download each need most of the free
+ * heap, so they never run at the same time. zb_ota_hold takes the heap for a
+ * pairing: false, and nothing has changed, while an image is being fetched or a
+ * device is being sent one. Until zb_ota_unhold every new stream is refused, and
+ * a device that asks for its next block is told to wait. */
+bool zb_ota_hold(void);
+void zb_ota_unhold(void);
 
 /* True when an image header is active and ready to be offered/served. */
 bool zb_ota_has_image(void);
@@ -78,7 +79,7 @@ typedef struct {
 /* Starts streaming an image from an HTTP/HTTPS URL (async probe + initial
  * prefetch in zb_ota_fetch_task). `ieee` may be NULL or the one target device
  * (which is auto-notified once the initial probe succeeds). Returns NULL on
- * acceptance, or an error string (reason for 400/409). */
+ * acceptance, or an error string (reason for 400/409/500). */
 const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_expect_t *expect);
 
 /* Starts a browser-pushed local file stream with a raw (already-unwrapped)
@@ -86,9 +87,8 @@ const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_
  * NULL or the target device. Returns NULL on acceptance, or an error string. */
 const char *zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const uint8_t *ieee, zbc_ota_hdr_t *hdr_out);
 
-/* Receives raw bytes for an active push stream starting at 4 KiB-aligned
- * `offset` and commits complete sectors into the `zb_ota` flash ring buffer.
- * Answers the HTTP request. */
+/* Receives raw bytes for an active push stream starting at 1 KiB-aligned
+ * `offset` and puts them into the ring. Answers the HTTP request. */
 esp_err_t zb_ota_handle_chunk(httpd_req_t *req, uint32_t offset);
 
 /* Cancels any active URL fetch/push stream and forgets the image and target.
@@ -116,7 +116,7 @@ typedef enum {
     ZB_OTA_BLK_ABORT,      /* not the admitted device, cancelled, or stream failed */
 } zb_ota_blk_res_t;
 
-/* Serves one ImageBlockRequest from the flash ring buffer (or kicks a refill). */
+/* Serves one ImageBlockRequest from the ring (or kicks a refill). */
 zb_ota_blk_res_t zb_ota_read_block(uint16_t short_addr, const zbc_ota_ibr_t *req,
                                    uint8_t *buf, uint8_t *len_out, zbc_ota_hdr_t *hdr_out);
 

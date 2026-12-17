@@ -264,130 +264,53 @@ static cv_plan_t cv_make_plan(const cv_part_t *nt, int n_new, const cv_part_t *o
     return plan;
 }
 
-typedef enum {
-    CV_RELAYOUT_NOT_OURS = 0,   /* another firmware's table: that is a conversion */
-    CV_RELAYOUT_GO,             /* our own older table: rewrite the table, nothing else */
-    CV_RELAYOUT_KEEP,           /* our own older table, but the installed coordinator is longer than the new `app` */
-} cv_relayout_t;
-
-/* Whether the table on the flash is this project's own older layout, so that
- * writing the new table is all it takes:
- *
- *  - `app` (the one ota_0) keeps its label and offset;
- *  - every other non-`zb_ota` row is in the new table unchanged - label, type,
- *    subtype, offset and size;
- *  - either `app` gave up space at its end for new partition(s) (old layout
- *    without `zb_ota`), OR an existing `zb_ota` (type 0x40, subtype 0x00) at
- *    the end of `app` shrinks to a smaller ring buffer at the exact same tail
- *    end, returning that space to `app`.
+/* Whether the table on the flash is this project's own older one, so that writing
+ * the new table is all it takes to bring it up to date. Earlier versions kept
+ * Zigbee device firmware in a partition of its own, `zb_ota` (type 0x40), cut
+ * from the end of `app`: 512 KiB, later 32 KiB. The new table has no `zb_ota`, and
+ * `app` takes its room; every other row - label, type, subtype, offset and size
+ * - is the same in both.
  *
  * Then nothing moves and nothing is erased: the Zigbee network, the paired
  * devices, the keys, the Wi-Fi and the Matter fabrics stay exactly where they
- * are. Anything else is not ours to rewrite this way.
- *
- * `app_image_len` is the length of the coordinator installed in the old `app`,
- * or 0 when none verifies. A table that cut through it would leave the updater
- * nothing to start, so that one waits for a shorter image (KEEP) and runs on the
- * old table meanwhile. */
-static cv_relayout_t cv_relayout_check(const cv_part_t *nt, int n_new, const cv_part_t *ot, int n_old,
-                                       uint32_t app_image_len)
+ * are, and the installed coordinator fits, since `app` only grows. Anything else
+ * is not ours to rewrite this way. */
+static bool cv_is_older_table(const cv_part_t *nt, int n_new, const cv_part_t *ot, int n_old)
 {
-    if (n_new <= 0 || n_old <= 0) {
-        return CV_RELAYOUT_NOT_OURS;
+    if (n_new <= 0 || n_old != n_new + 1) {
+        return false;
     }
-    const cv_part_t *new_app    = NULL;
-    const cv_part_t *old_app    = NULL;
-    const cv_part_t *new_zb_ota = NULL;
-    const cv_part_t *old_zb_ota = NULL;
-    for (int i = 0; i < n_new; i++) {
-        if (nt[i].type == CV_TYPE_APP && nt[i].subtype == CV_SUBTYPE_OTA_0) {
-            if (new_app) {
-                return CV_RELAYOUT_NOT_OURS;
-            }
-            new_app = &nt[i];
-        } else if (strcmp(nt[i].label, "zb_ota") == 0 && nt[i].type == 0x40 && nt[i].subtype == 0x00) {
-            if (new_zb_ota) {
-                return CV_RELAYOUT_NOT_OURS;
-            }
-            new_zb_ota = &nt[i];
-        }
-    }
+    const cv_part_t *zb_ota = NULL;
     for (int i = 0; i < n_old; i++) {
-        if (ot[i].type == CV_TYPE_APP && ot[i].subtype == CV_SUBTYPE_OTA_0) {
-            if (old_app) {
-                return CV_RELAYOUT_NOT_OURS;
+        if (strcmp(ot[i].label, "zb_ota") == 0 && ot[i].type == 0x40 && ot[i].subtype == 0x00) {
+            if (zb_ota) {
+                return false;
             }
-            old_app = &ot[i];
-        } else if (strcmp(ot[i].label, "zb_ota") == 0 && ot[i].type == 0x40 && ot[i].subtype == 0x00) {
-            if (old_zb_ota) {
-                return CV_RELAYOUT_NOT_OURS;
-            }
-            old_zb_ota = &ot[i];
+            zb_ota = &ot[i];
         }
     }
-    if (!new_app || !old_app || strcmp(new_app->label, old_app->label) != 0 || new_app->addr != old_app->addr) {
-        return CV_RELAYOUT_NOT_OURS;
+    if (!zb_ota) {
+        return false;
     }
-
-    const bool shrink_ring = old_zb_ota && new_zb_ota && new_zb_ota->size > 0 && new_zb_ota->size < old_zb_ota->size &&
-                             old_zb_ota->addr == old_app->addr + old_app->size &&
-                             new_zb_ota->addr == new_app->addr + new_app->size &&
-                             new_zb_ota->addr + new_zb_ota->size == old_zb_ota->addr + old_zb_ota->size;
-    if (!shrink_ring) {
-        if (old_zb_ota || new_app->size >= old_app->size) {
-            return CV_RELAYOUT_NOT_OURS;
-        }
-    }
-    const cv_range_t gap = { new_app->addr + new_app->size, old_app->addr + old_app->size };
-
-    int kept = 0;
-    for (int i = 0; i < n_old; i++) {
-        if (&ot[i] == old_app || (shrink_ring && &ot[i] == old_zb_ota)) {
-            continue;
-        }
-        const cv_part_t *match = NULL;
-        for (int j = 0; j < n_new; j++) {
-            if (&nt[j] != new_app && !(shrink_ring && &nt[j] == new_zb_ota) && strcmp(nt[j].label, ot[i].label) == 0) {
-                match = &nt[j];
-                break;
-            }
-        }
-        if (!match || match->type != ot[i].type || match->subtype != ot[i].subtype || match->addr != ot[i].addr ||
-            match->size != ot[i].size) {
-            return CV_RELAYOUT_NOT_OURS;
-        }
-        kept++;
-    }
-    if (shrink_ring) {
-        if (kept + 2 != n_new || kept + 2 != n_old) {
-            return CV_RELAYOUT_NOT_OURS;
-        }
-        return app_image_len > new_app->size ? CV_RELAYOUT_KEEP : CV_RELAYOUT_GO;
-    }
-    int added = 0;
+    /* One old row for each new one. Labels are unique in a table that boots, but
+     * this one was read from flash: a doubled row leaves a new one unmatched. */
     for (int j = 0; j < n_new; j++) {
-        if (&nt[j] == new_app) {
-            continue;
-        }
-        bool known = false;
-        for (int i = 0; i < n_old; i++) {
-            if (&ot[i] != old_app && strcmp(ot[i].label, nt[j].label) == 0) {
-                known = true;
+        const cv_part_t *match = NULL;
+        for (int i = 0; i < n_old && !match; i++) {
+            if (&ot[i] != zb_ota && strcmp(ot[i].label, nt[j].label) == 0) {
+                match = &ot[i];
             }
         }
-        if (known) {
-            continue;
+        if (!match || match->type != nt[j].type || match->subtype != nt[j].subtype || match->addr != nt[j].addr) {
+            return false;
         }
-        if (nt[j].addr < gap.start || nt[j].size > gap.end - nt[j].addr) {
-            return CV_RELAYOUT_NOT_OURS;
+        const bool     app  = nt[j].type == CV_TYPE_APP && nt[j].subtype == CV_SUBTYPE_OTA_0;
+        const uint32_t size = app ? match->size + zb_ota->size : match->size;
+        if (size != nt[j].size || (app && zb_ota->addr != match->addr + match->size)) {
+            return false;
         }
-        added++;
     }
-    /* Two old rows sharing a label would both have matched one new row. */
-    if (kept + added + 1 != n_new) {
-        return CV_RELAYOUT_NOT_OURS;
-    }
-    return app_image_len > new_app->size ? CV_RELAYOUT_KEEP : CV_RELAYOUT_GO;
+    return true;
 }
 /* >>> end host-test region: convert-plan <<< */
 
@@ -436,21 +359,8 @@ static cv_range_t range_of(const esp_partition_t *p)
 
 static bool write_verified(uint32_t addr, const uint8_t *data, size_t len);
 
-/* The coordinator installed in the old table's `app`, or 0 when none verifies. */
-static uint32_t installed_app_len(void)
-{
-    const esp_partition_t *app =
-        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-    if (!app) {
-        return 0;
-    }
-    const esp_partition_pos_t pos = { .offset = app->address, .size = app->size };
-    esp_image_metadata_t      meta;
-    return esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) == ESP_OK ? meta.image_len : 0;
-}
-
 /* This project's own older table: bring it up to date by writing the table and
- * nothing else, then restart onto it. See cv_relayout_check. Returns only when
+ * nothing else, then restart onto it. See cv_is_older_table. Returns only when
  * the table was not rewritten; the flash is then treated as ours, on its old
  * layout, once the old table is back at 0x8000. Returns false when neither table
  * could be written: the next restart would find no table, so nothing may
@@ -462,16 +372,7 @@ static uint32_t installed_app_len(void)
  * coordinator and every data partition stay where they are. */
 static bool relayout_older_table(size_t embedded_len, const uint8_t *old_table, size_t old_len)
 {
-    const uint32_t      app_len = installed_app_len();
-    const cv_relayout_t r       = cv_relayout_check(s_new, s_n_new, s_old, s_n_old, app_len);
-    if (r == CV_RELAYOUT_KEEP) {
-        ESP_LOGW(TAG, "This project's older partition layout, but the installed coordinator (%" PRIu32
-                      " bytes) does not fit the new app partition; keeping the old layout",
-                 app_len);
-        return true;
-    }
-    ESP_LOGW(TAG, "This project's older partition layout; writing the new table (coordinator %" PRIu32 " bytes)",
-             app_len);
+    ESP_LOGW(TAG, "This project's older partition layout; writing the new table");
     for (int attempt = 0; attempt < 3; attempt++) {
         if (write_verified(CV_TABLE_OFFSET, table_start, embedded_len)) {
             ESP_LOGW(TAG, "Partition table updated; restarting onto it");
@@ -507,7 +408,7 @@ void convert_init(void)
     if (!s_foreign) {
         return;
     }
-    if (cv_relayout_check(s_new, s_n_new, s_old, s_n_old, 0) != CV_RELAYOUT_NOT_OURS) {
+    if (cv_is_older_table(s_new, s_n_new, s_old, s_n_old)) {
         s_table_lost = !relayout_older_table(embedded_len, flash_table, sizeof(flash_table));
         s_foreign    = false;
         return;

@@ -3010,6 +3010,7 @@ static void bridge_task(void *arg)
             run_intent(in);
         }
         matter_ble_service();
+        mctl_pair_service();
         int64_t now = esp_timer_get_time();
         wait        = run_held_ons(now, pdMS_TO_TICKS(100));
         for (auto &s : s_slots) {

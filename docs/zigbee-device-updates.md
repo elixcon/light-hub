@@ -5,26 +5,30 @@ the device on the page and press *Check for updates*. The page reads the [Zigbee
 index](https://github.com/Koenkk/zigbee-OTA) from GitHub and picks the newest image for the device's
 manufacturer code, image type, model and current version. When you press *Install*, the page hands
 that firmware's URL straight to the coordinator, which streams the file on demand using HTTP/HTTPS
-`Range` requests through a small 32 KiB flash ring cache — so images of any size (including large
-Hue lamp images over 512 KiB) work, and you can close the browser tab as soon as the update starts.
+`Range` requests through a small buffer in its RAM. So images of any size work (including large Hue
+lamp images over 512 KiB), and you can close the browser tab as soon as the update starts.
 
 *Install from a file* takes an `.ota` or `.zigbee` file from your computer instead: the browser
 strips any vendor wrapper locally, sends the 56–69 byte OTA header to the coordinator, and pushes
-4 KiB-aligned windows into the same 32 KiB flash ring cache on demand (keep the browser tab open
-until the transfer finishes).
+the parts it asks for into the same buffer (keep the browser tab open until the transfer finishes).
 
 <img src="images/zigbee-device-update.jpg" width="320" alt="A lamp's device card after Check for updates: a newer image is available to install">
 
 ## How an update runs
 
-The coordinator uses the 32 KiB `zb_ota` partition (8 × 4 KiB flash sectors) as a circular sector
-ring cache rather than storing whole firmware images in flash. When a URL update starts, an
-on-demand fetch task pulls the opening sectors, strips any signing wrapper (such as IKEA's `NGIS`
-prefix), checks the OTA header against the index entry, and notifies the target device. As the
-device requests blocks over Zigbee (~180 B/s to 1.5 KiB/s), background `Range` fetches refill the
-ring ahead of the read cursor while keeping one trailing sector cached for radio retries. If a fetch
-is still in flight when a block is requested, the coordinator holds the request briefly and answers
-ZCL `WAIT_FOR_DATA` (`0x97`) if needed so the client retries smoothly.
+The coordinator never holds a whole image. It has a ring buffer in RAM, at most 16 pieces of 1 KiB,
+for the part the device is reading. When a URL update starts, an on-demand fetch task pulls the
+start of the file, strips any signing wrapper (such as IKEA's `NGIS` prefix), checks the OTA header
+against the index entry, and notifies the target device. As the device requests blocks over Zigbee
+(~180 B/s to 1.5 KiB/s), background `Range` fetches refill the ring ahead of the read cursor, some 9
+KiB at a time, and the last piece behind it is kept for radio retries. If a fetch is still in flight
+when a block is requested, the coordinator holds the request briefly and answers ZCL `WAIT_FOR_DATA`
+(`0x97`) if needed, so the client retries smoothly.
+
+The buffer exists only while it is used. Each piece is given back once the device has read past it,
+and all of it when the download ends or is cancelled, or when the device has asked for nothing for
+two minutes. A device that comes back later, such as a remote that slept, waits a few seconds until
+the part it wants is fetched again.
 
 An image is given to one named device only. Every other device that asks is told there is none, so
 an active stream never updates a whole house by accident. *Install* sends that device an Image
@@ -38,13 +42,16 @@ next eight minutes, because it may restart onto the new firmware without joining
 devices to check* in *Settings* broadcasts a notify so that listening devices report their versions.
 Asking installs nothing.
 
-### Upgrading from the older 512 KiB `zb_ota` partition
+### Not while a Matter device is paired
 
-Boards flashed before streaming was introduced have a 512 KiB `zb_ota` partition. They stream
-immediately without any repartitioning (using up to 64 KiB of the partition as the ring). To reclaim
-480 KiB for coordinator firmware (`app`), replace the updater with the latest
-`elixcon_light_hub_updater.bin` and click *Restart through the updater* in *Settings* — no NVS or
-Zigbee settings are lost.
+Pairing a Matter device over Bluetooth needs most of the free memory, and so does downloading over
+HTTPS. The coordinator therefore does one at a time:
+
+- While an image is being fetched or a device is downloading one, pairing is refused with `409`.
+  Wait for the update to finish, or cancel it and try again some seconds later.
+- While a pairing runs, a new update is refused with `409`. An update that is only waiting for its
+  device, or whose device stopped asking more than two minutes ago, does not stop a pairing. If the
+  device asks during the pairing, it is told to wait and goes on afterwards.
 
 ## Remotes
 
@@ -63,9 +70,9 @@ Aqara wireless switch never picks the notify up.
 
 - `ota` in `/api/devices` is an object for every Zigbee device, with each field `null` until the
   device has reported it since the coordinator started.
-- `GET /api/status` has `zigbee.ota`: `state` (`no_partition`, `idle`, `fetching`, `stored`,
-  `ready`, `serving`, `stalled`, `finished`, `failed`), `source` (`"url"` or `"push"`), `ring` and
-  `buffered` bytes, `fetches` / `fetch_errors` / `wait_responses`, the `image`, the `target`, the
+- `GET /api/status` has `zigbee.ota`: `state` (`idle`, `fetching`, `ready`, `serving`, `stalled`,
+  `finished`, `failed`), `source` (`"url"` or `"push"`), `ring` (the buffer's bytes of RAM, 0 while
+  there is none) and `buffered` bytes, `fetches` / `fetch_errors` / `wait_responses`, the `image`, the `target`, the
   `transfer` with its `offset` and `size`, and `last_query` with the answer the last asking device
   got. Look there first.
 - For a remote, `waiting` lists what it is being asked, and `notifies_delivered` /

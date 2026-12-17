@@ -61,6 +61,7 @@
 #include "sdkconfig.h"
 #include "settings.h"
 #include "thread_mgr.h"
+#include "zb_ota.h"
 
 #if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
 #include <ble/Ble.h>
@@ -1980,13 +1981,25 @@ esp_err_t commission_start(uint32_t pin, bool short_disc, uint16_t disc, bool tr
 {
     uint32_t gen;
     portENTER_CRITICAL(&s_mux);
-    if (s_p.state == MCTL_PAIR_RUNNING) {
+    const uint8_t was = s_p.state;
+    if (was == MCTL_PAIR_RUNNING) {
         portEXIT_CRITICAL(&s_mux);
         return ESP_ERR_INVALID_STATE;
     }
+    s_p.state = MCTL_PAIR_RUNNING;
+    portEXIT_CRITICAL(&s_mux);
+
+    /* Running first, or mctl_pair_service could let go of it again at once. */
+    const bool held = zb_ota_hold();
+
+    portENTER_CRITICAL(&s_mux);
+    if (!held) {
+        s_p.state = was;
+        portEXIT_CRITICAL(&s_mux);
+        return MCTL_ERR_OTA_BUSY;
+    }
     s_p.gen++;
     gen             = s_p.gen;
-    s_p.state       = MCTL_PAIR_RUNNING;
     s_p.step        = ST_FIND;
     s_p.error[0]    = '\0';
     s_p.node        = 0;
@@ -2058,6 +2071,17 @@ extern "C" bool mctl_pair_needs_heap(void)
     const bool running = s_p.state == MCTL_PAIR_RUNNING && s_p.try_ble && !s_p.found;
     portEXIT_CRITICAL(&s_mux);
     return running || matter_ble_is_active();
+}
+
+/* Asked and let go in one critical section: a pairing that starts in between
+ * would lose the hold it has just taken. */
+extern "C" void mctl_pair_service(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    if (s_p.state != MCTL_PAIR_RUNNING && !matter_ble_is_active()) {
+        zb_ota_unhold();
+    }
+    portEXIT_CRITICAL(&s_mux);
 }
 
 /* Parses the code on the caller's task - the parsers are plain functions - and

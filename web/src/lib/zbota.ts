@@ -1,9 +1,9 @@
 /* Firmware for Zigbee devices, from the Zigbee2MQTT OTA index
  * (github.com/Koenkk/zigbee-OTA). The browser reads the index and picks the
  * matching URL for a device; the coordinator streams the image directly over
- * HTTP/HTTPS Range requests through a 32 KiB flash ring buffer. Local files
+ * HTTP/HTTPS Range requests through a 16 KiB buffer in its RAM. Local files
  * picked from the user's computer are unwrapped here with trimOta() and pushed
- * in 4 KiB-aligned chunks on demand.
+ * in chunks on demand.
  *
  * Pure functions only, so `npm test` runs them without a browser. The flow that
  * uses them is in zbota.svelte.ts. */

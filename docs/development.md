@@ -251,7 +251,7 @@ main/
   auth.c             access keys and the failsafe window
   ota.c              POST /update: the handover to the updater, the multipart parser and flash
                      writer the updater uses, confirming a trial image, replacing the updater
-  zb_ota.c           the one Zigbee device image: storage, which device may have it, progress
+  zb_ota.c           the one Zigbee device image: its buffer in RAM, which device may have it, progress
   zb_ota_file.c      the Zigbee OTA file header and Query Next Image; no dependencies
   auth_http.c        the key a request carries; shared with the updater
   www/index.html     the entire web interface, built from web/ and embedded in the firmware

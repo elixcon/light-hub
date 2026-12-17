@@ -7,13 +7,11 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
-#include "esp_partition.h"
 #include "esp_timer.h"
 
 #include "heap_watch.h"
@@ -21,15 +19,12 @@
 
 static const char *TAG = "zb_ota";
 
-/* partitions.csv: type 0x40 (application-defined), subtype 0. */
-#define PART_TYPE    0x40
-#define PART_SUBTYPE 0x00
-#define PART_LABEL   "zb_ota"
-
 /* A device that has asked for no block in this long has given up, or lost its
- * parent. Only a label in the status: nothing is cancelled, and a device that
- * resumes carries on. It does stop a transfer from blocking a new stream. */
-#define STALL_US (120 * 1000000LL)
+ * parent. Nothing is cancelled, and a device that resumes carries on, but the
+ * ring's memory is given back (buf_release), and the transfer no longer stands
+ * in the way of a new stream or a pairing. */
+#define STALL_US        (120 * 1000000LL)
+#define IDLE_CHECK_US   (30 * 1000000LL)
 
 #define URL_MAX_LEN         512u
 #define ETAG_MAX_LEN        80u
@@ -38,8 +33,11 @@ static const char *TAG = "zb_ota";
 #define FETCH_TIMEOUT_MS    15000
 #define FETCH_MAX_REDIRECTS 5
 #define FETCH_MAX_RETRIES   5
-/* Refuse starting a TLS handshake if internal heap is critically low. */
-#define FETCH_MIN_HEAP      36000u
+/* A TLS handshake takes 36 KB for part of a second (measured), and the rest of
+ * the hub goes on meanwhile. A page being answered can have some of it for a
+ * moment, so a fetch waits this long for it before it counts as failed. */
+#define FETCH_MIN_HEAP      44000u
+#define FETCH_HEAP_WAIT_MS  5000
 
 typedef enum {
     XFER_NONE = 0,
@@ -60,106 +58,87 @@ typedef struct {
 } ident_t;
 
 /* >>> host-test region: zota-ring <<< */
-/* Direct-mapped circular 4 KiB sector cache in the `zb_ota` flash partition.
+/* Direct-mapped ring of 1 KiB pieces in RAM.
  *
- * Logical OTA file sector `s` (bytes [s*4096, (s+1)*4096)) always lives at
- * flash slot `s % num_slots`. Keeping at least ZOTA_KEEP_BEHIND trailing
- * sector(s) behind the device's read cursor untouched guarantees backward
- * retries never miss, while prefetching up to `num_slots - keep` sectors ahead
- * keeps HTTP Range fetches rare and well ahead of the ~200 B/s Zigbee transfer.
- * Pure: caller holds locks and performs the actual flash read/erase/write. */
-#define ZOTA_SECTOR_SIZE       4096u
-#define ZOTA_RING_MAX_SECTORS  16u
-#define ZOTA_KEEP_BEHIND       1u
-#define ZOTA_PREFETCH_LOW      2u
-#define ZOTA_FETCH_MAX_SECTORS 8u
+ * Piece `p` of the image (bytes [p * 1024, (p + 1) * 1024)) always lives in slot
+ * `p % ZOTA_SLOTS`. The piece behind the device's read cursor is never
+ * overwritten, since a device asks again for a block whose answer it missed. A
+ * refill starts with ZOTA_PREFETCH_LOW pieces left: it takes a TLS handshake,
+ * some seconds, and a fast device reads about 1.5 KB in each. Pure: the caller
+ * holds the lock and moves the bytes. */
+#define ZOTA_PIECE_SIZE    1024u
+#define ZOTA_SLOTS         16u
+#define ZOTA_RING_BYTES    (ZOTA_SLOTS * ZOTA_PIECE_SIZE)
+#define ZOTA_KEEP_BEHIND   1u
+#define ZOTA_PREFETCH_LOW  6u
 
 typedef struct {
     bool     valid;
-    uint32_t sector_idx;
+    uint32_t piece;
     uint16_t valid_len;
 } zota_slot_t;
 
 typedef struct {
     uint32_t    total_size;
-    uint8_t     num_slots;
-    zota_slot_t slots[ZOTA_RING_MAX_SECTORS];
+    zota_slot_t slots[ZOTA_SLOTS];
 } zota_ring_t;
 
-static uint32_t zota_ring_total_sectors(uint32_t total_size)
+static uint32_t zota_ring_total_pieces(uint32_t total_size)
 {
     if (total_size == 0) {
         return 0;
     }
-    return (total_size - 1u) / ZOTA_SECTOR_SIZE + 1u;
+    return (total_size - 1u) / ZOTA_PIECE_SIZE + 1u;
 }
 
-static uint16_t zota_ring_expected_len(uint32_t total_size, uint32_t sector_idx)
+static uint16_t zota_ring_expected_len(uint32_t total_size, uint32_t piece)
 {
-    const uint32_t total_sec = zota_ring_total_sectors(total_size);
-    if (sector_idx >= total_sec) {
+    const uint32_t total_pcs = zota_ring_total_pieces(total_size);
+    if (piece >= total_pcs) {
         return 0;
     }
-    const uint32_t rem = total_size - sector_idx * ZOTA_SECTOR_SIZE;
-    return rem >= ZOTA_SECTOR_SIZE ? (uint16_t)ZOTA_SECTOR_SIZE : (uint16_t)rem;
+    const uint32_t rem = total_size - piece * ZOTA_PIECE_SIZE;
+    return rem >= ZOTA_PIECE_SIZE ? (uint16_t)ZOTA_PIECE_SIZE : (uint16_t)rem;
 }
 
-static void zota_ring_reset(zota_ring_t *r, uint32_t total_size, uint8_t num_slots)
+static void zota_ring_reset(zota_ring_t *r, uint32_t total_size)
 {
     memset(r, 0, sizeof(*r));
     r->total_size = total_size;
-    r->num_slots  = num_slots > ZOTA_RING_MAX_SECTORS ? ZOTA_RING_MAX_SECTORS : num_slots;
 }
 
-static bool zota_ring_slot_complete(const zota_ring_t *r, uint32_t sector_idx)
+static bool zota_ring_slot_complete(const zota_ring_t *r, uint32_t piece)
 {
-    if (!r || r->num_slots == 0) {
-        return false;
-    }
-    const uint16_t exp = zota_ring_expected_len(r->total_size, sector_idx);
+    const uint16_t exp = zota_ring_expected_len(r->total_size, piece);
     if (exp == 0) {
         return false;
     }
-    const zota_slot_t *sl = &r->slots[sector_idx % r->num_slots];
-    return sl->valid && sl->sector_idx == sector_idx && sl->valid_len >= exp;
+    const zota_slot_t *sl = &r->slots[piece % ZOTA_SLOTS];
+    return sl->valid && sl->piece == piece && sl->valid_len >= exp;
 }
 
-static void zota_ring_invalidate(zota_ring_t *r, uint32_t sector_idx)
+static void zota_ring_commit(zota_ring_t *r, uint32_t piece, uint16_t valid_len)
 {
-    if (!r || r->num_slots == 0) {
-        return;
-    }
-    zota_slot_t *sl = &r->slots[sector_idx % r->num_slots];
-    sl->valid       = false;
-    sl->valid_len   = 0;
-}
-
-static void zota_ring_commit(zota_ring_t *r, uint32_t sector_idx, uint16_t valid_len)
-{
-    if (!r || r->num_slots == 0) {
-        return;
-    }
-    zota_slot_t *sl = &r->slots[sector_idx % r->num_slots];
+    zota_slot_t *sl = &r->slots[piece % ZOTA_SLOTS];
     sl->valid       = valid_len > 0;
-    sl->sector_idx  = sector_idx;
+    sl->piece       = piece;
     sl->valid_len   = valid_len;
 }
 
-/* True iff every byte of [offset, offset + len) is currently in flash. */
+/* True iff every byte of [offset, offset + len) is currently in the ring. */
 static bool zota_ring_has(const zota_ring_t *r, uint32_t offset, uint32_t len)
 {
-    if (!r || r->num_slots == 0 || r->total_size == 0 || len == 0 || offset >= r->total_size ||
-        len > r->total_size - offset) {
+    if (r->total_size == 0 || len == 0 || offset >= r->total_size || len > r->total_size - offset) {
         return false;
     }
-    const uint32_t first_sec = offset / ZOTA_SECTOR_SIZE;
-    const uint32_t last_sec  = (offset + len - 1u) / ZOTA_SECTOR_SIZE;
-    for (uint32_t s = first_sec; s <= last_sec; s++) {
-        const zota_slot_t *sl = &r->slots[s % r->num_slots];
-        if (!sl->valid || sl->sector_idx != s) {
+    const uint32_t first_pc = offset / ZOTA_PIECE_SIZE;
+    const uint32_t last_pc  = (offset + len - 1u) / ZOTA_PIECE_SIZE;
+    for (uint32_t s = first_pc; s <= last_pc; s++) {
+        const zota_slot_t *sl = &r->slots[s % ZOTA_SLOTS];
+        if (!sl->valid || sl->piece != s) {
             return false;
         }
-        const uint32_t need = (s == last_sec) ? (((offset + len - 1u) % ZOTA_SECTOR_SIZE) + 1u) : ZOTA_SECTOR_SIZE;
+        const uint32_t need = (s == last_pc) ? (((offset + len - 1u) % ZOTA_PIECE_SIZE) + 1u) : ZOTA_PIECE_SIZE;
         if (sl->valid_len < need) {
             return false;
         }
@@ -170,64 +149,59 @@ static bool zota_ring_has(const zota_ring_t *r, uint32_t offset, uint32_t len)
 /* Contiguous cached bytes available from `cursor_offset` onward. */
 static uint32_t zota_ring_buffered_ahead(const zota_ring_t *r, uint32_t cursor_offset)
 {
-    if (!r || r->num_slots == 0 || r->total_size == 0 || cursor_offset >= r->total_size) {
+    if (r->total_size == 0 || cursor_offset >= r->total_size) {
         return 0;
     }
-    const uint32_t total_sec = zota_ring_total_sectors(r->total_size);
-    const uint32_t cur_sec   = cursor_offset / ZOTA_SECTOR_SIZE;
-    uint32_t       s         = cur_sec;
-    while (s < total_sec && s - cur_sec < r->num_slots && zota_ring_slot_complete(r, s)) {
+    const uint32_t total_pcs = zota_ring_total_pieces(r->total_size);
+    const uint32_t cur_pc    = cursor_offset / ZOTA_PIECE_SIZE;
+    uint32_t       s         = cur_pc;
+    while (s < total_pcs && s - cur_pc < ZOTA_SLOTS && zota_ring_slot_complete(r, s)) {
         s++;
     }
-    if (s == cur_sec) {
+    if (s == cur_pc) {
         return 0;
     }
-    uint32_t end_byte = s * ZOTA_SECTOR_SIZE;
-    if (end_byte > r->total_size || s == total_sec) {
+    uint32_t end_byte = s * ZOTA_PIECE_SIZE;
+    if (end_byte > r->total_size || s == total_pcs) {
         end_byte = r->total_size;
     }
     return end_byte > cursor_offset ? end_byte - cursor_offset : 0;
 }
 
-/* Plans the next contiguous missing sector run [start_sec, end_sec) starting at
+/* Plans the next contiguous run of missing pieces [start, end) starting at
  * or ahead of `cursor_offset`, never overwriting the trailing keep-behind slot.
  * Returns true if a fetch/push should run now. */
 static bool zota_ring_plan(const zota_ring_t *r, uint32_t cursor_offset, bool force,
-                           uint32_t *start_sec, uint32_t *end_sec)
+                           uint32_t *start_pc, uint32_t *end_pc)
 {
-    if (!r || r->num_slots < 2 || r->total_size == 0 || cursor_offset >= r->total_size) {
+    if (r->total_size == 0 || cursor_offset >= r->total_size) {
         return false;
     }
-    const uint32_t total_sec = zota_ring_total_sectors(r->total_size);
-    const uint32_t cur_sec   = cursor_offset / ZOTA_SECTOR_SIZE;
-    const uint32_t keep      = (total_sec <= r->num_slots || r->num_slots <= 2) ? 0u : ZOTA_KEEP_BEHIND;
-    const uint32_t window    = (uint32_t)r->num_slots - keep;
-    uint32_t       limit     = cur_sec + window;
-    if (limit > total_sec) {
-        limit = total_sec;
+    const uint32_t total_pcs = zota_ring_total_pieces(r->total_size);
+    const uint32_t cur_pc    = cursor_offset / ZOTA_PIECE_SIZE;
+    const uint32_t keep      = total_pcs <= ZOTA_SLOTS ? 0u : ZOTA_KEEP_BEHIND;
+    const uint32_t window    = ZOTA_SLOTS - keep;
+    uint32_t       limit     = cur_pc + window;
+    if (limit > total_pcs) {
+        limit = total_pcs;
     }
-    uint32_t first_miss = cur_sec;
+    uint32_t first_miss = cur_pc;
     while (first_miss < limit && zota_ring_slot_complete(r, first_miss)) {
         first_miss++;
     }
     if (first_miss >= limit) {
         return false;
     }
-    const uint32_t ahead = first_miss - cur_sec;
-    const uint32_t low   = r->num_slots >= 12 ? 4u : ZOTA_PREFETCH_LOW;
-    if (!force && ahead > low) {
+    const uint32_t ahead = first_miss - cur_pc;
+    if (!force && ahead > ZOTA_PREFETCH_LOW) {
         return false;
     }
     uint32_t stop = first_miss + 1u;
-    uint32_t max_stop = first_miss + ZOTA_FETCH_MAX_SECTORS;
-    if (max_stop > limit) {
-        max_stop = limit;
-    }
-    while (stop < max_stop && !zota_ring_slot_complete(r, stop)) {
+    while (stop < limit && !zota_ring_slot_complete(r, stop)) {
         stop++;
     }
-    *start_sec = first_miss;
-    *end_sec   = stop;
+    *start_pc = first_miss;
+    *end_pc   = stop;
     return true;
 }
 /* >>> end host-test region: zota-ring <<< */
@@ -338,10 +312,8 @@ static void zota_wake_clear(zota_wake_t *rows, size_t n, const uint8_t *ieee)
 }
 /* >>> end host-test region: zota-wake <<< */
 
-static portMUX_TYPE           s_mux = portMUX_INITIALIZER_UNLOCKED;
-static SemaphoreHandle_t      s_flash_mtx;
-static const esp_partition_t *s_part;
-static uint8_t                s_ring_slots;
+static portMUX_TYPE       s_mux = portMUX_INITIALIZER_UNLOCKED;
+static esp_timer_handle_t s_idle_timer;
 
 static zb_ota_cb_t s_on_data_ready;
 static zb_ota_cb_t s_on_url_ready;
@@ -351,7 +323,6 @@ static zb_ota_cb_t s_on_url_ready;
 static uint32_t        s_gen;
 static bool            s_have;
 static bool            s_probing;       /* initial URL probe in progress */
-static bool            s_complete_200;  /* server sent 200 OK and whole image fit in ring */
 static src_kind_t      s_src;
 static zbc_ota_hdr_t   s_hdr;
 static zota_ring_t     s_ring;
@@ -453,8 +424,8 @@ static bool update_push_need_locked(uint32_t cursor_offset, bool force)
     const uint32_t was_off  = s_need_offset;
     uint32_t       s0 = 0, s1 = 0;
     if (s_have && s_src == SRC_PUSH && zota_ring_plan(&s_ring, cursor_offset, force, &s0, &s1)) {
-        const uint32_t off = s0 * ZOTA_SECTOR_SIZE;
-        uint32_t       end = s1 * ZOTA_SECTOR_SIZE;
+        const uint32_t off = s0 * ZOTA_PIECE_SIZE;
+        uint32_t       end = s1 * ZOTA_PIECE_SIZE;
         if (end > s_hdr.total) {
             end = s_hdr.total;
         }
@@ -469,54 +440,165 @@ static bool update_push_need_locked(uint32_t cursor_offset, bool force)
     return s_need != was_need || (s_need && s_need_offset != was_off);
 }
 
-/* Commits one logical 4 KiB sector (or final partial sector) to `zb_ota` flash.
- * Returns false if the session generation changed or flash I/O failed. */
-static bool commit_sector(uint32_t gen, uint32_t sector_idx, const uint8_t *data, uint16_t len)
+/* >>> host-test region: zota-buf <<< */
+/* The ring's memory, and who may have it.
+ *
+ * Each piece has a buffer of its own, there only from when the piece arrives
+ * until the device has read past it. So the ring is nearly empty when it is
+ * refilled, which is when the TLS handshake needs 36 KB of heap next to it. All
+ * of it is given back when the transfer has ended, when the stream is dropped,
+ * and when the device has asked for nothing in STALL_US. The stream itself
+ * stays, and what was in the ring can be fetched again, so a device that asks
+ * later is only made to wait for it.
+ *
+ * A pairing over Bluetooth needs most of the heap, and so does a download over
+ * TLS, so the two never run together: zb_ota_hold refuses a pairing while a
+ * device is being sent firmware, and while one holds the heap no fetch starts,
+ * no memory is kept and every new stream is refused. A device that asks for a
+ * block meanwhile is told to wait. */
+static uint8_t *s_data[ZOTA_SLOTS];   /* set where s_ring's slot is valid */
+static int64_t  s_used_us;            /* when a piece was last put in or read */
+static bool     s_hold;               /* a pairing has the heap */
+
+static uint32_t buf_held_locked(void)
 {
-    if (!s_part || !s_flash_mtx || len == 0 || len > ZOTA_SECTOR_SIZE) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < ZOTA_SLOTS; i++) {
+        n += s_data[i] != NULL;
+    }
+    return n;
+}
+
+/* Empties the ring. What it held goes to `old`, for buf_free outside s_mux. */
+static void buf_take_locked(uint8_t *old[ZOTA_SLOTS])
+{
+    memcpy(old, s_data, sizeof(s_data));
+    memset(s_data, 0, sizeof(s_data));
+    zota_ring_reset(&s_ring, s_ring.total_size);
+    /* Nothing to push until the device asks again: see kick_refill. */
+    s_need        = false;
+    s_need_offset = 0;
+    s_need_len    = 0;
+}
+
+static void buf_free(uint8_t *old[ZOTA_SLOTS])
+{
+    for (size_t i = 0; i < ZOTA_SLOTS; i++) {
+        free(old[i]);
+    }
+}
+
+/* Puts one piece into the ring. `data` is a heap buffer of `len` bytes and the
+ * ring's from here on; on false - the stream has changed - still the caller's. */
+static bool commit_piece(uint32_t gen, uint32_t piece, uint8_t *data, uint16_t len)
+{
+    if (!data || len == 0 || len > ZOTA_PIECE_SIZE) {
         return false;
     }
-    xSemaphoreTake(s_flash_mtx, portMAX_DELAY);
-    bool     ok   = false;
-    uint8_t  slot = 0;
+    uint8_t *old = NULL;
     portENTER_CRITICAL(&s_mux);
-    if (s_gen == gen && s_ring.num_slots > 0) {
-        slot = (uint8_t)(sector_idx % s_ring.num_slots);
-        zota_ring_invalidate(&s_ring, sector_idx);
-        ok = true;
+    const bool ok = s_gen == gen && !s_hold;
+    if (ok) {
+        old                        = s_data[piece % ZOTA_SLOTS];
+        s_data[piece % ZOTA_SLOTS] = data;
+        s_used_us                  = esp_timer_get_time();
+        zota_ring_commit(&s_ring, piece, len);
     }
     portEXIT_CRITICAL(&s_mux);
-    if (!ok) {
-        xSemaphoreGive(s_flash_mtx);
-        return false;
-    }
-
-    const uint32_t flash_off = (uint32_t)slot * ZOTA_SECTOR_SIZE;
-    esp_err_t      err       = esp_partition_erase_range(s_part, flash_off, ZOTA_SECTOR_SIZE);
-    if (err == ESP_OK) {
-        err = esp_partition_write(s_part, flash_off, data, len);
-    }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "zb_ota flash write slot %u (sector %" PRIu32 ") failed: %s",
-                 slot, sector_idx, esp_err_to_name(err));
-        xSemaphoreGive(s_flash_mtx);
-        return false;
-    }
-
-    bool committed = false;
-    portENTER_CRITICAL(&s_mux);
-    if (s_gen == gen) {
-        zota_ring_commit(&s_ring, sector_idx, len);
-        committed = true;
-    }
-    portEXIT_CRITICAL(&s_mux);
-    xSemaphoreGive(s_flash_mtx);
-
-    if (committed) {
+    free(old);
+    if (ok) {
         notify_data_ready();
     }
-    return committed;
+    return ok;
 }
+
+/* Copies [off, off + len) out, if all of it is there. */
+static bool buf_read_locked(uint32_t off, uint8_t *out, uint32_t len)
+{
+    s_used_us = esp_timer_get_time();
+    if (!zota_ring_has(&s_ring, off, len)) {
+        return false;
+    }
+    while (len > 0) {
+        const uint32_t at   = off % ZOTA_PIECE_SIZE;
+        const uint32_t take = len < ZOTA_PIECE_SIZE - at ? len : ZOTA_PIECE_SIZE - at;
+        memcpy(out, s_data[off / ZOTA_PIECE_SIZE % ZOTA_SLOTS] + at, take);
+        out += take;
+        off += take;
+        len -= take;
+    }
+    return true;
+}
+
+/* The device reads at `off`: takes out the piece it is done with, the one in
+ * front of those kept for a block it asks for again. For the caller to free. */
+static uint8_t *buf_pass_locked(uint32_t off)
+{
+    const uint32_t cur = off / ZOTA_PIECE_SIZE;
+    if (cur <= ZOTA_KEEP_BEHIND) {
+        return NULL;
+    }
+    const uint32_t gone = cur - ZOTA_KEEP_BEHIND - 1u;
+    zota_slot_t   *sl   = &s_ring.slots[gone % ZOTA_SLOTS];
+    if (!sl->valid || sl->piece != gone) {
+        return NULL;
+    }
+    uint8_t *old              = s_data[gone % ZOTA_SLOTS];
+    s_data[gone % ZOTA_SLOTS] = NULL;
+    sl->valid                 = false;
+    return old;
+}
+
+/* Gives the memory back once nobody reads the ring. Not under a fetch, which is
+ * filling it. */
+static void buf_release(void)
+{
+    uint8_t      *old[ZOTA_SLOTS] = { 0 };
+    const int64_t now             = esp_timer_get_time();
+    portENTER_CRITICAL(&s_mux);
+    if (!s_fetch_running && buf_held_locked() > 0 &&
+        (s_xfer.phase == XFER_DONE || now - s_used_us >= STALL_US)) {
+        buf_take_locked(old);
+    }
+    portEXIT_CRITICAL(&s_mux);
+    buf_free(old);
+}
+
+/* The one place that lets a fetch task start: true when the caller is to create
+ * it. Checked together with s_hold, so a pairing cannot begin in between. */
+static bool fetch_may_start(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    const bool go = !s_fetch_running && !s_hold;
+    if (go) {
+        s_fetch_running = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return go;
+}
+
+bool zb_ota_hold(void)
+{
+    uint8_t      *old[ZOTA_SLOTS] = { 0 };
+    const int64_t now             = esp_timer_get_time();
+    portENTER_CRITICAL(&s_mux);
+    const bool ok = !s_probing && !s_fetch_running && !xfer_busy_locked(now);
+    if (ok) {
+        s_hold = true;
+        buf_take_locked(old);
+    }
+    portEXIT_CRITICAL(&s_mux);
+    buf_free(old);
+    return ok;
+}
+
+void zb_ota_unhold(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_hold = false;
+    portEXIT_CRITICAL(&s_mux);
+}
+/* >>> end host-test region: zota-buf <<< */
 
 /* ----------------------------------------------------- HTTP Range fetcher */
 
@@ -624,6 +706,25 @@ static int read_chunk(esp_http_client_handle_t client, uint32_t gen, uint8_t *bu
     return (int)got;
 }
 
+/* Waits until the heap has room for a TLS handshake. Returns why not, or NULL. */
+static const char *fetch_memory(uint32_t gen)
+{
+    for (int waited = 0;; waited += 500) {
+        const size_t have = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        if (have >= FETCH_MIN_HEAP) {
+            return NULL;
+        }
+        if (waited >= FETCH_HEAP_WAIT_MS) {
+            ESP_LOGW(TAG, "Low heap (%u B): no firmware download now", (unsigned)have);
+            return "not enough memory for the download";
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
+        if (!gen_matches(gen)) {
+            return "cancelled";
+        }
+    }
+}
+
 static const char *check_expected(const zbc_ota_hdr_t *hdr, uint32_t remote_total, const zb_ota_expect_t *e)
 {
     if (!e) {
@@ -644,14 +745,13 @@ static const char *check_expected(const zbc_ota_hdr_t *hdr, uint32_t remote_tota
     return NULL;
 }
 
-/* Initial URL probe + prefetch of the opening sectors. Returns NULL on success,
+/* Initial URL probe + prefetch of the start of the image. Returns NULL on success,
  * or a human-readable error message. */
 static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
 {
     /* Only one zb_ota_fetch task runs at a time; keep URL copy off the TLS stack. */
     static char     url[URL_MAX_LEN];
     zb_ota_expect_t expect;
-    uint8_t         slots;
     portENTER_CRITICAL(&s_mux);
     if (s_gen != gen) {
         portEXIT_CRITICAL(&s_mux);
@@ -659,16 +759,12 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     }
     memcpy(url, s_url, sizeof(url));
     expect = s_expect;
-    slots  = s_ring_slots;
     portEXIT_CRITICAL(&s_mux);
 
-    /* Probe up to 6 sectors (24 KiB) or (slots - 1) sectors, leaving room to
-     * skip up to a 4 KiB vendor wrapper and still commit multiple logical sectors. */
-    uint32_t probe_secs = slots > 2 ? (uint32_t)(slots - 1u) : (uint32_t)slots;
-    if (probe_secs > 6u) {
-        probe_secs = 6u;
+    const char *no = fetch_memory(gen);
+    if (no) {
+        return no;
     }
-    const uint32_t probe_bytes = probe_secs * ZOTA_SECTOR_SIZE;
 
     http_hdr_ctx_t           hctx   = { 0 };
     esp_http_client_handle_t client = make_http_client(url, &hctx);
@@ -678,14 +774,14 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
 
     int     status = 0;
     int64_t clen   = 0;
-    esp_err_t err = open_range_request(client, 0, probe_bytes - 1u, &hctx, &status, &clen);
+    /* One ring full, of which a vendor wrapper can be up to 4 KiB. */
+    esp_err_t err = open_range_request(client, 0, ZOTA_RING_BYTES - 1u, &hctx, &status, &clen);
     if (err != ESP_OK) {
         esp_http_client_cleanup(client);
         snprintf(err_buf, err_cap, "could not reach firmware server (%s)", esp_err_to_name(err));
         return err_buf;
     }
 
-    bool     full_200     = false;
     uint32_t remote_total = 0;
     uint32_t body_len     = 0;
     if (status == 206) {
@@ -697,14 +793,9 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
         remote_total = hctx.cr_total;
         body_len     = hctx.cr_end - hctx.cr_start + 1u;
     } else if (status == 200) {
-        if (clen <= 0 || (uint64_t)clen > (uint64_t)slots * ZOTA_SECTOR_SIZE) {
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
-            return "the server does not support HTTP Range requests";
-        }
-        full_200     = true;
-        remote_total = (uint32_t)clen;
-        body_len     = (uint32_t)clen;
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return "the server does not support HTTP Range requests";
     } else {
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
@@ -716,10 +807,7 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     const size_t head_cap  = ZBC_OTA_WRAPPER_MAX + ZBC_OTA_HDR_MAX;
     const size_t head_want = body_len < head_cap ? body_len : head_cap;
     uint8_t     *head_buf  = malloc(head_cap);
-    uint8_t     *sec_buf   = malloc(ZOTA_SECTOR_SIZE);
-    if (!head_buf || !sec_buf) {
-        free(head_buf);
-        free(sec_buf);
+    if (!head_buf) {
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return "out of memory buffering firmware header";
@@ -728,7 +816,6 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     const int head_got = read_chunk(client, gen, head_buf, head_want);
     if (head_got < 0 || (size_t)head_got < ZBC_OTA_HDR_MIN) {
         free(head_buf);
-        free(sec_buf);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return head_got == -2 ? "cancelled" : "connection dropped while reading firmware header";
@@ -742,18 +829,16 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     }
     if (why) {
         free(head_buf);
-        free(sec_buf);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return why;
     }
 
-    /* Initialise the ring with the verified header before committing sectors. */
+    /* Initialise the ring with the verified header before committing pieces. */
     portENTER_CRITICAL(&s_mux);
     if (s_gen != gen) {
         portEXIT_CRITICAL(&s_mux);
         free(head_buf);
-        free(sec_buf);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return "cancelled";
@@ -761,83 +846,47 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     strlcpy(s_etag, hctx.etag, sizeof(s_etag));
     s_base_offset  = base_offset;
     s_remote_total = remote_total;
-    s_complete_200 = full_200;
     s_hdr          = hdr;
-    zota_ring_reset(&s_ring, hdr.total, slots);
+    zota_ring_reset(&s_ring, hdr.total);
     portEXIT_CRITICAL(&s_mux);
 
-    /* Feed logical bytes [base_offset .. head_got) and then the rest of the
-     * probe body into 4 KiB aligned logical sectors in `zb_ota`. */
-    uint32_t raw_consumed = (uint32_t)head_got;
-    uint32_t log_sec      = 0;
-    uint16_t sec_fill     = 0;
-    uint32_t log_total    = 0;
-    bool     io_ok        = true;
-
-    const size_t first_avail = (size_t)head_got > base_offset ? (size_t)head_got - base_offset : 0;
-    size_t       pos         = 0;
-    while (io_ok && pos < first_avail && log_total < hdr.total) {
-        const uint16_t exp  = zota_ring_expected_len(hdr.total, log_sec);
-        size_t         take = (size_t)(exp - sec_fill);
-        if (take > first_avail - pos) {
-            take = first_avail - pos;
+    /* The image starts at base_offset, so its first pieces are in head_buf. */
+    const char *fail   = NULL;
+    uint32_t    pos    = base_offset;
+    uint32_t    pieces = 0;
+    while (!fail) {
+        const uint16_t len = zota_ring_expected_len(hdr.total, pieces);
+        if (len == 0 || pos + len > body_len) {
+            break;
         }
-        if (take > hdr.total - log_total) {
-            take = hdr.total - log_total;
+        uint8_t       *pc   = malloc(len);
+        const uint32_t left = pos < (uint32_t)head_got ? (uint32_t)head_got - pos : 0;
+        const uint32_t have = left < len ? left : len;
+        if (!pc) {
+            fail = "out of memory buffering firmware";
+            break;
         }
-        memcpy(sec_buf + sec_fill, head_buf + base_offset + pos, take);
-        sec_fill  += (uint16_t)take;
-        pos       += take;
-        log_total += (uint32_t)take;
-        if (sec_fill == exp) {
-            io_ok    = commit_sector(gen, log_sec, sec_buf, sec_fill);
-            log_sec++;
-            sec_fill = 0;
+        memcpy(pc, head_buf + pos, have);
+        if (have < len && read_chunk(client, gen, pc + have, len - have) != (int)(len - have)) {
+            fail = "connection dropped while reading the start of the image";
+        } else if (!commit_piece(gen, pieces, pc, len)) {
+            fail = "cancelled";
+        } else {
+            pc   = NULL;
+            pos += len;
+            pieces++;
         }
+        free(pc);
     }
     free(head_buf);
-    head_buf = NULL;
-
-    /* Keep reading remaining probe bytes up to body_len and hdr.total. */
-    while (io_ok && raw_consumed < body_len && log_total < hdr.total) {
-        const uint16_t exp       = zota_ring_expected_len(hdr.total, log_sec);
-        uint32_t       want_now  = (uint32_t)(exp - sec_fill);
-        const uint32_t rem_body  = body_len - raw_consumed;
-        const uint32_t rem_image = hdr.total - log_total;
-        if (want_now > rem_body) {
-            want_now = rem_body;
-        }
-        if (want_now > rem_image) {
-            want_now = rem_image;
-        }
-        /* Don't fetch a trailing partial sector unless it reaches EOF. */
-        if (sec_fill + want_now < exp) {
-            break;
-        }
-        const int r = read_chunk(client, gen, sec_buf + sec_fill, want_now);
-        if (r < (int)want_now) {
-            io_ok = false;
-            break;
-        }
-        raw_consumed += (uint32_t)r;
-        sec_fill     += (uint16_t)r;
-        log_total    += (uint32_t)r;
-        if (sec_fill == exp) {
-            io_ok    = commit_sector(gen, log_sec, sec_buf, sec_fill);
-            log_sec++;
-            sec_fill = 0;
-        }
-    }
-
-    free(sec_buf);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
 
-    if (!io_ok) {
-        return gen_matches(gen) ? "connection dropped while caching opening sectors" : "cancelled";
+    if (fail) {
+        return fail;
     }
-    if (log_sec == 0) {
-        return "initial download did not yield a complete sector";
+    if (pieces == 0) {
+        return "the first download was too short";
     }
 
     bool        should_notify = false;
@@ -854,8 +903,8 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     portEXIT_CRITICAL(&s_mux);
 
     ESP_LOGI(TAG, "Streaming Zigbee image: manufacturer 0x%04x, type 0x%04x, version 0x%08" PRIx32 ", %" PRIu32
-                  " bytes (wrapper %" PRIu32 " B, cached %" PRIu32 " sectors), '%s'",
-             hdr.manuf_code, hdr.image_type, hdr.file_version, hdr.total, base_offset, log_sec, hdr.hdr_string);
+                  " bytes (wrapper %" PRIu32 " B, %" PRIu32 " KB buffered), '%s'",
+             hdr.manuf_code, hdr.image_type, hdr.file_version, hdr.total, base_offset, pieces, hdr.hdr_string);
     zbc_state_bump();
     if (should_notify && ready_cb) {
         ready_cb();
@@ -863,8 +912,8 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     return NULL;
 }
 
-/* Fetches logical sectors [start_sec, end_sec) via a single HTTP Range GET. */
-static const char *fetch_range_sectors(uint32_t gen, uint32_t start_sec, uint32_t end_sec,
+/* Fetches pieces [start_pc, end_pc) via a single HTTP Range GET. */
+static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
                                        char *err_buf, size_t err_cap)
 {
     static char url[URL_MAX_LEN];
@@ -882,8 +931,13 @@ static const char *fetch_range_sectors(uint32_t gen, uint32_t start_sec, uint32_
     remote_total = s_remote_total;
     portEXIT_CRITICAL(&s_mux);
 
-    const uint32_t log_start = start_sec * ZOTA_SECTOR_SIZE;
-    uint32_t       log_end   = end_sec * ZOTA_SECTOR_SIZE;
+    const char *no = fetch_memory(gen);
+    if (no) {
+        return no;
+    }
+
+    const uint32_t log_start = start_pc * ZOTA_PIECE_SIZE;
+    uint32_t       log_end   = end_pc * ZOTA_PIECE_SIZE;
     if (log_end > total_size) {
         log_end = total_size;
     }
@@ -893,15 +947,9 @@ static const char *fetch_range_sectors(uint32_t gen, uint32_t start_sec, uint32_
     const uint32_t http_start = base_offset + log_start;
     const uint32_t http_end   = base_offset + log_end - 1u;
 
-    uint8_t *sec_buf = malloc(ZOTA_SECTOR_SIZE);
-    if (!sec_buf) {
-        return "out of memory buffering firmware sector";
-    }
-
     http_hdr_ctx_t           hctx   = { 0 };
     esp_http_client_handle_t client = make_http_client(url, &hctx);
     if (!client) {
-        free(sec_buf);
         return "out of memory starting HTTP client";
     }
 
@@ -909,44 +957,46 @@ static const char *fetch_range_sectors(uint32_t gen, uint32_t start_sec, uint32_
     int64_t   clen   = 0;
     esp_err_t err    = open_range_request(client, http_start, http_end, &hctx, &status, &clen);
     if (err != ESP_OK) {
-        free(sec_buf);
         esp_http_client_cleanup(client);
         snprintf(err_buf, err_cap, "HTTP Range request failed (%s)", esp_err_to_name(err));
         return err_buf;
     }
     if (status != 206 || !hctx.has_cr || hctx.cr_start != http_start || hctx.cr_end != http_end ||
         (remote_total != 0 && hctx.cr_total != remote_total)) {
-        free(sec_buf);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         snprintf(err_buf, err_cap, "unexpected HTTP %d / Content-Range for offset %" PRIu32, status, log_start);
         return err_buf;
     }
     if (want_etag[0] && hctx.etag[0] && strcmp(want_etag, hctx.etag) != 0) {
-        free(sec_buf);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return "remote firmware file changed during transfer (ETag mismatch)";
     }
 
     const char *fail_why = NULL;
-    for (uint32_t sec = start_sec; sec < end_sec; sec++) {
-        const uint16_t exp = zota_ring_expected_len(total_size, sec);
+    for (uint32_t pc = start_pc; pc < end_pc; pc++) {
+        const uint16_t exp = zota_ring_expected_len(total_size, pc);
         if (exp == 0) {
             break;
         }
-        const int r = read_chunk(client, gen, sec_buf, exp);
-        if (r != (int)exp) {
-            fail_why = r == -2 ? "cancelled" : "connection dropped during Range fetch";
+        uint8_t *data = malloc(exp);
+        if (!data) {
+            fail_why = "out of memory buffering firmware";
             break;
         }
-        if (!commit_sector(gen, sec, sec_buf, exp)) {
-            fail_why = gen_matches(gen) ? "flash write failed" : "cancelled";
+        const int r = read_chunk(client, gen, data, exp);
+        if (r != (int)exp) {
+            fail_why = r == -2 ? "cancelled" : "connection dropped during Range fetch";
+        } else if (!commit_piece(gen, pc, data, exp)) {
+            fail_why = "cancelled";
+        }
+        if (fail_why) {
+            free(data);
             break;
         }
     }
 
-    free(sec_buf);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
 
@@ -979,8 +1029,10 @@ static void fetch_task(void *arg)
             const char *why = probe_url(gen, err_buf, sizeof(err_buf));
             if (why && gen_matches(gen)) {
                 ESP_LOGE(TAG, "Zigbee OTA URL probe failed: %s", why);
+                uint8_t *old[ZOTA_SLOTS] = { 0 };
                 portENTER_CRITICAL(&s_mux);
                 if (s_gen == gen) {
+                    buf_take_locked(old);
                     s_probing = false;
                     s_have    = false;
                     s_src     = SRC_NONE;
@@ -988,6 +1040,7 @@ static void fetch_task(void *arg)
                     strlcpy(s_error, why, sizeof(s_error));
                 }
                 portEXIT_CRITICAL(&s_mux);
+                buf_free(old);
                 zbc_state_bump();
                 goto check_next;
             }
@@ -999,7 +1052,7 @@ static void fetch_task(void *arg)
             uint32_t s0 = 0, s1 = 0;
             bool     have_work = false;
             portENTER_CRITICAL(&s_mux);
-            if (s_gen == gen && s_have && s_src == SRC_URL && !s_complete_200 && s_refill_pending) {
+            if (s_gen == gen && s_have && s_src == SRC_URL && s_refill_pending) {
                 const uint32_t cursor = s_refill_cursor;
                 const bool     force  = s_refill_force;
                 s_refill_pending      = false;
@@ -1010,15 +1063,7 @@ static void fetch_task(void *arg)
             if (!have_work) {
                 break;
             }
-            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < FETCH_MIN_HEAP) {
-                ESP_LOGW(TAG, "Low heap (%u B), delaying OTA Range fetch",
-                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                if (!gen_matches(gen)) {
-                    break;
-                }
-            }
-            const char *why = fetch_range_sectors(gen, s0, s1, err_buf, sizeof(err_buf));
+            const char *why = fetch_range(gen, s0, s1, err_buf, sizeof(err_buf));
             if (!why) {
                 retries = 0;
                 continue;
@@ -1053,8 +1098,7 @@ static void fetch_task(void *arg)
          * arrived while we were finishing up, so no wakeup can be missed. */
         bool keep_going = false;
         portENTER_CRITICAL(&s_mux);
-        if (s_src == SRC_URL &&
-            (s_probing || (s_have && !s_complete_200 && s_refill_pending))) {
+        if (s_src == SRC_URL && (s_probing || (s_have && s_refill_pending))) {
             gen        = s_gen;
             keep_going = true;
         } else {
@@ -1068,21 +1112,9 @@ static void fetch_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static bool spawn_fetch_locked(uint32_t gen)
-{
-    if (s_fetch_running) {
-        return true;
-    }
-    s_fetch_running = true;
-    return false; /* caller creates task outside spinlock */
-}
-
 static bool start_fetch_task(uint32_t gen)
 {
-    portENTER_CRITICAL(&s_mux);
-    const bool already = spawn_fetch_locked(gen);
-    portEXIT_CRITICAL(&s_mux);
-    if (already) {
+    if (!fetch_may_start()) {
         return true;
     }
     if (xTaskCreate(fetch_task, "zb_ota_fetch", FETCH_STACK_SIZE, (void *)(uintptr_t)gen,
@@ -1096,13 +1128,17 @@ static bool start_fetch_task(uint32_t gen)
     return true;
 }
 
+/* Has the ring refilled from `cursor_offset` on, if it is due. Not while a
+ * pairing has the heap: the device asks again every few seconds. */
 static void kick_refill(uint32_t cursor_offset, bool force)
 {
     uint32_t   gen   = 0;
     bool       spawn = false;
     bool       bump  = false;
     portENTER_CRITICAL(&s_mux);
-    if (s_have && s_src == SRC_URL && !s_complete_200) {
+    if (s_hold) {
+        /* Nothing now. */
+    } else if (s_have && s_src == SRC_URL) {
         uint32_t s0, s1;
         if (zota_ring_plan(&s_ring, cursor_offset, force, &s0, &s1)) {
             s_refill_pending = true;
@@ -1132,16 +1168,6 @@ void zb_ota_set_callbacks(zb_ota_cb_t on_data_ready, zb_ota_cb_t on_url_ready)
     s_on_url_ready  = on_url_ready;
 }
 
-bool zb_ota_has_partition(void)
-{
-    return s_part != NULL && s_ring_slots >= 2;
-}
-
-uint32_t zb_ota_partition_size(void)
-{
-    return s_part ? (uint32_t)s_part->size : 0;
-}
-
 bool zb_ota_has_image(void)
 {
     portENTER_CRITICAL(&s_mux);
@@ -1150,32 +1176,26 @@ bool zb_ota_has_image(void)
     return ok;
 }
 
+static void idle_timer_cb(void *arg)
+{
+    (void)arg;
+    buf_release();
+}
+
 esp_err_t zb_ota_init(void)
 {
-    if (!s_flash_mtx) {
-        s_flash_mtx = xSemaphoreCreateMutex();
-    }
-    s_part = esp_partition_find_first(PART_TYPE, PART_SUBTYPE, PART_LABEL);
-    if (!s_part) {
-        ESP_LOGW(TAG, "No '%s' partition: the flash is on the older layout, so Zigbee devices cannot be updated",
-                 PART_LABEL);
-        return ESP_OK;
-    }
-    uint32_t secs = (uint32_t)(s_part->size / ZOTA_SECTOR_SIZE);
-    if (secs > ZOTA_RING_MAX_SECTORS) {
-        secs = ZOTA_RING_MAX_SECTORS;
-    }
-    s_ring_slots = (uint8_t)secs;
-    if (s_ring_slots < 2) {
-        ESP_LOGE(TAG, "Partition '%s' is too small (%u B) for a ring buffer", PART_LABEL, (unsigned)s_part->size);
-        return ESP_OK;
-    }
-    ESP_LOGI(TAG, "Zigbee OTA flash ring buffer: %u KB (%u sectors, partition %u KB)",
-             (unsigned)(s_ring_slots * 4u), (unsigned)s_ring_slots, (unsigned)(s_part->size / 1024u));
-    return ESP_OK;
+    const esp_timer_create_args_t args = {
+        .callback              = idle_timer_cb,
+        .name                  = "zb_ota_idle",
+        .skip_unhandled_events = true,
+    };
+    esp_err_t err = esp_timer_create(&args, &s_idle_timer);
+    return err == ESP_OK ? esp_timer_start_periodic(s_idle_timer, IDLE_CHECK_US) : err;
 }
 
 /* ---------------------------------------------------------- session start */
+
+#define PAIRING_NOW "a Matter device is being paired right now; try again when that is done"
 
 static bool url_is_valid(const char *url)
 {
@@ -1200,18 +1220,18 @@ static bool url_is_valid(const char *url)
 
 const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_expect_t *expect)
 {
-    if (!zb_ota_has_partition()) {
-        return "this flash has no zb_ota partition yet - see Settings";
-    }
     if (!url_is_valid(url)) {
         return "url must be a valid http:// or https:// address";
     }
     const int64_t now = esp_timer_get_time();
     uint32_t      gen = 0;
     const char   *no  = NULL;
+    uint8_t      *old[ZOTA_SLOTS] = { 0 };
 
     portENTER_CRITICAL(&s_mux);
-    if (s_probing) {
+    if (s_hold) {
+        no = PAIRING_NOW;
+    } else if (s_probing) {
         no = "another firmware URL is being fetched right now";
     } else if (xfer_busy_locked(now)) {
         no = "a device is downloading firmware right now";
@@ -1220,7 +1240,6 @@ const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_
         gen              = s_gen;
         s_have           = false;
         s_probing        = true;
-        s_complete_200   = false;
         s_src            = SRC_URL;
         s_base_offset    = 0;
         s_remote_total   = 0;
@@ -1228,9 +1247,6 @@ const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_
         s_error[0]       = '\0';
         s_refill_pending = false;
         s_refill_force   = false;
-        s_need           = false;
-        s_need_offset    = 0;
-        s_need_len       = 0;
         s_fetches        = 0;
         s_fetch_errors   = 0;
         s_wait_responses = 0;
@@ -1240,7 +1256,8 @@ const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_
         } else {
             memset(&s_expect, 0, sizeof(s_expect));
         }
-        zota_ring_reset(&s_ring, 0, s_ring_slots);
+        buf_take_locked(old);
+        zota_ring_reset(&s_ring, 0);
         s_has_target = ieee != NULL;
         if (ieee) {
             memcpy(s_target, ieee, ZBC_IEEE_LEN);
@@ -1248,30 +1265,21 @@ const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_
         s_xfer.phase = XFER_NONE;
     }
     portEXIT_CRITICAL(&s_mux);
+    buf_free(old);
 
     if (no) {
         return no;
     }
     zbc_state_bump();
     if (!start_fetch_task(gen)) {
-        portENTER_CRITICAL(&s_mux);
-        if (s_gen == gen) {
-            s_probing = false;
-            s_src     = SRC_NONE;
-            strlcpy(s_error, "not enough memory to start the download task", sizeof(s_error));
-        }
-        portEXIT_CRITICAL(&s_mux);
-        zbc_state_bump();
-        return "not enough memory to start the download task";
+        zb_ota_forget();
+        return "not enough memory to start the download";
     }
     return NULL;
 }
 
 const char *zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const uint8_t *ieee, zbc_ota_hdr_t *hdr_out)
 {
-    if (!zb_ota_has_partition()) {
-        return "this flash has no zb_ota partition yet - see Settings";
-    }
     zbc_ota_hdr_t hdr;
     const char   *why = zbc_ota_header_check(hdr_bytes, hdr_len, 0, &hdr);
     if (why) {
@@ -1279,9 +1287,12 @@ const char *zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const ui
     }
     const int64_t now = esp_timer_get_time();
     const char   *no  = NULL;
+    uint8_t      *old[ZOTA_SLOTS] = { 0 };
 
     portENTER_CRITICAL(&s_mux);
-    if (s_probing) {
+    if (s_hold) {
+        no = PAIRING_NOW;
+    } else if (s_probing) {
         no = "a firmware URL is being fetched right now";
     } else if (xfer_busy_locked(now)) {
         no = "a device is downloading firmware right now";
@@ -1289,7 +1300,6 @@ const char *zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const ui
         s_gen++;
         s_have           = true;
         s_probing        = false;
-        s_complete_200   = false;
         s_src            = SRC_PUSH;
         s_hdr            = hdr;
         s_url[0]         = '\0';
@@ -1302,7 +1312,8 @@ const char *zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const ui
         s_fetches        = 0;
         s_fetch_errors   = 0;
         s_wait_responses = 0;
-        zota_ring_reset(&s_ring, hdr.total, s_ring_slots);
+        buf_take_locked(old);
+        zota_ring_reset(&s_ring, hdr.total);
         update_push_need_locked(0, true);
         s_has_target = ieee != NULL;
         if (ieee) {
@@ -1311,6 +1322,7 @@ const char *zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const ui
         s_xfer.phase = XFER_NONE;
     }
     portEXIT_CRITICAL(&s_mux);
+    buf_free(old);
 
     if (no) {
         return no;
@@ -1350,13 +1362,12 @@ static esp_err_t reply_err(httpd_req_t *req, const char *status, const char *why
 esp_err_t zb_ota_handle_chunk(httpd_req_t *req, uint32_t offset)
 {
     uint32_t gen = 0, total = 0;
-    uint8_t  slots = 0;
-    bool     ok    = false;
+    bool     ok  = false;
     portENTER_CRITICAL(&s_mux);
+    const bool held = s_hold;
     if (s_have && s_src == SRC_PUSH) {
         gen   = s_gen;
         total = s_hdr.total;
-        slots = s_ring.num_slots;
         ok    = true;
     }
     portEXIT_CRITICAL(&s_mux);
@@ -1364,33 +1375,34 @@ esp_err_t zb_ota_handle_chunk(httpd_req_t *req, uint32_t offset)
     if (!ok) {
         return reply_err(req, "409 Conflict", "no local file stream is active");
     }
-    if (offset % ZOTA_SECTOR_SIZE != 0 || offset >= total) {
-        return reply_err(req, "400 Bad Request", "chunk offset must be 4096-byte aligned within the image");
+    if (held) {
+        return reply_err(req, "409 Conflict", PAIRING_NOW);
+    }
+    if (offset % ZOTA_PIECE_SIZE != 0 || offset >= total) {
+        return reply_err(req, "400 Bad Request", "chunk offset must be 1024-byte aligned within the image");
     }
     const size_t body_len = req->content_len;
-    const size_t max_len  = (size_t)slots * ZOTA_SECTOR_SIZE;
-    if (body_len == 0 || body_len > max_len || body_len > total - offset) {
+    if (body_len == 0 || body_len > ZOTA_RING_BYTES || body_len > total - offset) {
         return reply_err(req, "400 Bad Request", "invalid chunk length");
     }
-    if ((offset + body_len < total) && (body_len % ZOTA_SECTOR_SIZE != 0)) {
-        return reply_err(req, "400 Bad Request", "non-final chunk length must be a multiple of 4096 bytes");
+    if ((offset + body_len < total) && (body_len % ZOTA_PIECE_SIZE != 0)) {
+        return reply_err(req, "400 Bad Request", "non-final chunk length must be a multiple of 1024 bytes");
     }
 
-    uint8_t *sec_buf = malloc(ZOTA_SECTOR_SIZE);
-    if (!sec_buf) {
-        return reply_err(req, "500 Internal Server Error", "out of memory");
-    }
-
-    uint32_t      sec      = offset / ZOTA_SECTOR_SIZE;
+    uint32_t      piece    = offset / ZOTA_PIECE_SIZE;
     size_t        rem      = body_len;
     const char   *fail     = NULL;
     int           timeouts = 0;
     const int64_t deadline = esp_timer_get_time() + 30 * 1000000LL;
     while (rem > 0) {
-        const size_t want = rem >= ZOTA_SECTOR_SIZE ? ZOTA_SECTOR_SIZE : rem;
+        const size_t want = rem >= ZOTA_PIECE_SIZE ? ZOTA_PIECE_SIZE : rem;
         size_t       got  = 0;
+        uint8_t     *data = malloc(want);
+        if (!data) {
+            return reply_err(req, "500 Internal Server Error", "out of memory");
+        }
         while (got < want) {
-            int r = httpd_req_recv(req, (char *)(sec_buf + got), want - got);
+            int r = httpd_req_recv(req, (char *)(data + got), want - got);
             if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3 && esp_timer_get_time() < deadline) {
                 continue;
             }
@@ -1405,17 +1417,16 @@ esp_err_t zb_ota_handle_chunk(httpd_req_t *req, uint32_t offset)
             }
             got += (size_t)r;
         }
+        if (!fail && !commit_piece(gen, piece, data, (uint16_t)want)) {
+            fail = "stream cancelled";
+        }
         if (fail) {
+            free(data);
             break;
         }
-        if (!commit_sector(gen, sec, sec_buf, (uint16_t)want)) {
-            fail = gen_matches(gen) ? "flash write failed" : "stream cancelled";
-            break;
-        }
-        sec++;
+        piece++;
         rem -= want;
     }
-    free(sec_buf);
 
     if (fail) {
         return reply_err(req, "400 Bad Request", fail);
@@ -1434,11 +1445,12 @@ esp_err_t zb_ota_handle_chunk(httpd_req_t *req, uint32_t offset)
 
 void zb_ota_forget(void)
 {
+    uint8_t *old[ZOTA_SLOTS] = { 0 };
     portENTER_CRITICAL(&s_mux);
+    buf_take_locked(old);
     s_gen++;
     s_have           = false;
     s_probing        = false;
-    s_complete_200   = false;
     s_src            = SRC_NONE;
     s_url[0]         = '\0';
     s_etag[0]        = '\0';
@@ -1446,12 +1458,10 @@ void zb_ota_forget(void)
     s_has_target     = false;
     s_refill_pending = false;
     s_refill_force   = false;
-    s_need           = false;
-    s_need_offset    = 0;
-    s_need_len       = 0;
-    zota_ring_reset(&s_ring, 0, s_ring_slots);
+    zota_ring_reset(&s_ring, 0);
     s_xfer.phase = XFER_NONE;
     portEXIT_CRITICAL(&s_mux);
+    buf_free(old);
     ESP_LOGI(TAG, "Zigbee device firmware stream cleared");
     zbc_state_bump();
     if (s_on_data_ready) {
@@ -1765,7 +1775,7 @@ bool zb_ota_admit(uint16_t short_addr, uint8_t ep, const zbc_ota_qni_t *q, zbc_o
     ESP_LOGW(TAG, "0x%04x starts downloading version 0x%08" PRIx32 " over 0x%08" PRIx32 " (%" PRIu32 " bytes)",
              short_addr, hdr.file_version, q->file_version, hdr.total);
     zbc_state_bump();
-    /* Ensure sector 0 is buffered (in case a sleepy device restarted later). */
+    /* Have the start there: the ring may have been given back since the probe. */
     kick_refill(0, false);
     return true;
 }
@@ -1773,18 +1783,16 @@ bool zb_ota_admit(uint16_t short_addr, uint8_t ep, const zbc_ota_qni_t *q, zbc_o
 zb_ota_blk_res_t zb_ota_read_block(uint16_t short_addr, const zbc_ota_ibr_t *req,
                                    uint8_t *buf, uint8_t *len_out, zbc_ota_hdr_t *hdr_out)
 {
-    if (!req || !buf || !len_out || !hdr_out || !s_part || !s_flash_mtx) {
+    if (!req || !buf || !len_out || !hdr_out) {
         return ZB_OTA_BLK_ABORT;
     }
 
-    xSemaphoreTake(s_flash_mtx, portMAX_DELAY);
-
-    zb_ota_blk_res_t res      = ZB_OTA_BLK_ABORT;
-    uint8_t          want     = 0;
-    uint8_t          num_slot = 0;
-    uint8_t          pct      = 0;
-    zbc_ota_hdr_t    hdr      = { 0 };
-    uint32_t         off      = req->file_offset;
+    zb_ota_blk_res_t res  = ZB_OTA_BLK_ABORT;
+    uint8_t          want = 0;
+    uint8_t          pct  = 0;
+    zbc_ota_hdr_t    hdr  = { 0 };
+    uint8_t         *old  = NULL;
+    const uint32_t   off  = req->file_offset;
 
     portENTER_CRITICAL(&s_mux);
     const bool ours = s_have && !s_probing && s_has_target && s_xfer.phase == XFER_SENDING &&
@@ -1803,12 +1811,12 @@ zb_ota_blk_res_t zb_ota_read_block(uint16_t short_addr, const zbc_ota_ibr_t *req
         if (cap > rem) {
             cap = rem;
         }
-        want     = (uint8_t)cap;
-        hdr      = s_hdr;
-        num_slot = s_ring.num_slots;
+        want               = (uint8_t)cap;
+        hdr                = s_hdr;
         s_xfer.progress_us = esp_timer_get_time();
-        if (zota_ring_has(&s_ring, off, want)) {
+        if (buf_read_locked(off, buf, want)) {
             res           = ZB_OTA_BLK_OK;
+            old           = buf_pass_locked(off);
             s_xfer.offset = off;
             const uint32_t at      = off < s_xfer.size ? off : s_xfer.size;
             const uint32_t now_pct = s_xfer.size ? (uint32_t)((uint64_t)at * 100 / s_xfer.size) : 0;
@@ -1821,29 +1829,7 @@ zb_ota_blk_res_t zb_ota_read_block(uint16_t short_addr, const zbc_ota_ibr_t *req
         }
     }
     portEXIT_CRITICAL(&s_mux);
-
-    if (res == ZB_OTA_BLK_OK) {
-        /* Read 1 or 2 pieces across the 4 KiB sector boundary while holding s_flash_mtx. */
-        uint32_t done = 0;
-        while (done < want) {
-            const uint32_t cur_off = off + done;
-            const uint32_t sec     = cur_off / ZOTA_SECTOR_SIZE;
-            const uint32_t in_sec  = cur_off % ZOTA_SECTOR_SIZE;
-            uint32_t       take    = ZOTA_SECTOR_SIZE - in_sec;
-            if (take > want - done) {
-                take = want - done;
-            }
-            const uint32_t flash_off = (sec % num_slot) * ZOTA_SECTOR_SIZE + in_sec;
-            if (esp_partition_read(s_part, flash_off, buf + done, take) != ESP_OK) {
-                ESP_LOGE(TAG, "zb_ota flash read failed at 0x%" PRIx32, flash_off);
-                res = ZB_OTA_BLK_ABORT;
-                break;
-            }
-            done += take;
-        }
-    }
-
-    xSemaphoreGive(s_flash_mtx);
+    free(old);
 
     if (res == ZB_OTA_BLK_OK) {
         *len_out = want;
@@ -1913,6 +1899,7 @@ bool zb_ota_note_end(uint16_t short_addr, const zbc_ota_uer_t *req, uint32_t *fr
         } else {
             ESP_LOGW(TAG, "0x%04x ended the download with status 0x%02x", short_addr, req->status);
         }
+        buf_release();
         zbc_state_bump();
     }
     return ours || replay;
@@ -1933,9 +1920,6 @@ static void add_ieee(cJSON *obj, const char *name, bool known, const uint8_t iee
 
 static const char *state_name_locked(int64_t now)
 {
-    if (!zb_ota_has_partition()) {
-        return "no_partition";
-    }
     if (s_probing) {
         return "fetching";
     }
@@ -1973,7 +1957,7 @@ cJSON *zb_ota_status_json(void)
     const bool         need      = s_need;
     const uint32_t     need_off  = s_need_offset;
     const uint32_t     need_len  = s_need_len;
-    const uint32_t     ring_sz   = (uint32_t)s_ring_slots * ZOTA_SECTOR_SIZE;
+    const uint32_t     ring_sz   = buf_held_locked() * ZOTA_PIECE_SIZE;
     const uint32_t     cursor    = xfer.phase == XFER_SENDING ? xfer.offset : 0;
     const uint32_t     buffered  = have ? zota_ring_buffered_ahead(&s_ring, cursor) : 0;
     zota_wake_t        wake[ZOTA_WAKE_ROWS];
@@ -1985,12 +1969,10 @@ cJSON *zb_ota_status_json(void)
     const notify_cnf_t n_last        = s_notify_last;
     char               error[sizeof(s_error)];
     memcpy(error, s_error, sizeof(error));
-    const uint32_t room = s_part ? (uint32_t)s_part->size : 0;
     portEXIT_CRITICAL(&s_mux);
 
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "state", state);
-    cJSON_AddNumberToObject(o, "room", room);
     cJSON_AddNumberToObject(o, "ring", ring_sz);
     cJSON_AddNumberToObject(o, "buffered", buffered);
     if (src == SRC_URL) {

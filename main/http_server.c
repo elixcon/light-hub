@@ -13,6 +13,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "lwip/sockets.h"
@@ -412,15 +413,19 @@ static void stream_status(json_stream_t *js, bool heap_tables)
     json_stream_member(js, &first, "device_count", cJSON_CreateNumber(device_db_count()));
     stream_firmware_status(js, &first);
     cJSON *ota = ota_json();
-    /* "old" until the updater has rewritten the partition table with room for
-     * Zigbee device firmware - see partitions.csv. Boards still on the legacy
-     * 512 KiB `zb_ota` table work as-is and report `layout_reclaim_kb` > 0 so
-     * the UI can offer an optional updater run to reclaim 480 KiB for `app`. */
-    cJSON_AddStringToObject(ota, "layout", zb_ota_has_partition() ? "current" : "old");
-    const uint32_t zb_ota_sz = zb_ota_partition_size();
-    if (zb_ota_sz > ZB_OTA_TARGET_PART_SIZE) {
-        cJSON_AddNumberToObject(ota, "layout_reclaim_kb",
-                                (double)((zb_ota_sz - ZB_OTA_TARGET_PART_SIZE) / 1024u));
+    /* "old" while the flash still has the `zb_ota` partition of earlier
+     * versions behind `app`. Nothing uses it any more, and the updater gives its
+     * room to `app` - see docs/updates.md. */
+    static bool     looked;
+    static uint32_t unused_kb;
+    if (!looked) {
+        const esp_partition_t *p = esp_partition_find_first(0x40, 0x00, "zb_ota");
+        unused_kb                = p ? p->size / 1024u : 0;
+        looked                   = true;
+    }
+    cJSON_AddStringToObject(ota, "layout", unused_kb ? "old" : "current");
+    if (unused_kb) {
+        cJSON_AddNumberToObject(ota, "layout_reclaim_kb", unused_kb);
     }
     json_stream_member(js, &first, "ota", ota);
     json_stream_key(js, &first, "heap");
@@ -4212,6 +4217,11 @@ static esp_err_t matter_pair_post(httpd_req_t *req)
     if (err == MCTL_ERR_BRIDGE_BUSY) {
         return send_error(req, "409 Conflict", "a controller is adding this box right now - try again in a minute");
     }
+    if (err == MCTL_ERR_OTA_BUSY) {
+        return send_error(req, "409 Conflict",
+                          "a Zigbee device is getting new firmware right now - pair when it is done, "
+                          "or some seconds after cancelling it");
+    }
     if (err != ESP_OK) {
         return send_error(req, "500 Internal Server Error", esp_err_to_name(err));
     }
@@ -4262,7 +4272,7 @@ static esp_err_t matter_window_post(httpd_req_t *req)
  *                                         streams firmware directly via HTTP Range
  * /api/zigbee/ota/stream          POST    {"header_b64": "...", "ieee"?: "..."}
  *                                         starts a browser-pushed local file stream
- * /api/zigbee/ota/chunk?offset=N  POST    raw bytes pushed into the flash ring
+ * /api/zigbee/ota/chunk?offset=N  POST    raw bytes pushed into the ring
  * /api/zigbee/ota/image           DELETE  cancel the stream and forget the image
  * /api/zigbee/ota/notify          POST    {"ieee": "..."} names the device the
  *                                         image is for and asks it to ask; {}
@@ -4273,7 +4283,16 @@ static esp_err_t matter_window_post(httpd_req_t *req)
  *                                         what it runs; offers nothing, needs
  *                                         no image
  *
- * See zb_ota.h for the 32 KiB flash ring buffer design. */
+ * See zb_ota.h for the ring buffer design. */
+
+/* The status for a stream zb_ota refused to start. */
+static const char *ota_refusal_status(const char *why)
+{
+    return strstr(why, "right now")           ? "409 Conflict"
+           : strstr(why, "not enough memory") ? "500 Internal Server Error"
+                                              : "400 Bad Request";
+}
+
 static bool parse_ota_ieee_field(const cJSON *body, uint8_t ieee[ZBC_IEEE_LEN], bool *named,
                                  const char **status_out, const char **err_out)
 {
@@ -4363,8 +4382,7 @@ static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
         why = zb_ota_start_url(u->valuestring, named ? ieee : NULL, &expect);
         cJSON_Delete(body);
         if (why) {
-            const bool bad = strncmp(why, "url ", 4) == 0;
-            return send_error(req, bad ? "400 Bad Request" : "409 Conflict", why);
+            return send_error(req, ota_refusal_status(why), why);
         }
         return send_json(req, zb_ota_status_json(), "202 Accepted");
     }
@@ -4397,8 +4415,7 @@ static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
         }
         why = zb_ota_start_push(hdr_bytes, hdr_len, named ? ieee : NULL, NULL);
         if (why) {
-            const bool conflict = strstr(why, "partition") != NULL || strstr(why, "right now") != NULL;
-            return send_error(req, conflict ? "409 Conflict" : "400 Bad Request", why);
+            return send_error(req, ota_refusal_status(why), why);
         }
         return send_json(req, zb_ota_status_json(), "200 OK");
     }

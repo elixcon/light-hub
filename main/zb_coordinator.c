@@ -4134,7 +4134,7 @@ static void ota_clear_wait(void)
     }
 }
 
-/* Serves one ImageBlockRequest from the flash ring. When `from_timeout` is
+/* Serves one ImageBlockRequest from the ring. When `from_timeout` is
  * false, a ring miss holds the request for ZBC_OTA_WAIT_HOLD_US so a fast
  * Range fetch or browser chunk answers directly; on timeout (or still missing),
  * answers WAIT_FOR_DATA (request_time = 2 s, min_block_period = 0 so we do not

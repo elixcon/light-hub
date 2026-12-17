@@ -818,7 +818,7 @@ const char *ota_updater_version(void)
  * was built with, and one that finds any other at 0x8000 takes it for a foreign
  * firmware's: it starts nothing and takes no upload - a box that needs a cable.
  * So its embedded table must be the one on flash, or the one this coordinator
- * was built with (which it will write - see cv_relayout_check). An updater from
+ * was built with (which it will write - see cv_is_older_table). An updater from
  * an older build on a box that already has the newer table is refused here. */
 const char *ota_updater_problem(void)
 {
