@@ -155,6 +155,23 @@ const char *zbc_ota_find_header(const uint8_t *buf, size_t have, uint32_t remote
     return first_err ? first_err : "not a Zigbee OTA file (no 0x0BEEF11E header)";
 }
 
+const char *zbc_ota_check_expected(const zbc_ota_hdr_t *hdr, const zbc_ota_expect_t *e)
+{
+    if (e->has_manuf && hdr->manuf_code != e->manuf_code) {
+        return "the file is for another manufacturer than the index says";
+    }
+    if (e->has_type && hdr->image_type != e->image_type) {
+        return "the file is for another image type than the index says";
+    }
+    if (e->has_version && hdr->file_version != e->file_version) {
+        return "the file is another version than the index says";
+    }
+    if (e->has_file_size && hdr->total != e->file_size) {
+        return "the image size differs from what the index says";
+    }
+    return NULL;
+}
+
 static bool parse_u32_dec(const char **pp, uint32_t *out)
 {
     const char *p = *pp;

@@ -330,7 +330,7 @@ static char            s_url[URL_MAX_LEN];
 static uint32_t        s_base_offset;
 static uint32_t        s_remote_total;
 static char            s_etag[ETAG_MAX_LEN];
-static zb_ota_expect_t s_expect;
+static zbc_ota_expect_t s_expect;
 static char            s_error[128];
 
 /* On-demand URL fetcher task state (zero task/TLS heap while idle). */
@@ -725,33 +725,13 @@ static const char *fetch_memory(uint32_t gen)
     }
 }
 
-static const char *check_expected(const zbc_ota_hdr_t *hdr, uint32_t remote_total, const zb_ota_expect_t *e)
-{
-    if (!e) {
-        return NULL;
-    }
-    if (e->has_manuf && hdr->manuf_code != e->manuf_code) {
-        return "the file is for another manufacturer than the index says";
-    }
-    if (e->has_type && hdr->image_type != e->image_type) {
-        return "the file is for another image type than the index says";
-    }
-    if (e->has_version && hdr->file_version != e->file_version) {
-        return "the file is another version than the index says";
-    }
-    if (e->has_file_size && remote_total != 0 && remote_total != e->file_size) {
-        return "the download size differs from what the index says";
-    }
-    return NULL;
-}
-
 /* Initial URL probe + prefetch of the start of the image. Returns NULL on success,
  * or a human-readable error message. */
 static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
 {
     /* Only one zb_ota_fetch task runs at a time; keep URL copy off the TLS stack. */
     static char     url[URL_MAX_LEN];
-    zb_ota_expect_t expect;
+    zbc_ota_expect_t expect;
     portENTER_CRITICAL(&s_mux);
     if (s_gen != gen) {
         portEXIT_CRITICAL(&s_mux);
@@ -825,7 +805,7 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     zbc_ota_hdr_t hdr         = { 0 };
     const char   *why         = zbc_ota_find_header(head_buf, (size_t)head_got, remote_total, &base_offset, &hdr);
     if (!why) {
-        why = check_expected(&hdr, remote_total, &expect);
+        why = zbc_ota_check_expected(&hdr, &expect);
     }
     if (why) {
         free(head_buf);
@@ -1218,7 +1198,7 @@ static bool url_is_valid(const char *url)
     return true;
 }
 
-const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_expect_t *expect)
+const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zbc_ota_expect_t *expect)
 {
     if (!url_is_valid(url)) {
         return "url must be a valid http:// or https:// address";

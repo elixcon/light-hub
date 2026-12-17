@@ -115,6 +115,24 @@ const char *zbc_ota_header_check(const uint8_t *hdr, size_t have, uint32_t file_
 const char *zbc_ota_find_header(const uint8_t *buf, size_t have, uint32_t remote_total,
                                 uint32_t *base_offset, zbc_ota_hdr_t *out);
 
+/* What the zigbee-OTA index says about a file, as far as it was given. */
+typedef struct {
+    bool     has_manuf;
+    uint16_t manuf_code;
+    bool     has_type;
+    uint16_t image_type;
+    bool     has_version;
+    uint32_t file_version;
+    bool     has_file_size;
+    uint32_t file_size;   /* the image's own, from its header: see below */
+} zbc_ota_expect_t;
+
+/* NULL when `hdr` is the image the index describes, or what differs. The index's
+ * fileSize is the total the header gives, not the length of the download, which
+ * is longer by a vendor's wrapper (IKEA's signed files) or by a few bytes behind
+ * the image (SalusControls, SDevices). */
+const char *zbc_ota_check_expected(const zbc_ota_hdr_t *hdr, const zbc_ota_expect_t *e);
+
 /* Parses an HTTP Content-Range header value ("bytes START-END/TOTAL").
  * Returns true iff syntactically valid with start <= end < total. */
 bool zbc_ota_parse_content_range(const char *val, uint32_t *start, uint32_t *end, uint32_t *total);

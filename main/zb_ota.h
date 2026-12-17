@@ -64,23 +64,11 @@ void zb_ota_unhold(void);
 /* True when an image header is active and ready to be offered/served. */
 bool zb_ota_has_image(void);
 
-/* Optional expected identity checked when probing a URL from the index. */
-typedef struct {
-    bool     has_manuf;
-    uint16_t manuf_code;
-    bool     has_type;
-    uint16_t image_type;
-    bool     has_version;
-    uint32_t file_version;
-    bool     has_file_size;
-    uint32_t file_size;
-} zb_ota_expect_t;
-
 /* Starts streaming an image from an HTTP/HTTPS URL (async probe + initial
  * prefetch in zb_ota_fetch_task). `ieee` may be NULL or the one target device
  * (which is auto-notified once the initial probe succeeds). Returns NULL on
  * acceptance, or an error string (reason for 400/409/500). */
-const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zb_ota_expect_t *expect);
+const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zbc_ota_expect_t *expect);
 
 /* Starts a browser-pushed local file stream with a raw (already-unwrapped)
  * Zigbee OTA header (`hdr_bytes`, length `hdr_len` in 56..69). `ieee` may be

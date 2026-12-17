@@ -4357,7 +4357,7 @@ static esp_err_t zigbee_ota_dispatch(httpd_req_t *req)
             cJSON_Delete(body);
             return send_error(req, st, why);
         }
-        zb_ota_expect_t expect = { 0 };
+        zbc_ota_expect_t expect = { 0 };
         const cJSON    *j;
         j = cJSON_GetObjectItem(body, "manufacturer_code");
         if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 65535.0) {

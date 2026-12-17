@@ -345,6 +345,49 @@ static void find_header(void)
           "past wrapper scan limit\n");
 }
 
+/* What the index says against what the file says. Sizes are the real files'. */
+static void expected(void)
+{
+    uint8_t       buf[4300], hdr[ZBC_OTA_HDR_MAX];
+    zbc_ota_hdr_t out;
+    uint32_t      base = 0;
+
+    /* 10082264-zingo_lds_stoftmoln, signed by IKEA: 616 bytes in front of the
+     * image and a signature behind it, the download is 1128 bytes longer than the
+     * index says. */
+    const spec_t s  = { .fc = 0, .hdr_length = 56, .manuf = 0x117C, .type = 0x4105,
+                        .version = 0x01010007, .total = 287178, .str = "IKEA lamp" };
+    const size_t hn = make_header(hdr, &s);
+    memset(buf, 0x11, sizeof(buf));
+    memcpy(buf + 616, hdr, hn);
+    CHECK(zbc_ota_find_header(buf, sizeof(buf), 288306, &base, &out) == NULL && base == 616, "found at %u\n", base);
+    const zbc_ota_expect_t e = { .has_manuf = true, .manuf_code = 0x117C, .has_type = true, .image_type = 0x4105,
+                                 .has_version = true, .file_version = 0x01010007, .has_file_size = true, .file_size = 287178 };
+    const char *why = zbc_ota_check_expected(&out, &e);
+    CHECK(why == NULL, "a signed IKEA file: %s\n", why ? why : "");
+
+    /* SAL2PE1_02015120_OTA: four bytes behind the image. */
+    const spec_t t = { .fc = 0, .hdr_length = 56, .manuf = 0x1078, .type = 1, .version = 2, .total = 155838, .str = "plug" };
+    const size_t tn = make_header(hdr, &t);
+    memcpy(buf, hdr, tn);
+    CHECK(zbc_ota_find_header(buf, sizeof(buf), 155842, &base, &out) == NULL && base == 0, "found at %u\n", base);
+    const zbc_ota_expect_t size = { .has_file_size = true, .file_size = 155838 };
+    CHECK(zbc_ota_check_expected(&out, &size) == NULL, "bytes behind the image\n");
+
+    /* Whatever does differ is refused, and only what was given is compared. */
+    const zbc_ota_expect_t none = { 0 };
+    CHECK(zbc_ota_check_expected(&out, &none) == NULL, "nothing given\n");
+    zbc_ota_expect_t x = size;
+    x.file_size++;
+    CHECK(zbc_ota_check_expected(&out, &x) != NULL, "another size\n");
+    x = (zbc_ota_expect_t){ .has_manuf = true, .manuf_code = 0x1079 };
+    CHECK(zbc_ota_check_expected(&out, &x) != NULL, "another manufacturer\n");
+    x = (zbc_ota_expect_t){ .has_type = true, .image_type = 2 };
+    CHECK(zbc_ota_check_expected(&out, &x) != NULL, "another image type\n");
+    x = (zbc_ota_expect_t){ .has_version = true, .file_version = 3 };
+    CHECK(zbc_ota_check_expected(&out, &x) != NULL, "another version\n");
+}
+
 static void content_range(void)
 {
     uint32_t s = 0, e = 0, t = 0;
@@ -678,6 +721,7 @@ int main(void)
     qni();
     wake();
     find_header();
+    expected();
     content_range();
     zcl_frames();
     ring();
