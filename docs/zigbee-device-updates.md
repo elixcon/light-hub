@@ -35,6 +35,11 @@ an active stream never updates a whole house by accident. *Install* sends that d
 Notify, and the device then fetches the image block by block over Zigbee. That takes a quarter of an
 hour or more. The device keeps working until it restarts onto the new firmware at the end.
 
+Wi-Fi and Zigbee share one antenna, so an open page slows the download: a device whose request is
+lost can wait ten seconds before it asks again. While the coordinator fetches and sends an image
+itself, the page therefore asks for news every 10 seconds instead of every 2, and the progress bar
+moves in larger steps. Closing the page is still the fastest.
+
 The coordinator learns what firmware a device runs from the device itself. A lamp's OTA client
 attributes are read when it joins, *Check for updates* asks the device again first, and every Query
 Next Image a device sends says it too. A device that has finished a download is asked again over the

@@ -4,9 +4,8 @@
 import { SvelteMap } from "svelte/reactivity";
 import { api, post } from "./api.ts";
 import { toast } from "./toast.svelte.ts";
+import { pollGap, BUSY_POLL } from "./poll.ts";
 import type { Device, Endpoint, Group, ButtonDef, RemoteEvent, Status, StateResponse, StateBusy, StateUnchanged, AuthState } from "./types.ts";
-
-export const IDLE_POLL = 2000, PAIR_POLL = 1000, BUSY_POLL = 5000;
 
 export const app = $state({
   status: null as Status | null,
@@ -205,6 +204,9 @@ export function setGroupLevel(g: Group, pct: number) {
   sendThrottled(`/api/groups/${g.id}/level`, { pct }, groupInterval(g));
 }
 
+const nextPoll = (s: Status) =>
+  pollGap({ pairing: app.pairing, capturing: app.capturing, pending: pending.size > 0, ota: s.zigbee?.ota });
+
 export async function refresh() {
   try {
     /* One request, not three. esp_http_server answers them one at a time, so
@@ -257,7 +259,7 @@ export async function refresh() {
       app.unreachable = false;
       app.pairing = status.zigbee.permit_join_remaining_s > 0;
       onAuth?.(auth);
-      schedule(app.pairing || app.capturing ? PAIR_POLL : IDLE_POLL);
+      schedule(nextPoll(status));
       return;
     }
     const { devices, groups, buttons, remotes } = r;
@@ -293,7 +295,7 @@ export async function refresh() {
      * that turns up on a later one is "just joined" until the page is reloaded. */
     if (app.firstLoad) for (const d of devices) seenIeee.add(d.ieee);
     app.firstLoad = false;
-    schedule(app.pairing || app.capturing ? PAIR_POLL : IDLE_POLL);
+    schedule(nextPoll(status));
   } catch {
     if (isLocked()) return;   /* the lock screen has taken over, and polls on its own */
     app.unreachable = true;

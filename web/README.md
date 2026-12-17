@@ -59,6 +59,7 @@ then edited. Re-running `add` over them would undo this:
   (one command on the wire at a time), `sendThrottled()`, `cancelThrottled()` and
   `offEpoch`. This is the behaviour CLAUDE.md's "State is never assumed" and
   "Commands go through a per-endpoint gate" sections describe.
+- `src/lib/poll.ts` - how long the page waits between two polls, and what changes that.
 - `src/lib/pchip.ts`, `curves.ts`, `colorspace.ts` - mirrors of `zbc_pchip`,
   `chroma_eval` and `colorspace.c`. The C is the authority; do not simplify one side
   without the other. `test/curves.test.ts` holds the invariants.
