@@ -51,7 +51,8 @@ another to get wrong. A restart that is not a power cut brings every light back 
 The logic that is hard to exercise on hardware has host tests: the per-endpoint command gate, the
 settle scheduler, device reachability, the button and remote gesture machines, the dim sweep, the
 fade-in and warm-off decisions, the Matter Move model, the Matter lamps' command gate, the remote
-decoders, the Zigbee and Thread radio multiplexer, the updater's boot decision, the partition table
+decoders, the Zigbee and Thread radio multiplexer, Zigbee and Matter `.ota` header/DCL/BDX
+admission and OpenThread DNS-SD matching, the updater's boot decision, the partition table
 conversion plans and the stack scan of a crash record.
 
 ```sh
@@ -148,6 +149,8 @@ counted. Measured on an ESP32-C6 with Zigbee and Matter-over-Thread devices, in 
 
 `CHIP` (8192, 5248 used), `httpd` (6144, 3696 used) and `zigbee_main` (6144, 2160 used) are larger
 because a pairing, a restore and a joining Zigbee device go deeper than what was measured.
+`ota_fetch` (6656, 4524 used during a TLS 1.3 Thread OTA stream) is created on demand and freed
+once the transfer finishes or goes idle.
 
 ## Continuous integration
 
@@ -216,7 +219,7 @@ main/
   captive_dns.c      answers every DNS query with the AP address
   zb_coordinator.c   stack task, signals, device interrogation, the command gate and
                      settle reads, remote frames, the Zigbee OTA server
-  thread_mgr.c       OpenThread FTD Leader, local SRP + DNS-SD server, channel sync
+  thread_mgr.c       OpenThread FTD Leader, local SRP + DNS-SD server (including hub self-advertisement), channel sync
   radio_ed.c         restarts an energy scan the 802.15.4 driver never finishes
   radio_coex.c       frame-level 802.15.4 counters and TX/TX_AT coexistence priority
   settings.c         global preferences, persisted in NVS
@@ -241,17 +244,21 @@ main/
   local_lights.c     drives the wired lights: relays, dimmable and tunable-white PWM
   ntc.c, thermal.c   the NTC reading and the overheat hold on the wired lights
   buttons.c          samples the pins, tells the gestures apart, runs the winning rule
-  matter_bridge.cpp  the Matter bridge: one light per group, and devices shown on their own
-  matter_fabric.cpp  the coordinator's own Matter fabric, for the devices it controls
+  matter_bridge.cpp  the Matter bridge: one light per group, devices shown on their own, and Endpoint 0 OTA Provider
+  matter_fabric.cpp  the coordinator's own Matter fabric and scoped OTA Provider ACL, for the devices it controls
   matter_ble.cpp     on-demand NimBLE lifecycle (quiesced at boot, enabled only while pairing)
   matter_srp.cpp     wraps ChipDnssdResolve to resolve local Thread nodes via OpenThread SRP
   matter_commission.cpp  pairing a Matter light or remote (on-network mDNS or BLE + Thread)
   matter_ctl.cpp     Matter lights & remotes: command gate, subscriptions, Switch events, C API
+  thread_ota.cpp     Matter OTA Provider (0x0029), async 512 B BDX sender, CSA MainNet DCL lookup, ICD wake-announce
+  matter_ota_file.c  Matter .ota (0x1BEEF11E) fixed + TLV header parser and DCL version selection; no dependencies
   http_server.c      REST API and the embedded page
   auth.c             access keys and the failsafe window
   ota.c              POST /update: the handover to the updater, the multipart parser and flash
                      writer the updater uses, confirming a trial image, replacing the updater
-  zb_ota.c           the one Zigbee device image: its buffer in RAM, which device may have it, progress
+  ota_stream.c       shared RAM ring buffer, on-demand HTTPS Range / sequential 200 OK fetch task,
+                     browser chunk receiver, and BLE-pairing heap hold (used by zb_ota and thread_ota)
+  zb_ota.c           the Zigbee device OTA target, transfer progress, wake-notify queue and ZCL glue
   zb_ota_file.c      the Zigbee OTA file header and Query Next Image; no dependencies
   auth_http.c        the key a request carries; shared with the updater
   www/index.html     the entire web interface, built from web/ and embedded in the firmware

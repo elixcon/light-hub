@@ -96,11 +96,14 @@ The updater compiles shared modules (`wifi_manager.c`, `settings.c`, `auth.c`, `
   `esp-zigbee-lib`'s built-in OTA server cannot answer `WAIT_FOR_DATA` (`0x97`) and calls file
   reads synchronously in `zb_main_task`, `zcl_raw_frame_handler` intercepts client-to-server cluster
   `0x0019` requests (returning `true` before duplicate rejection) and answers them asynchronously
-  from `zb_work_task` via `ezb_apsde_data_request`, backed by the shared 16 KiB RAM ring buffer in
+  from `zb_work_task` via `ezb_apsde_data_request`, backed by the shared RAM ring buffer in
   `ota_stream.c` (shared by `zb_ota.c` and `thread_ota.cpp`), fed by on-demand HTTP/HTTPS `Range`
-  fetches or browser chunks. The ring is on the heap only while a device reads it, and never during
-  a Matter pairing: each needs most of the free heap, so `ota_stream_hold` refuses a pairing while
-  Zigbee or Thread firmware is sent, and holds streams off while one runs.
+  fetches, sequential `200 OK` TLS 1.3 streams (with a 4 KiB look-ahead window when a CDN ignores
+  `Range`, `CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y`, `CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y`,
+  `CONFIG_MBEDTLS_DYNAMIC_BUFFER=n`), or browser chunks. The ring is on the heap only while a
+  device reads it, and never during a Matter pairing: each needs most of the free heap, so
+  `ota_stream_hold` refuses a pairing while Zigbee or Thread firmware is sent, and holds streams
+  off while one runs.
 - `*_db.c` are NVS-backed registries: devices keyed by IEEE address, groups of (device, endpoint),
   curves, buttons, wired lights, Matter lamps (`mlight_db.c`), Matter remotes (`mremote_db.c`,
   synthetic IEEE `02:5A:42:43:52:00:<id>`), Adaptive Lighting, and which device endpoints Matter

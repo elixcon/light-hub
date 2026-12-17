@@ -60,8 +60,8 @@ device that runs a network.
 - Wired lights: a relay, or a dimmable or tunable-white LED strip, on the board's pins, used like any
   other lamp, with overheat protection from a temperature sensor.
 - Matter bridge: every room shows up as a dimmable light in Apple Home, Home Assistant or Alexa.
-- Updates its own firmware over the network, and the firmware of Zigbee devices from the Zigbee2MQTT
-  OTA collection, one device at a time.
+- Updates its own firmware over the network, Zigbee devices from the Zigbee2MQTT OTA collection, and
+  local Matter-over-Thread devices from the CSA Distributed Compliance Ledger, one device at a time.
 - Optional access control with keys, and a button sequence to get back in when the keys are lost.
 
 Zigbee scenes and effects are not supported; the response curves take the place of scenes.
@@ -166,7 +166,8 @@ again. [Radio and Wi-Fi](docs/radio.md) explains the channels and the link count
 - [Matter](docs/matter.md): the bridge to Apple Home, Home Assistant and Alexa, pairing Matter lamps
   and remotes, and the Thread network
 - [Access](docs/access.md): keys and the failsafe
-- [Firmware updates](docs/updates.md), and [updating Zigbee devices](docs/zigbee-device-updates.md)
+- [Firmware updates](docs/updates.md), [updating Zigbee devices](docs/zigbee-device-updates.md),
+  and [updating Thread devices](docs/thread-device-updates.md)
 - [Converting a Shelly or ESPHome device](docs/converting.md): confirmed over OTA on a Shelly 1 Mini
   Gen4
 - [Radio and Wi-Fi](docs/radio.md): Zigbee and Thread on one radio, channels, Wi-Fi sleep and link

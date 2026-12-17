@@ -47,16 +47,19 @@ next eight minutes, because it may restart onto the new firmware without joining
 devices to check* in *Settings* broadcasts a notify so that listening devices report their versions.
 Asking installs nothing.
 
-### Not while a Matter device is paired
+### Not while a Matter device is paired or a Thread device is updating
 
 Pairing a Matter device over Bluetooth needs most of the free memory, and so does downloading over
-HTTPS. The coordinator therefore does one at a time:
+HTTPS; [Thread device updates](thread-device-updates.md) also share the same RAM streaming ring.
+The coordinator therefore does one at a time:
 
-- While an image is being fetched or a device is downloading one, pairing is refused with `409`.
-  Wait for the update to finish, or cancel it and try again some seconds later.
-- While a pairing runs, a new update is refused with `409`. An update that is only waiting for its
-  device, or whose device stopped asking more than two minutes ago, does not stop a pairing. If the
-  device asks during the pairing, it is told to wait and goes on afterwards.
+- While an image is being fetched or a device is downloading one, pairing and Thread device updates
+  are refused with `409`. Wait for the update to finish, or cancel it and try again some seconds
+  later.
+- While a pairing or a Thread device update runs, a new Zigbee update is refused with `409`. A
+  Zigbee update that is only waiting for its device, or whose device stopped asking more than two
+  minutes ago, does not stop a pairing. If the device asks during the pairing, it is told to wait
+  and goes on afterwards.
 
 ## Remotes
 
