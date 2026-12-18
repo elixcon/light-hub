@@ -79,27 +79,34 @@ partitions keep their offsets and sizes on purpose, so the paired devices, their
 the curves, the keys and the Wi-Fi credentials all survive a flash. It writes the bootloader, the
 table, the updater and the coordinator. `idf.py updater-flash` writes only the updater.
 
-Earlier versions kept firmware for Zigbee devices in a partition of its own behind `app`. It is
-streamed through RAM now, so that partition is gone and `app` has its room: 2.88 MiB.
+Earlier versions kept a 1 MiB `updater` (putting `app` at `0x120000`) and/or a `zb_ota` partition
+behind `app` for Zigbee device firmware. Zigbee OTA is streamed through RAM now and the updater fits
+in 704 KiB (`0xB0000`), so `app` starts at `0xD0000` and has 3.19 MiB (3,264 KiB).
 
 | On the flash | Versions | To the current table |
 |---|---|---|
-| 512 KiB `zb_ota` | every release up to v0.6.0 | USB flash. The current coordinator is larger than the `app` of that table, and those releases hand over to no updater with another table |
-| 32 KiB `zb_ota` | development builds after v0.6.0 | without a cable, in the three steps below |
+| 512 KiB `zb_ota`, 1 MiB `updater` | every release up to v0.6.0 | USB flash. The current coordinator is larger than the `app` of that table, and those releases hand over to no updater with another table |
+| 32 KiB `zb_ota`, 1 MiB `updater` | development builds after v0.6.0 | without a cable, in the three steps below |
+| 1 MiB `updater`, no `zb_ota` | development builds before the 704 KiB updater shrink | without a cable, in the three steps below |
 
-1. Install the new coordinator as usual. It runs on the old table as on the new one, and
-   `/api/status` says `"layout": "old"`.
+1. Install the new coordinator as usual (if it still fits your old `app` partition). It runs on the
+   old table as on the new one, and `/api/status` says `"layout": "old"` with `"layout_reclaim_kb"`
+   showing how much `app` gains.
 2. Replace the updater with `elixcon_light_hub_updater.bin` from the same build: *Settings →
-   Firmware → Replace updater*, or `curl -H 'Expect:' -F
+   Firmware → Replace updater…*, or `curl -H 'Expect:' -F
    'file=@build/updater/elixcon_light_hub_updater.bin' http://<box>/api/updater/image`. The
    coordinator keeps running while it writes and checks the image. A connection lost halfway leaves
    `"updater_valid": false`, and the coordinator then refuses to hand any update to that updater
    until it is uploaded again. The same happens with an updater from a build with a different
    partition table, which would not recognise the flash; `updater_problem` says which.
-3. *Settings → Zigbee device firmware → Restart through the updater*, or `POST /api/updater/run`.
-   The updater recognises the old table as this project's own, writes the new one and starts the
-   coordinator, which comes back with `"layout": "current"`. Writing the table is one flash sector,
-   and it is the only step a power cut could turn into a cable job.
+3. *Settings → Firmware → Restart through the updater*, or `POST /api/updater/run`.
+   The updater recognises the old table as this project's own, relocates the installed `app`
+   downward in-place to `0xD0000` when `app` moves earlier, verifies it, writes the new table at
+   `0x8000` and starts the coordinator, which comes back with `"layout": "current"`. Writing the
+   table is one flash sector, and it is the only step a power cut could turn into a cable job
+   (a power cut during the app relocation leaves the updater intact and reachable on Wi-Fi for a
+   fresh upload).
 
-The updater only ever rewrites a table that has `zb_ota` right behind `app` and is otherwise the
-same as the new one (`cv_is_older_table`, host-tested). It leaves anything else alone.
+The updater only ever rewrites a table whose data partitions and `updater` offset match the new one,
+with `updater` equal or smaller and `app` contiguous behind it (`cv_relayout_plan`, host-tested).
+It leaves anything else alone.

@@ -12,3 +12,9 @@ set(COMPONENTS main ieee802154 esp_coex)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(elixcon_light_hub_updater)
+
+# Included at the end of mbedtls/esp_config.h to drop PSA algorithms that
+# psa/crypto_config.h enables unconditionally (FFDH, RSA-PSS, HKDF, TLS PRF,
+# persistent PSA key storage).
+idf_build_set_property(COMPILE_OPTIONS
+    "-DMBEDTLS_USER_CONFIG_FILE=\"${CMAKE_CURRENT_LIST_DIR}/main/mbedtls_user_config.h\"" APPEND)

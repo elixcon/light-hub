@@ -64,20 +64,22 @@ CI publish them as a GitHub release. The firmware version is `git describe`, so 
 
 ### Two images, one app partition
 
-`partitions.csv` has a 1 MiB `updater` (factory) and one `app` (ota_0) instead of two OTA slots. An
-update restarts into the updater (`updater/`), which writes `app` and restarts into it, and an image
-that never confirms rolls back to the updater. `cmake/zbc_updater.cmake` builds `updater/` as an
-ExternalProject. `components/partition_layout` makes the coordinator build against a derived table
-without the updater row, `build/partitions-app.csv`, generated at every configure and never
-committed. `cmake/zbc_updater.cmake`, shared with the node, then swaps the full table back into the
-flash targets. The data partitions' offsets must never move: a USB flash of a new table has to keep
-every stored setting.
+`partitions.csv` has a 704 KiB (`0xB0000`) `updater` (factory) and one 3.19 MiB (`0x330000`) `app`
+(ota_0) instead of two OTA slots. An update restarts into the updater (`updater/`), which writes `app`
+and restarts into it, and an image that never confirms rolls back to the updater. `cmake/zbc_updater.cmake`
+builds `updater/` as an ExternalProject. `components/partition_layout` makes the coordinator build
+against a derived table without the updater row, `build/partitions-app.csv`, generated at every
+configure and never committed. `cmake/zbc_updater.cmake`, shared with the node, then swaps the full
+table back into the flash targets. The data partitions' offsets and the updater's `0x20000` start
+must never move: a USB flash of a new table has to keep every stored setting, and Shelly Gen4
+in-place conversion expects `updater` at `0x20000`.
 `updater/main/convert.c` rewrites other firmwares' tables (Shelly, ESPHome) and this project's older
-one.
+ones (relocating a valid `app` downward in-place when `app` moves earlier).
 
 The updater compiles shared modules (`wifi_manager.c`, `settings.c`, `auth.c`, `ota.c`, ...) from
 `../../main` by path. Never copy them, and keep them free of Zigbee and Matter dependencies.
-`updater/main/stubs.c` stubs what it lacks.
+`updater/main/stubs.c` stubs what it lacks, and `updater/main/{httpd_mini.c,mdns_mini.c}` provide
+small drop-in subsets of `esp_http_server` and `espressif/mdns` so the updater fits in 704 KiB.
 
 ### Layers
 

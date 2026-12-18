@@ -266,6 +266,8 @@ updater/             the updater, the factory app that writes the coordinator's 
   main/updater.c     why it is running: start the coordinator, wait for a file, or stay
   main/convert.c     rewriting another firmware's partition table, or this project's older one
   main/updater_http.c  its page, status, sign-in and POST /update
+  main/httpd_mini.c  minimal blocking HTTP/1.1 server replacing esp_http_server in the updater
+  main/mdns_mini.c   minimal RFC 6762 IPv4 mDNS responder replacing espressif/mdns in the updater
 components/ieee802154/        native Multi-PAN radio multiplexer (OpenThread + Zigbee on one chip)
 components/partition_layout/  builds the coordinator against partitions.csv less the updater row
 tools/make-shelly-zip.py  packages the bootloader, the table and the updater for a stock Shelly Gen4

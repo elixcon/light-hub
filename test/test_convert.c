@@ -55,10 +55,17 @@ static void make_table(uint8_t *bin, const cv_part_t *rows, int n)
 }
 
 #define MB (1024u * 1024u)
-#define UPDATER_LEN 0xC6000u   /* about what the updater builds to */
+#define UPDATER_LEN 0xA6000u   /* about what the updater builds to */
 
-/* partitions.csv */
+/* partitions.csv (704 KiB updater, 3264 KiB app) */
 static const cv_part_t OURS[] = {
+    { "nvs", 1, 0x02, 0x9000, 0x9000 },       { "phy_init", 1, 0x01, 0x12000, 0x1000 },
+    { "otadata", 1, 0x00, 0x13000, 0x2000 },  { "nvs_matter", 1, 0x02, 0x15000, 0xA000 },
+    { "zb_fct", 1, 0x81, 0x1F000, 0x400 },    { "updater", 0, 0x00, 0x20000, 0xB0000 },
+    { "app", 0, 0x10, 0xD0000, 0x330000 },
+};
+/* ... the previous 1 MiB updater table (no zb_ota) */
+static const cv_part_t OURS_1M[] = {
     { "nvs", 1, 0x02, 0x9000, 0x9000 },       { "phy_init", 1, 0x01, 0x12000, 0x1000 },
     { "otadata", 1, 0x00, 0x13000, 0x2000 },  { "nvs_matter", 1, 0x02, 0x15000, 0xA000 },
     { "zb_fct", 1, 0x81, 0x1F000, 0x400 },    { "updater", 0, 0x00, 0x20000, 0x100000 },
@@ -169,18 +176,40 @@ static void older_table(void)
     cv_part_t t[CV_MAX_PARTS];
     int       n;
     const int nn  = N(OURS);
+    const int n1m = N(OURS_1M);
     const int n32 = N(OURS_32K);
     const int n5  = N(OURS_512K);
 
-    CHECK(cv_is_older_table(OURS, nn, OURS_32K, n32), "the table with the 32 KiB zb_ota\n");
-    CHECK(cv_is_older_table(OURS, nn, OURS_512K, n5), "the table with the 512 KiB zb_ota\n");
+    cv_relayout_t rel = cv_relayout_plan(OURS, nn, OURS_1M, n1m);
+    CHECK(rel.ok, "the previous 1 MiB updater table\n");
+    CHECK(rel.old_app_addr == 0x120000 && rel.old_app_size == 0x2E0000 &&
+              rel.new_app_addr == 0xD0000 && rel.new_app_size == 0x330000 &&
+              rel.new_upd_addr == 0x20000 && rel.new_upd_size == 0xB0000,
+          "1 MiB -> 704 KiB relayout geometry\n");
+
+    rel = cv_relayout_plan(OURS, nn, OURS_32K, n32);
+    CHECK(rel.ok && rel.old_app_addr == 0x120000 && rel.new_app_addr == 0xD0000 && rel.new_app_size == 0x330000,
+          "the table with the 32 KiB zb_ota\n");
+
+    rel = cv_relayout_plan(OURS, nn, OURS_512K, n5);
+    CHECK(rel.ok && rel.old_app_addr == 0x120000 && rel.new_app_addr == 0xD0000 && rel.new_app_size == 0x330000,
+          "the table with the 512 KiB zb_ota\n");
+
+    rel = cv_relayout_plan(OURS_1M, n1m, OURS_32K, n32);
+    CHECK(rel.ok && rel.old_app_addr == rel.new_app_addr, "zb_ota drop with same updater size\n");
+
     /* The order of the rows does not matter. */
     for (int i = 0; i < n5; i++) {
         t[i] = OURS_512K[n5 - 1 - i];
     }
     CHECK(cv_is_older_table(OURS, nn, t, n5), "the same rows in another order\n");
+    for (int i = 0; i < n1m; i++) {
+        t[i] = OURS_1M[n1m - 1 - i];
+    }
+    CHECK(cv_is_older_table(OURS, nn, t, n1m), "1 MiB table in another order\n");
 
     CHECK(!cv_is_older_table(OURS, nn, OURS, nn), "the same table is not an older one\n");
+    CHECK(!cv_is_older_table(OURS_1M, n1m, OURS, nn), "cannot grow updater / shrink app\n");
     CHECK(!cv_is_older_table(OURS_32K, n32, OURS, nn), "nothing to add to a newer table\n");
     CHECK(!cv_is_older_table(OURS_32K, n32, OURS_512K, n5), "a table that keeps a zb_ota\n");
     CHECK(!cv_is_older_table(OURS, nn, ESPHOME_IDF, N(ESPHOME_IDF)), "ESPHome IDF\n");
@@ -189,7 +218,7 @@ static void older_table(void)
     CHECK(!cv_is_older_table(OURS, -1, OURS_512K, n5), "no embedded table\n");
     CHECK(!cv_is_older_table(OURS, nn, OURS_512K, -1), "no flash table\n");
 
-    /* Every change to a kept row makes it someone else's table. */
+    /* Every invalid change to a kept row makes it someone else's table. */
     static const struct {
         const char *label;
         cv_part_t   row;
@@ -199,9 +228,10 @@ static void older_table(void)
         { "otadata", { "otadata", 1, 0x00, 0xD000, 0x2000 }, "otadata elsewhere" },
         { "zb_fct", { "zb_fct", 1, 0x82, 0x1F000, 0x400 }, "zb_fct of another subtype" },
         { "nvs_matter", { "nvs_matter", 0x41, 0x02, 0x15000, 0xA000 }, "nvs_matter of another type" },
-        { "updater", { "updater", 0, 0x00, 0x20000, 0xC0000 }, "a smaller updater" },
+        { "updater", { "updater", 0, 0x00, 0x20000, 0xA0000 }, "an old updater smaller than the new one" },
+        { "updater", { "updater", 0, 0x00, 0x30000, 0xF0000 }, "an updater starting elsewhere" },
         { "phy_init", { "phy", 1, 0x01, 0x12000, 0x1000 }, "a renamed row" },
-        { "app", { "app", 0, 0x10, 0x110000, 0x270000 }, "app at another offset" },
+        { "app", { "app", 0, 0x10, 0x110000, 0x270000 }, "app not contiguous behind updater" },
         { "app", { "ota_0", 0, 0x10, 0x120000, 0x260000 }, "app under another label" },
         { "app", { "app", 0, 0x11, 0x120000, 0x260000 }, "app as ota_1" },
         { "app", { "app", 0, 0x10, 0x120000, 0x250000 }, "a gap between app and zb_ota" },
@@ -214,6 +244,11 @@ static void older_table(void)
         n = with_row(t, OURS_512K, n5, other[i].label, other[i].row);
         CHECK(!cv_is_older_table(OURS, nn, t, n), "%s\n", other[i].what);
     }
+
+    /* Non-sector-aligned shift (e.g. updater size not a 4 KiB multiple) is refused. */
+    n = with_row(t, OURS_1M, n1m, "updater", (cv_part_t){ "updater", 0, 0x00, 0x20000, 0x100800 });
+    n = with_row(t, t, n, "app", (cv_part_t){ "app", 0, 0x10, 0x120800, 0x2DF800 });
+    CHECK(!cv_is_older_table(OURS, nn, t, n), "non-sector-aligned app shift\n");
 
     /* A row twice, in the place of another one. */
     n = with_row(t, OURS_512K, n5, "phy_init", OURS_512K[0]);
@@ -246,7 +281,7 @@ static void shelly(void)
     CHECK(p.n_after == 2 && p.n_before == 3, "Shelly: %d before, %d after\n", p.n_before, p.n_after);
 
     /* An image too long for the factory row is refused wherever it runs. */
-    p = cv_make_plan(newt, n_new, SHELLY_GEN4, N(SHELLY_GEN4), app_0, app_1, 0x100001, 8 * MB, false);
+    p = cv_make_plan(newt, n_new, SHELLY_GEN4, N(SHELLY_GEN4), app_0, app_1, 0xB0001, 8 * MB, false);
     CHECK(p.verdict == CV_BLOCKED, "Shelly: an updater past the factory row is blocked\n");
 
     /* Running one byte short of covering it is a copy, not an "already there". */
@@ -349,7 +384,7 @@ int main(void)
     CHECK(p.verdict == CV_BLOCKED, "flash encryption\n");
     p = cv_make_plan(newt, n_new, ESPHOME_IDF, N(ESPHOME_IDF), run, other, UPDATER_LEN, 2 * MB, false);
     CHECK(p.verdict == CV_BLOCKED, "2 MB flash\n");
-    p = cv_make_plan(newt, n_new, ESPHOME_IDF, N(ESPHOME_IDF), run, other, 0x101000, 8 * MB, false);
+    p = cv_make_plan(newt, n_new, ESPHOME_IDF, N(ESPHOME_IDF), run, other, 0xB1000, 8 * MB, false);
     CHECK(p.verdict == CV_BLOCKED, "an updater bigger than its partition\n");
     p = cv_make_plan(newt, n_new, ESPHOME_IDF, -1, run, other, UPDATER_LEN, 8 * MB, false);
     CHECK(p.verdict == CV_BLOCKED, "no table on the flash\n");

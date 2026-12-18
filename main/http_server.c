@@ -414,22 +414,7 @@ static void stream_status(json_stream_t *js, bool heap_tables)
 #endif
     json_stream_member(js, &first, "device_count", cJSON_CreateNumber(device_db_count()));
     stream_firmware_status(js, &first);
-    cJSON *ota = ota_json();
-    /* "old" while the flash still has the `zb_ota` partition of earlier
-     * versions behind `app`. Nothing uses it any more, and the updater gives its
-     * room to `app` - see docs/updates.md. */
-    static bool     looked;
-    static uint32_t unused_kb;
-    if (!looked) {
-        const esp_partition_t *p = esp_partition_find_first(0x40, 0x00, "zb_ota");
-        unused_kb                = p ? p->size / 1024u : 0;
-        looked                   = true;
-    }
-    cJSON_AddStringToObject(ota, "layout", unused_kb ? "old" : "current");
-    if (unused_kb) {
-        cJSON_AddNumberToObject(ota, "layout_reclaim_kb", unused_kb);
-    }
-    json_stream_member(js, &first, "ota", ota);
+    json_stream_member(js, &first, "ota", ota_json());
     json_stream_key(js, &first, "heap");
     stream_heap(js, heap_tables);
     json_stream_raw(js, "}");

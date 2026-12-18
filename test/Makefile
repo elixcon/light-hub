@@ -48,13 +48,13 @@ SRC_UPD    = ../updater/main/updater.c
 SRC_CONV   = ../updater/main/convert.c
 
 TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant test_gate test_settle test_sweep test_zremote test_remote test_matter test_slug \
-           test_unlock test_btnstep test_authkey test_switchpoint test_prewarm test_lightaddr test_cwww test_ramp test_updater test_convert \
+           test_unlock test_btnstep test_authkey test_switchpoint test_prewarm test_lightaddr test_cwww test_ramp test_updater test_convert test_mdns_mini test_httpd_mini \
            test_sun test_tz test_ntc test_alstate test_linkgap test_reach test_zbota test_fadein \
            test_mctl_gate test_mctl_disc test_clause test_parent test_crash test_ent test_stream test_wled \
            test_config_backup test_idfver test_motion test_delayed test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch \
            test_thread_ota test_thread_dnssd
 REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed levels matter slug \
-           authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
+           authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
            bdb-types bdb-table dev-types devrow radio-mux srp-txt tota-admit thread-dnssd
 INCS     = $(REGIONS:%=%.inc)
@@ -95,6 +95,8 @@ FROM_reach        = $(SRC)
 FROM_parent       = $(SRC)
 FROM_updater-decide = $(SRC_UPD)
 FROM_convert-plan   = $(SRC_CONV)
+FROM_mdns-mini      = ../updater/main/mdns_mini.c
+FROM_httpd-mini     = ../updater/main/httpd_mini.c
 FROM_alstate      = $(SRC_LIGHT)
 FROM_zota-ring    = ../main/ota_stream.c
 FROM_zota-wake    = ../main/zb_ota.c
@@ -230,6 +232,12 @@ test_updater: test_updater.c updater-decide.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_convert: test_convert.c convert-plan.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_mdns_mini: test_mdns_mini.c mdns-mini.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_httpd_mini: test_httpd_mini.c httpd-mini.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 # The shape goes through zbc_pchip and, without points, zbc_al_mix: the real

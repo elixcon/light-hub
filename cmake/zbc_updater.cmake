@@ -1,6 +1,6 @@
 # ------------------------------------------------------------------ the updater
 #
-# partitions.csv has two app partitions: `updater` (factory, 1 MiB) and `app`
+# partitions.csv has two app partitions: `updater` (factory, 704 KiB) and `app`
 # (ota_0), and the project including this is the app. updater/ is a project of its
 # own, built here as a subproject the way ESP-IDF builds the bootloader, so one `idf.py
 # build` produces both images and one `idf.py flash` writes both.

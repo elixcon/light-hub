@@ -1,8 +1,5 @@
-## The updater's one managed dependency, the mDNS responder wifi_manager.c
-## starts - so a box in the updater still answers at <hostname>.local. Same
-## range as the coordinator's main/idf_component.yml.
+## The updater has no external managed dependencies: mdns_mini.c replaces
+## espressif/mdns and httpd_mini.c replaces esp_http_server.
 dependencies:
   idf:
     version: ">=6.0"
-  espressif/mdns:
-    version: "^1.8"

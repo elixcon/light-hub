@@ -373,6 +373,12 @@
 			Updater {s?.ota?.updater ?? "unknown"}. The updater is the small second firmware that installs this one. Replace it only with the elixcon_light_hub_updater.bin built alongside the firmware; the coordinator keeps running while it is written.
 		</div>
 		<div><Button variant="ghost" size="sm" disabled={ota.busy} onclick={() => updaterInput.click()}>Replace updater…</Button></div>
+		{#if (s?.ota?.layout_reclaim_kb ?? 0) > 0}
+			<div class="flex flex-col gap-2 border-t pt-3">
+				<p class="text-muted-foreground text-xs">This board still uses an older partition layout with {s?.ota?.layout_reclaim_kb} KB of flash that the coordinator cannot use yet. To reclaim it, replace the updater with the elixcon_light_hub_updater.bin from this build above, then restart through it. Nothing stored is lost.</p>
+				<div><Button variant="outline" size="sm" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={reclaimRoom}>Restart through the updater</Button></div>
+			</div>
+		{/if}
 		<OtaProgress />
 	</Card.Content>
 </Card.Root>
@@ -412,12 +418,6 @@
 				{#if zo.image || zo.state === "fetching"}<Button variant="ghost" size="sm" disabled={zbota.busy} onclick={removeImage}>Clear stream</Button>{/if}
 			</div>
 			<p class="text-muted-foreground text-xs">Asking every device makes each one that listens say what firmware it runs, so its page can check for updates. Nothing is installed by asking.</p>
-			{#if (s?.ota?.layout_reclaim_kb ?? 0) > 0}
-				<div class="flex flex-col gap-2 border-t pt-3">
-					<p class="text-muted-foreground text-xs">This board still keeps {s?.ota?.layout_reclaim_kb} KB of its flash for Zigbee device firmware, which nothing uses any more. To give it to the coordinator’s firmware, replace the updater with the elixcon_light_hub_updater.bin from this build, under Firmware above, then restart through it. Nothing stored is lost.</p>
-					<div><Button variant="outline" size="sm" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={reclaimRoom}>Restart through the updater</Button></div>
-				</div>
-			{/if}
 		{/if}
 	</Card.Content>
 </Card.Root>

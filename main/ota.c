@@ -747,12 +747,45 @@ static bool        s_updater_checked;
 static const char *s_updater_problem;
 static const uint8_t *s_own_table;
 static size_t         s_own_table_len;
+static bool           s_reclaim_checked;
+static uint32_t       s_reclaim_kb;
 
 void ota_set_own_table(const uint8_t *table, size_t len)
 {
-    s_own_table     = table;
-    s_own_table_len = len;
+    s_own_table       = table;
+    s_own_table_len   = len;
     s_updater_checked = false;
+    s_reclaim_checked = false;
+}
+
+static uint32_t own_table_app_size(void)
+{
+    if (!s_own_table) {
+        return 0;
+    }
+    for (size_t off = 0; off + 32 <= s_own_table_len; off += 32) {
+        const uint8_t *e     = s_own_table + off;
+        const uint16_t magic = (uint16_t)(e[0] | e[1] << 8);
+        if (magic == 0xFFFF) {
+            break;
+        }
+        if (magic == 0x50AA && e[2] == ESP_PARTITION_TYPE_APP && e[3] == ESP_PARTITION_SUBTYPE_APP_OTA_0) {
+            return (uint32_t)e[8] | (uint32_t)e[9] << 8 | (uint32_t)e[10] << 16 | (uint32_t)e[11] << 24;
+        }
+    }
+    return 0;
+}
+
+uint32_t ota_layout_reclaim_kb(void)
+{
+    if (!s_reclaim_checked) {
+        const esp_partition_t *app =
+            esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+        const uint32_t own = own_table_app_size();
+        s_reclaim_kb       = (app && own > app->size) ? (own - app->size) / 1024u : 0;
+        s_reclaim_checked  = true;
+    }
+    return s_reclaim_kb;
 }
 
 /* Whether `needle` occurs in the first `limit` bytes of a partition. Read in

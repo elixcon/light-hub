@@ -111,7 +111,7 @@ export async function uploadFirmware(file: File) {
 }
 
 /* Replacing the updater itself, from the running coordinator - the way a box
- * gets room for Zigbee device firmware without a cable. The coordinator writes
+ * moves to a newer partition table without a cable. The coordinator writes
  * elixcon_light_hub_updater.bin into the updater's partition and verifies it; nothing
  * restarts. A connection lost halfway leaves an updater that does not verify,
  * which the coordinator reports and refuses to hand an update to until it is
