@@ -13,7 +13,6 @@
 
 	const o = $derived(device.ota ?? null);
 	const status = $derived(app.status?.zigbee.ota);
-	const oldLayout = $derived(app.status?.ota?.layout === "old");
 	const known = $derived(!!o && o.manufacturer_code != null && o.image_type != null && o.file_version != null);
 	const sleepy = $derived(isSleepy(device));
 	const remote = $derived(transferText(device.ieee, sleepy));
@@ -54,10 +53,8 @@
 			{/if}
 		</div>
 
-		{#if oldLayout}
-			<p class="text-muted-foreground text-xs">Updating it needs room on the coordinator first — see Settings, Zigbee device firmware.</p>
-		{:else if status?.state === "no_partition"}
-			<p class="text-muted-foreground text-xs">This coordinator has no room for device firmware.</p>
+		{#if status?.state === "no_partition"}
+			<p class="text-muted-foreground text-xs">This coordinator has no room for device firmware. v0.7.0 and later need none.</p>
 		{:else if !known}
 			{#if waking}
 				{@render wake()}

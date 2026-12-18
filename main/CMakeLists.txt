@@ -93,4 +93,4 @@ if(CONFIG_ZBC_HEAP_WATCH_TASKS)
 endif()
 
 zbc_embed_page()
-zbc_embed_full_table()
+zbc_embed_next_table()

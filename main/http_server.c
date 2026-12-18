@@ -347,9 +347,12 @@ static void stream_status(json_stream_t *js, bool heap_tables)
     json_stream_member(js, &first, "device_count", cJSON_CreateNumber(device_db_count()));
     stream_firmware_status(js, &first);
     cJSON *ota = ota_json();
-    /* "old" until the updater has rewritten the partition table with room for
-     * Zigbee device firmware - see partitions.csv. */
-    cJSON_AddStringToObject(ota, "layout", zb_ota_has_partition() ? "current" : "old");
+    /* "old" until the updater has rewritten the partition table to the one v0.7.0
+     * needs - see partitions-next.csv. */
+    cJSON_AddStringToObject(ota, "layout", ota_layout_reclaim_kb() ? "old" : "current");
+    const esp_partition_t *app =
+        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    cJSON_AddNumberToObject(ota, "app_size", app ? app->size : 0);
     json_stream_member(js, &first, "ota", ota);
     json_stream_key(js, &first, "heap");
     stream_heap(js, heap_tables);

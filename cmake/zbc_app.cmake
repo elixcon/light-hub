@@ -64,3 +64,30 @@ function(zbc_embed_full_table)
                            DEPENDS partition_table_full)
     add_dependencies(${COMPONENT_LIB} partition_table_full)
 endfunction()
+
+# partitions-next.csv as a binary table, for the coordinator alone - see there.
+# Made with the options cmake/zbc_updater.cmake makes the full table with.
+function(zbc_embed_next_table)
+    idf_build_get_property(build_dir BUILD_DIR)
+    idf_build_get_property(idf_path IDF_PATH)
+    idf_build_get_property(python PYTHON)
+    set(csv "${CMAKE_CURRENT_SOURCE_DIR}/../partitions-next.csv")
+    set(bin "${build_dir}/partition_table/partition-table-next.bin")
+    if(CONFIG_PARTITION_TABLE_MD5)
+        set(md5_opt "")
+    else()
+        set(md5_opt "--disable-md5sum")
+    endif()
+    add_custom_command(OUTPUT "${bin}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${build_dir}/partition_table"
+        COMMAND ${python} "${idf_path}/components/partition_table/gen_esp32part.py" -q
+                --offset ${CONFIG_PARTITION_TABLE_OFFSET}
+                --primary-bootloader-offset ${CONFIG_BOOTLOADER_OFFSET_IN_FLASH}
+                ${md5_opt} --flash-size ${CONFIG_ESPTOOLPY_FLASHSIZE}
+                -- "${csv}" "${bin}"
+        DEPENDS "${csv}"
+        VERBATIM)
+    add_custom_target(partition_table_next DEPENDS "${bin}")
+    add_dependencies(${COMPONENT_LIB} partition_table_next)
+    target_add_binary_data(${COMPONENT_LIB} "${bin}" BINARY DEPENDS partition_table_next)
+endfunction()

@@ -1,0 +1,12 @@
+# The partition table of v0.7.0 and later, which no build of this branch is flashed
+# with: partitions.csv still says what is. The coordinator carries this one so that
+# it trusts an updater built for it, and that updater then rewrites the flash from
+# the old table to this without a cable (docs/updates.md). Must stay byte for byte
+# the table that updater carries.
+nvs,        data, nvs,      0x9000,   0x9000,
+phy_init,   data, phy,      0x12000,  0x1000,
+otadata,    data, ota,      0x13000,  0x2000,
+nvs_matter, data, nvs,      0x15000,  0xA000,
+zb_fct,     data, fat,      0x1F000,  1K,
+updater,    app,  factory,  0x20000,  0xB0000,
+app,        app,  ota_0,    0xD0000,  0x330000,

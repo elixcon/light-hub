@@ -755,6 +755,32 @@ void ota_set_own_table(const uint8_t *table, size_t len)
     s_updater_checked = false;
 }
 
+static uint32_t own_table_app_size(void)
+{
+    if (!s_own_table) {
+        return 0;
+    }
+    for (size_t off = 0; off + 32 <= s_own_table_len; off += 32) {
+        const uint8_t *e     = s_own_table + off;
+        const uint16_t magic = (uint16_t)(e[0] | e[1] << 8);
+        if (magic == 0xFFFF) {
+            break;
+        }
+        if (magic == 0x50AA && e[2] == ESP_PARTITION_TYPE_APP && e[3] == ESP_PARTITION_SUBTYPE_APP_OTA_0) {
+            return (uint32_t)e[8] | (uint32_t)e[9] << 8 | (uint32_t)e[10] << 16 | (uint32_t)e[11] << 24;
+        }
+    }
+    return 0;
+}
+
+uint32_t ota_layout_reclaim_kb(void)
+{
+    const esp_partition_t *app =
+        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    const uint32_t own = own_table_app_size();
+    return (app && own > app->size) ? (own - app->size) / 1024u : 0;
+}
+
 /* Whether `needle` occurs in the first `limit` bytes of a partition. Read in
  * pieces with an overlap, since mapping a whole app partition costs MMU pages
  * the Zigbee image may need. */
@@ -944,7 +970,13 @@ esp_err_t ota_handle_prepare(httpd_req_t *req)
  * during which the box would be restarting anyway. */
 esp_err_t ota_handle_handoff(httpd_req_t *req)
 {
-    const char *why = request_updater();
+    /* An image `app` cannot hold is refused here, while this one still runs: the
+     * updater finds out only once it has written all that fits over it. The 2 KB
+     * are for the multipart headers around the file. */
+    const esp_partition_t *app =
+        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    const bool  too_big = app && req->content_len > app->size + 2048;
+    const char *why     = too_big ? NULL : request_updater();
     if (why) {
         return respond(req, "500 Internal Server Error", why);
     }
@@ -956,6 +988,11 @@ esp_err_t ota_handle_handoff(httpd_req_t *req)
             break;
         }
         left -= n;
+    }
+    if (too_big) {
+        return respond(req, "413 Content Too Large",
+                       ota_layout_reclaim_kb() ? "this firmware needs the new flash layout first - see docs/updates.md"
+                                               : "this firmware is larger than the app partition");
     }
     httpd_resp_set_hdr(req, "Retry-After", "15");
     esp_err_t sent = respond(req, "503 Service Unavailable",

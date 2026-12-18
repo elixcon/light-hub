@@ -316,8 +316,10 @@ export interface Status {
     /* The updater image verifies; the coordinator hands no update to one that does not. */
     updater_valid?: boolean;
     updater_problem?: string | null;
-    /* "old" until the updater has made room for Zigbee device firmware. */
-    layout?: "current" | "old" };
+    /* "old" until the updater has rewritten the flash to the layout v0.7.0 needs. */
+    layout?: "current" | "old";
+    /* Bytes the firmware's partition holds. */
+    app_size?: number };
   heap?: { free: number; min_free: number; largest: number };
   thermal?: ThermalStatus;
   wled?: WledStatus;

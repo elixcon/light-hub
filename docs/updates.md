@@ -79,23 +79,29 @@ partitions keep their offsets and sizes on purpose, so the paired devices, their
 the curves, the keys and the Wi-Fi credentials all survive a flash. It writes the bootloader, the
 table, the updater and the coordinator. `idf.py updater-flash` writes only the updater.
 
-A coordinator on the previous table, from before 512 KiB was taken off the end of `app` for Zigbee
-device firmware, gets the current one without a cable, in three steps:
+## To v0.7.0 and later without a cable
 
-1. Install the new coordinator as usual. It runs on the old table, and `/api/status` says `"layout":
-   "old"`.
-2. Replace the updater with `elixcon_light_hub_updater.bin` from the same build: *Settings →
-   Firmware → Replace updater*, or `curl -H 'Expect:' -F
-   'file=@build/updater/elixcon_light_hub_updater.bin' http://<box>/api/updater/image`. The
-   coordinator keeps running while it writes and checks the image. A connection lost halfway leaves
-   `"updater_valid": false`, and the coordinator then refuses to hand any update to that updater
-   until it is uploaded again. The same happens with an updater from a build with a different
-   partition table, which would not recognise the flash; `updater_problem` says which.
-3. *Settings → Zigbee device firmware → Restart through the updater*, or `POST /api/updater/run`.
-   The updater recognises the old table as this project's own with a longer `app`, writes the new
-   table and starts the coordinator, which comes back with `"layout": "current"`. Writing the table
-   is one flash sector, and it is the only step a power cut could turn into a cable job.
+v0.7.0 is larger than the `app` partition every release from v0.3.0 to v0.6.1 has, and an updater
+from those releases cannot change the table. v0.6.1 exists to get past that. It is v0.6.0 plus the
+new table, which makes it trust the updater of v0.7.0:
 
-The updater only ever rewrites a table whose other rows are all unchanged and whose new rows lie in
-the space `app` gave up (`cv_relayout_check`, host-tested). It leaves anything else alone. If the
-installed coordinator is larger than the new `app`, the updater keeps the old table.
+1. Download a backup, and install v0.6.1 as usual. `/api/status` then says `"layout": "old"`.
+2. Replace the updater with `elixcon_light_hub_updater-v0.7.0.bin`: *Settings → Firmware → Replace
+   updater*, or `curl -H 'Expect:' -F 'file=@elixcon_light_hub_updater-v0.7.0.bin'
+   http://<box>/api/updater/image`. The coordinator keeps running while it writes and checks the
+   image. A connection lost halfway leaves `"updater_valid": false`, and the coordinator then refuses
+   to hand any update to that updater until it is uploaded again.
+3. *Settings → Firmware → Restart through the updater*, or `POST /api/updater/run`. The updater
+   recognises the old table as this project's own, moves the coordinator down to `0xD0000`, writes
+   the new table and starts the coordinator, which comes back with `"layout": "current"`. Do not cut
+   the power meanwhile: while the table is written, that could turn this into a cable job.
+4. Install v0.7.0 as usual.
+
+Keep to the order. v0.6.0 and older write a v0.7.0 updater if they are given one, but then refuse to
+hand anything to it until their own is back. Given v0.7.0 itself, their updater notices only after
+writing over the coordinator that it does not fit. The lights then stay off until v0.6.1 is uploaded
+to the updater, which stays reachable over Wi-Fi. v0.6.1 refuses such a file before anything is
+written.
+
+Between steps 3 and 4 there is no room for Zigbee device firmware, so devices cannot be updated
+then. A Light Node needs none of this: v0.7.0 fits its old table.

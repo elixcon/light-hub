@@ -39,6 +39,15 @@ async function waitForUpdater(limitMs: number): Promise<boolean> {
   return false;
 }
 
+/* Why a file cannot be installed as the flash is now, or null. The updater would only
+ * find out after writing over the firmware that runs. */
+export function tooLarge(size: number, o: { layout?: string; app_size?: number } | undefined): string | null {
+  if (!o?.app_size || size <= o.app_size) return null;
+  return o.layout === "old"
+    ? "This firmware needs the new flash layout first: follow the steps under Flash layout below."
+    : "This firmware is larger than the space for it.";
+}
+
 export async function uploadFirmware(file: File) {
   const show = (fraction: number | null, message: string) => {
     ota.shown = true;
@@ -111,7 +120,7 @@ export async function uploadFirmware(file: File) {
 }
 
 /* Replacing the updater itself, from the running coordinator - the way a box
- * gets room for Zigbee device firmware without a cable. The coordinator writes
+ * gets a new flash layout without a cable. The coordinator writes
  * elixcon_light_hub_updater.bin into the updater's partition and verifies it; nothing
  * restarts. A connection lost halfway leaves an updater that does not verify,
  * which the coordinator reports and refuses to hand an update to until it is
@@ -185,8 +194,8 @@ export async function runUpdater() {
           ota.busy = false;
           ota.fraction = 1;
           ota.message = s.ota.layout === "current"
-            ? "Back, with room for Zigbee device firmware."
-            : "Back, but the partition table is unchanged — the updater may be too old. Upload this build's updater first.";
+            ? "Back, with the new flash layout. v0.7.0 and later can be installed now."
+            : "Back, but the flash layout is unchanged — the updater is too old. Replace it with the one from v0.7.0 or later first.";
           toast(ota.message);
           setPaused(false);
           refresh();

@@ -75,6 +75,10 @@ const char *ota_updater_problem(void);
  * an updater carrying it counts as knowing this flash. */
 void ota_set_own_table(const uint8_t *table, size_t len);
 
+/* How many KB `app` gains once the updater has rewritten the flash to that table, 0
+ * when it has. */
+uint32_t ota_layout_reclaim_kb(void);
+
 /* The coordinator's routes for replacing the updater, which is how a box gets a
  * new partition table without a cable (see partitions.csv). Both answer JSON.
  * POST /api/updater/image writes an uploaded elixcon_light_hub_updater.bin into the factory

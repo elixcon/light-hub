@@ -33,9 +33,9 @@
 #include "zb_coordinator.h"
 #include "zb_ota.h"
 
-/* partitions.csv as it is flashed, updater row included; main/CMakeLists.txt. */
-extern const uint8_t own_table_start[] asm("_binary_partition_table_full_bin_start");
-extern const uint8_t own_table_end[]   asm("_binary_partition_table_full_bin_end");
+/* The table of v0.7.0 and later, not the one this build is flashed with; partitions-next.csv. */
+extern const uint8_t next_table_start[] asm("_binary_partition_table_next_bin_start");
+extern const uint8_t next_table_end[]   asm("_binary_partition_table_next_bin_end");
 
 static const char *TAG = "main";
 
@@ -88,9 +88,10 @@ void app_main(void)
      * server that reports it. Never fatal: a flash on the older layout has no
      * partition for it, and runs on without device updates. */
     zb_ota_init();
-    /* The table this build was made for, so the updater it ships with is
-     * trusted before that table is on flash - see ota_updater_problem. */
-    ota_set_own_table(own_table_start, (size_t)(own_table_end - own_table_start));
+    /* So that the updater of v0.7.0 and later is trusted while this flash still has
+     * the older table, which it rewrites. An updater that knows the table on flash
+     * is trusted as well - see ota_updater_problem. */
+    ota_set_own_table(next_table_start, (size_t)(next_table_end - next_table_start));
     /* Before the web server, which asks it about every request. */
     ESP_ERROR_CHECK(auth_init());
 

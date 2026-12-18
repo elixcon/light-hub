@@ -126,7 +126,7 @@ const remotes = [{ seq: 9, ieee: devices[3].ieee, ep: 1, key: 0, event: "click",
 const auth = { mode: "open", authorized: true, keys: 0, failsafe_left_s: 0, current: null };
 /* The one Zigbee device image. MOCK_LAYOUT=old shows a box whose updater has
  * not made room yet. A notified device "downloads" it over a minute. */
-const zota = { layout: process.env.MOCK_LAYOUT === "old" ? "old" : "current", image: null, target: null, transfer: null, queries: 3, refused: 3, error: null,
+const zota = { layout: process.env.MOCK_LAYOUT === "next" ? "current" : "old", image: null, target: null, transfer: null, queries: 3, refused: 3, error: null,
   last_query: { ieee: devices[1].ieee, short_addr: 0xa2b4, manufacturer_code: 0x110c, image_type: 3, file_version: 0x01020509, s_ago: 3600, answer: "no image stored" } };
 const ROOM = 524288;
 function zotaStatus() {
@@ -135,8 +135,8 @@ function zotaStatus() {
     t.offset = Math.min(t.size, Math.round(((now - t.started) / 60000) * t.size));
     if (t.offset >= t.size) { t.status = 0; zota.target = null; const d = devices.find((x) => x.ieee === t.ieee); if (d?.ota) d.ota.file_version = t.to_version; }
   }
-  const state = zota.layout === "old" ? "no_partition" : t && t.status === null ? "serving" : !zota.image ? "idle" : t ? (t.status === 0 ? "finished" : "failed") : "ready";
-  return { state, room: zota.layout === "old" ? 0 : ROOM, image: zota.image, error: zota.error, target: zota.target,
+  const state = zota.layout === "current" ? "no_partition" : t && t.status === null ? "serving" : !zota.image ? "idle" : t ? (t.status === 0 ? "finished" : "failed") : "ready";
+  return { state, room: zota.layout === "current" ? 0 : ROOM, image: zota.image, error: zota.error, target: zota.target,
     transfer: t && { ieee: t.ieee, short_addr: t.short_addr, from_version: t.from_version, to_version: t.to_version, device_version: devices.find((x) => x.ieee === t.ieee)?.ota?.file_version ?? null, offset: t.offset, size: t.size,
       started_s_ago: Math.round((now - t.started) / 1000), progress_s_ago: 0, status: t.status },
     queries: zota.queries, refused: zota.refused, last_query: zota.last_query };
@@ -185,7 +185,7 @@ const surveyNow = () => {
 };
 const status = () => ({ name: "Living Room Hub", wifi: { mode: wifiMode, connected: true, ssid: "elixcon", ip: "192.168.1.42", hostname: "living-room-hub", rssi: -61, channel: 6, weak_uplink: false, temporary_hotspot: false },
   zigbee: { network_up: true, pan_id: 0x5fb3, channel: (moveNow(), zbChannel), channel_move: moveNow(), permit_join_remaining_s: Math.max(0, Math.round((permit - Date.now()) / 1000)), ieee: "0x404ccafffe5a1b2c", radio: { cmd_undelivered: 0, read_undelivered: 1, cmd_retried_later: 0, went_quiet: 0, corrections: 0, gate_timeouts: 0 }, ota: zotaStatus() },
-  device_count: devices.length, uptime_s: Math.round((Date.now() - boot) / 1000) + 5000, version: "mock-1", build: "deadbeef", ota: { partition: "app", pending_verify: false, updater: "mock-updater-1", updater_valid: true, updater_problem: null, layout: zota.layout }, heap: { free: 120000, min_free: 84000, largest: 82000 },
+  device_count: devices.length, uptime_s: Math.round((Date.now() - boot) / 1000) + 5000, version: "mock-1", build: "deadbeef", ota: { partition: "app", pending_verify: false, updater: "mock-updater-1", updater_valid: true, updater_problem: null, layout: zota.layout, app_size: zota.layout === "old" ? 0x260000 : 0x330000 }, heap: { free: 120000, min_free: 84000, largest: 82000 },
   thermal: thermalCfg.gpio === null ? { state: "off", temp_c: null, max_c: null, trip_c: thermalCfg.trip_c, release_c: thermalCfg.trip_c - 5, trips: 0, mv: -1, held: false }
     : { state: 41.3 >= thermalCfg.trip_c ? "hot" : "ok", temp_c: 41.3, max_c: 52, trip_c: thermalCfg.trip_c, release_c: thermalCfg.trip_c - 5, trips: 0, mv: 1120, held: 41.3 >= thermalCfg.trip_c } });
 let thermalCfg = { gpio: null, b: 3350, r0_ohm: 10000, rs_ohm: 10000, ntc_to: "gnd", trip_c: 75, adc_pins: [0, 1, 2, 3, 4, 5, 6] };
@@ -382,7 +382,7 @@ http.createServer(async (req, res) => {
   }
   if (u.pathname === "/api/zigbee/ota" && m === "GET") return json(res, 200, zotaStatus());
   if (u.pathname === "/api/zigbee/ota/image" && m === "POST") {
-    if (zota.layout === "old") return json(res, 409, { error: "this flash has no zb_ota partition yet - see Settings" });
+    if (zota.layout === "current") return json(res, 409, { error: "this flash has no zb_ota partition yet - see Settings" });
     const buf = await rawBody(req); const at = buf.indexOf(Buffer.from([0x1e, 0xf1, 0xee, 0x0b]));
     if (at < 0) { zota.error = "not a Zigbee OTA file (no 0x0BEEF11E header)"; return json(res, 400, { error: zota.error }); }
     const total = buf.readUInt32LE(at + 52);

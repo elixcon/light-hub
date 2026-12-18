@@ -18,7 +18,7 @@
 	import { api, post } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
-	import { ota, uploadFirmware, uploadUpdater, runUpdater } from "$lib/ota.svelte.ts";
+	import { ota, tooLarge, uploadFirmware, uploadUpdater, runUpdater } from "$lib/ota.svelte.ts";
 	import { zbota, askEveryone, removeImage, cancelTarget, transferText } from "$lib/zbota.svelte.ts";
 	import { kb, versionText } from "$lib/zbota.ts";
 	import { backup, downloadBackup, readBackup } from "$lib/backup.svelte.ts";
@@ -49,8 +49,8 @@
 		updaterInput.value = "";
 		if (file) uploadUpdater(file);
 	}
-	async function makeRoom() {
-		if (!(await confirm("Restart through the updater so it can make room for Zigbee device firmware? The lights do not respond for about a minute.", { confirmLabel: "Restart" }))) return;
+	async function changeLayout() {
+		if (!(await confirm("Restart through the updater to change the flash layout? Nothing stored is lost; the lights do not respond for about a minute. Do not cut the power meanwhile.", { confirmLabel: "Restart" }))) return;
 		runUpdater();
 	}
 
@@ -177,7 +177,9 @@
 	function pickFile() {
 		const file = fileInput.files?.[0];
 		fileInput.value = "";   /* picking the same file twice in a row still fires */
-		if (file) uploadFirmware(file);
+		const why = file && tooLarge(file.size, s?.ota);
+		if (why) toast(why);
+		else if (file) uploadFirmware(file);
 	}
 
 	/* The configuration file. Which secrets go in is this browser's choice,
@@ -365,10 +367,22 @@
 		{/if}
 		<input type="file" accept=".bin,application/octet-stream" hidden bind:this={updaterInput} onchange={pickUpdater} />
 		<div class="text-muted-foreground text-xs">
-			Updater {s?.ota?.updater ?? "unknown"}. The updater is the small second firmware that installs this one. Replace it only with the elixcon_light_hub_updater.bin built alongside the firmware; the coordinator keeps running while it is written.
+			Updater {s?.ota?.updater ?? "unknown"}. The updater is the small second firmware that installs this one. Replace it only with the elixcon_light_hub_updater.bin built alongside the firmware{oldLayout ? ", or with a newer one to change the flash layout as described below" : ""}; the coordinator keeps running while it is written.
 		</div>
 		<div><Button variant="ghost" size="sm" disabled={ota.busy} onclick={() => updaterInput.click()}>Replace updater…</Button></div>
 		<OtaProgress />
+		{#if oldLayout}
+			<div class="border-border flex flex-col gap-2 border-t pt-3 text-sm">
+				<h3 class="font-medium">Flash layout</h3>
+				<p>v0.7.0 and later need more room than this flash layout gives the firmware. It can be changed without a cable, and nothing stored is lost:</p>
+				<ol class="text-muted-foreground list-decimal space-y-1 pl-5 text-xs">
+					<li>Replace the updater, above, with the elixcon_light_hub_updater file from v0.7.0 or later.</li>
+					<li>Restart through the updater.</li>
+					<li>Update the firmware to that version.</li>
+				</ol>
+				<div><Button variant="outline" size="sm" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={changeLayout}>Restart through the updater</Button></div>
+			</div>
+		{/if}
 	</Card.Content>
 </Card.Root>
 
@@ -378,14 +392,8 @@
 		<Card.Description>Lamps, plugs and remotes get their firmware from the Zigbee2MQTT collection: open a device and check for updates. Its page downloads the image and hands it to the coordinator, which sends it over Zigbee — that takes a quarter of an hour or more, and the device keeps working until it restarts at the end.</Card.Description>
 	</Card.Header>
 	<Card.Content class="flex flex-col gap-3 text-sm">
-		{#if oldLayout}
-			<p>This coordinator has no room for device firmware yet. The updater makes it, by shortening the coordinator's own partition — nothing stored is lost.</p>
-			<ol class="text-muted-foreground list-decimal space-y-1 pl-5 text-xs">
-				<li>Install this firmware as usual (done, if you are reading this).</li>
-				<li>Replace the updater with the elixcon_light_hub_updater.bin from the same build, under Firmware above.</li>
-				<li>Restart through the updater.</li>
-			</ol>
-			<div><Button variant="outline" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={makeRoom}>Restart through the updater</Button></div>
+		{#if zo && zo.state === "no_partition"}
+			<p class="text-muted-foreground">The new flash layout has no room for device firmware in this version. v0.7.0 and later need none.</p>
 		{:else if zo}
 			{#if zo.image}
 				<dl class="text-muted-foreground grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
