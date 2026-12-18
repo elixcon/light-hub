@@ -2,6 +2,7 @@
 # CI and a fresh clone build from sdkconfig.defaults; sdkconfig is generated from
 # it and holds whatever menuconfig changed locally.
 /build/
+/build-defaults/
 /updater/build/
 /node/build/
 managed_components/
