@@ -6,7 +6,8 @@
  * shared state is single 32-bit words instead, each write atomic on this core,
  * and the one word both sides may clear is cleared by compare-and-swap. The
  * abort-event enable is a read-modify-write of a register both sides change, so
- * that alone is done with interrupts off (s_reg_lock), calling nothing. */
+ * that alone is done with interrupts off (s_reg_lock), calling nothing; under
+ * the radio mux it is the mux's, done inside that spinlock. */
 #include "radio_ed.h"
 
 #include "freertos/FreeRTOS.h"
@@ -35,12 +36,6 @@ static const char *TAG = "radio_ed";
 /* The reading reported for a scan given up on: below anything a radio measures. */
 #define ED_NO_READING   INT8_MIN
 
-/* The two ways the radio ends a scan early. The driver enables neither event,
- * so either one ends the scan in the hardware with no interrupt at all - no done,
- * no failure - and the stack waits for ever. They are enabled while a scan runs
- * and only then: the driver asserts on one arriving in any other state. */
-#define ED_ABORTS (BIT(IEEE802154_RX_ABORT_BY_ED_ABORT - 1) | BIT(IEEE802154_RX_ABORT_BY_ED_COEX_REJECT - 1))
-
 static volatile uint32_t s_started_ms;    /* this attempt; 0 when no scan is outstanding */
 static volatile uint32_t s_asked_ms;      /* when the stack asked for it */
 static volatile uint32_t s_duration;
@@ -50,7 +45,33 @@ static volatile uint32_t s_duration;
 static volatile bool     s_live;
 static volatile bool     s_refused;       /* start again at the next tick */
 static radio_ed_stats_t  s_stats;
-static portMUX_TYPE      s_reg_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* The two ways the radio ends a scan early. The driver enables neither event,
+ * so either one ends the scan in the hardware with no interrupt at all - no done,
+ * no failure - and the stack waits for ever. They are enabled while a scan runs
+ * and only then: the driver asserts on one arriving in any other state. The
+ * radio mux, where there is one, does that itself for each scan it starts: it
+ * alone knows whether the radio is in one, or in a TX of OpenThread's. */
+#if CONFIG_IEEE802154_RADIO_MUX
+static inline void aborts_enable(bool on)
+{
+    (void)on;
+}
+
+/* ed_failed() comes for either stack's scan. */
+static inline bool scan_is_ours(void)
+{
+    return esp_ieee802154_mux_ed_is_hw_active();
+}
+#else
+#define ED_ABORTS (BIT(IEEE802154_RX_ABORT_BY_ED_ABORT - 1) | BIT(IEEE802154_RX_ABORT_BY_ED_COEX_REJECT - 1))
+
+static portMUX_TYPE s_reg_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static inline bool scan_is_ours(void)
+{
+    return true;
+}
 
 static IRAM_ATTR void aborts_enable(bool on)
 {
@@ -62,6 +83,7 @@ static IRAM_ATTR void aborts_enable(bool on)
     }
     portEXIT_CRITICAL_SAFE(&s_reg_lock);
 }
+#endif
 
 /* Never 0, which means "none outstanding". Wraps after 49 days, harmlessly. */
 static IRAM_ATTR uint32_t now_ms(void)
@@ -99,14 +121,7 @@ static IRAM_ATTR esp_err_t start_scan(uint32_t duration)
     s_refused    = false;
     s_live       = true;    /* before the driver sets its antenna bid for it */
     s_started_ms = now_ms();
-#if CONFIG_IEEE802154_RADIO_MUX
-    /* Under the radio mux, let the mux enable ED_ABORTS atomically inside its
-     * radio spinlock ONLY when a genuine hardware ED scan starts — never while
-     * OpenThread is running a TX with CCA (whose COEX_REJECT would assert). */
-    esp_ieee802154_mux_set_zb_ed_abort_mask(ED_ABORTS);
-#else
     aborts_enable(true);
-#endif
     const esp_err_t err = __real_esp_ieee802154_energy_detect(duration);
     if (err != ESP_OK) {
         s_live    = false;
@@ -117,7 +132,6 @@ static IRAM_ATTR esp_err_t start_scan(uint32_t duration)
     else if (!esp_ieee802154_mux_ed_is_hw_active()) {
         /* Virtualized off-channel scan: hardware is not running ED. */
         s_live = false;
-        aborts_enable(false);
     }
 #endif
     return err;
@@ -133,8 +147,8 @@ IRAM_ATTR esp_err_t __wrap_esp_ieee802154_energy_detect(uint32_t duration)
 #if CONFIG_IEEE802154_RADIO_MUX
     if (err == ESP_ERR_INVALID_STATE) {
         /* Radio is momentarily busy with OpenThread TX: leave the scan
-         * outstanding with s_refused = true (ED_ABORTS off) so watch_cb
-         * retries a real hardware ED scan on the next tick. */
+         * outstanding with s_refused = true so watch_cb retries a real
+         * hardware ED scan on the next tick. */
         return ESP_OK;
     }
 #endif
@@ -163,13 +177,15 @@ IRAM_ATTR void __wrap_esp_ieee802154_energy_detect_done(int8_t power)
  * waiting for it to be overdue. */
 IRAM_ATTR void __wrap_esp_ieee802154_ed_failed(uint16_t error)
 {
-    s_stats.refused++;
-    if (ieee802154_ll_get_rx_abort_reason() == IEEE802154_RX_ABORT_BY_ED_COEX_REJECT) {
-        s_stats.refused_coex++;
+    if (scan_is_ours()) {
+        s_stats.refused++;
+        if (ieee802154_ll_get_rx_abort_reason() == IEEE802154_RX_ABORT_BY_ED_COEX_REJECT) {
+            s_stats.refused_coex++;
+        }
+        s_live    = false;
+        s_refused = true;
+        aborts_enable(false);
     }
-    s_live    = false;
-    s_refused = true;
-    aborts_enable(false);
     __real_esp_ieee802154_ed_failed(error);
 }
 

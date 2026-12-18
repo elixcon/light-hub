@@ -19,17 +19,14 @@ extern "C" {
 typedef enum {
     ESP_IEEE802154_MUX_OT = ESP_IEEE802154_MULTIPAN_0,
     ESP_IEEE802154_MUX_ZB = ESP_IEEE802154_MULTIPAN_1,
-    ESP_IEEE802154_MUX_CLIENT_COUNT = 2,
 } esp_ieee802154_mux_client_t;
 
 typedef struct {
     uint32_t tx_ok[2];
     uint32_t tx_fail[2];
     uint32_t tx_queued[2];
-    uint32_t tx_dropped_offch[2];
     uint32_t rx_routed[2];
     uint32_t rx_shared;
-    uint32_t ed_virtualized[2];
     uint8_t  locked_channel;
     uint8_t  hw_channel;
     bool     survey_active;
@@ -38,11 +35,9 @@ typedef struct {
 /* Channel lock & coordinated channel survey / migration control. */
 void    esp_ieee802154_mux_lock_channel(uint8_t channel);
 void    esp_ieee802154_mux_unlock_channel(void);
-uint8_t esp_ieee802154_mux_get_locked_channel(void);
 void    esp_ieee802154_mux_set_transition_channel(uint8_t old_ch, uint8_t new_ch);
 void    esp_ieee802154_mux_set_survey_mode(bool active, uint8_t home_channel);
 void    esp_ieee802154_mux_get_stats(esp_ieee802154_mux_stats_t *out);
-void    esp_ieee802154_mux_set_zb_ed_abort_mask(uint32_t abort_mask);
 bool    esp_ieee802154_mux_ed_is_hw_active(void);
 
 /* Client-indexed virtualized radio API. */

@@ -17,7 +17,8 @@
  * says.
  *
  * So the scan the stack asked for is watched between the two (linker --wrap,
- * main/CMakeLists.txt): the two abort events are enabled while it runs, so a
+ * main/CMakeLists.txt): the two abort events are enabled while it runs (by the
+ * radio mux in components/ieee802154, where that is built in), so a
  * refusal arrives as esp_ieee802154_ed_failed() (which the stack does not
  * implement) and is started again at the next tick; one outstanding for well
  * past its duration is started again too; and one that has still not finished

@@ -8,12 +8,15 @@
  *   - All shared mux state is protected by ieee802154_enter_critical() /
  *     ieee802154_exit_critical() (which masks radio interrupts on single-core
  *     ESP32-C6 and nests safely with esp_ieee802154_dev.c's ISR).
- *   - Queued TX frames are NEVER started inside ieee802154_mux_isr_transmit_*
+ *   - A waiting TX frame is NEVER started inside ieee802154_mux_isr_transmit_*
  *     because esp_ieee802154_dev.c runs next_operation() -> enable_rx() at the
  *     end of ieee802154_isr(). Instead, the ISR wakes a dedicated high-priority
  *     worker task ("i154_mux") via vTaskNotifyGiveFromISR(), which starts the
- *     next queued TX cleanly in task context without starving behind low-prio
+ *     next waiting TX cleanly in task context without starving behind low-prio
  *     tasks or sharing the 2 KiB Tmr Svc stack.
+ *   - The radio does one thing at a time, for one client: a TX (s_tx_active) or
+ *     an energy scan (s_ed_active). mux_ed_start_locked() and mux_ed_ended()
+ *     are the only places a scan begins and ends.
  *   - Shared RX frames (broadcast PAN 0xFFFF, beacons, or promiscuous fan-out)
  *     are tracked by per-client bitmask in s_shared_rx[] BEFORE invoking
  *     callbacks so synchronous receive_handle_done() inside a callback cannot
@@ -214,6 +217,30 @@ static bool mux_tx_channel_matches_hw(uint8_t client_ch, uint8_t hw_ch)
     return (client_ch == 0 || hw_ch == 0 || client_ch == hw_ch);
 }
 
+/* Whose waiting frame the radio takes next. A client has one frame waiting at
+ * most, so the order of two is all there is to keep: the one that asked first
+ * goes first, and a busy Zigbee fan-out never starves Thread. While anyone
+ * waits, `first` is one of those waiting. */
+typedef struct {
+    uint8_t waiting;    /* bit per client */
+    uint8_t first;
+} mux_turns_t;
+
+/* A client already waiting keeps its turn. */
+static void mux_turns_join(mux_turns_t *t, uint8_t client)
+{
+    if (!t->waiting) {
+        t->first = client;
+    }
+    t->waiting |= (uint8_t)(1u << client);
+}
+
+static void mux_turns_leave(mux_turns_t *t, uint8_t client)
+{
+    t->waiting &= (uint8_t)~(1u << client);
+    t->first = (uint8_t)(client ^ 1u);
+}
+
 /* >>> end host-test region: radio-mux <<< */
 
 #ifndef ZBC_HOST_TEST
@@ -226,6 +253,14 @@ typedef struct {
 } mux_tx_sec_t;
 
 typedef struct {
+    const uint8_t *frame;
+    bool          cca;
+    bool          timed;
+    uint32_t      time;
+    mux_tx_sec_t  sec;
+} mux_tx_req_t;
+
+typedef struct {
     bool                           enabled;
     bool                           want_rx;
     bool                           promiscuous;
@@ -233,34 +268,38 @@ typedef struct {
     bool                           coordinator;
     uint8_t                        channel;
     uint16_t                       panid;
-    esp_ieee802154_event_cb_list_t cbs;
-    bool                           has_cbs;
-    mux_tx_sec_t                   tx_sec;
-} mux_client_t;
+    esp_ieee802154_event_cb_list_t cbs;         /* NULL: not interested in that event */
+    mux_tx_sec_t                   tx_sec;      /* staged for the next frame it sends */
+    mux_tx_req_t                   tx_wait;     /* its frame waiting for the radio, while in s_tx_turns */
 
-typedef struct {
-    bool                        valid;
-    esp_ieee802154_mux_client_t client;
-    const uint8_t               *frame;
-    bool                        cca;
-    bool                        timed;
-    uint32_t                    time;
-    mux_tx_sec_t                sec;
-} mux_tx_req_t;
+    /* Answers the worker gives, because giving them from inside the client's own
+     * call would re-enter its stack. */
+    const uint8_t                  *tx_refused; /* report this frame as TX_ERR_CCA_BUSY */
+    bool                           ed_answered; /* report ed_power as a scan's reading */
+    int8_t                         ed_power;
+} mux_client_t;
 
 typedef struct {
     const uint8_t *frame;
     uint8_t       ref_mask;
 } mux_shared_rx_t;
 
-typedef struct {
-    bool    pending;
-    int8_t  power;
-} mux_virt_ed_t;
+/* esp-zigbee-lib registers no callbacks: it defines the driver's own event
+ * functions. Naming them here keeps the link's --wrap hooks on them in effect
+ * (main/radio_ed.c, main/radio_coex.c). No Enh-ACK generator: that is
+ * OpenThread's alone, see ieee802154_mux_isr_enh_ack_generator(). */
+#define MUX_ZB_EVENT_FUNCTIONS {                            \
+        .rx_done_cb     = esp_ieee802154_receive_done,      \
+        .rx_sfd_done_cb = esp_ieee802154_receive_sfd_done,  \
+        .tx_done_cb     = esp_ieee802154_transmit_done,     \
+        .tx_failed_cb   = esp_ieee802154_transmit_failed,   \
+        .tx_sfd_done_cb = esp_ieee802154_transmit_sfd_done, \
+        .ed_done_cb     = esp_ieee802154_energy_detect_done, \
+    }
 
 static mux_client_t s_client[MUX_CLIENT_N] = {
     [ESP_IEEE802154_MUX_OT] = { .panid = MUX_PAN_BROADCAST },
-    [ESP_IEEE802154_MUX_ZB] = { .panid = MUX_PAN_BROADCAST },
+    [ESP_IEEE802154_MUX_ZB] = { .panid = MUX_PAN_BROADCAST, .cbs = MUX_ZB_EVENT_FUNCTIONS },
 };
 
 static uint8_t s_enable_count = 0;
@@ -275,11 +314,7 @@ static uint8_t s_survey_home_ch = 0;
 /* TX arbitration state. */
 static bool                        s_tx_active = false;
 static esp_ieee802154_mux_client_t s_tx_owner  = ESP_IEEE802154_MUX_ZB;
-static const uint8_t               *s_tx_frame = NULL;
-static mux_tx_req_t                s_tx_queue[MUX_CLIENT_N];
-static uint8_t                     s_tx_q_head = 0;
-static uint8_t                     s_tx_q_count = 0;
-static bool                        s_tx_drain_pending = false;
+static mux_turns_t                 s_tx_turns;
 
 /* Enh-ACK generation state (tracks HW TX_SFD_DONE ownership for Enh-ACKs). */
 static bool          s_in_enh_ack_gen   = false;
@@ -288,25 +323,21 @@ static const uint8_t *s_last_enhack_buf = NULL;
 /* Energy detect arbitration state. */
 static bool                        s_ed_active = false;
 static esp_ieee802154_mux_client_t s_ed_owner  = ESP_IEEE802154_MUX_ZB;
-static mux_virt_ed_t               s_virt_ed[MUX_CLIENT_N];
-static bool                        s_virt_ed_pending = false;
-static uint32_t                    s_zb_ed_abort_mask = 0;
 
-/* Dedicated high-priority worker task for queued TX & deferred virtual events. */
+/* The two ways the radio ends a scan early. The driver enables neither event,
+ * so either one would end the scan in the hardware with no interrupt at all.
+ * They are on while a scan runs and only then: the driver asserts on one
+ * arriving in any other state, a TX with CCA included. */
+#define MUX_ED_ABORTS (BIT(IEEE802154_RX_ABORT_BY_ED_ABORT - 1) | BIT(IEEE802154_RX_ABORT_BY_ED_COEX_REJECT - 1))
+
+/* Dedicated high-priority worker task for waiting TX & deferred answers. */
 #define MUX_WORKER_PRIO   18
 #define MUX_WORKER_STACK  2048    /* 0.5 KB used */
-static TaskHandle_t s_mux_task = NULL;
+static TaskHandle_t s_mux_task     = NULL;
+static bool         s_work_pending = false;
 
 /* Shared RX buffer reference table (only populated for 2-client fan-out). */
 static mux_shared_rx_t s_shared_rx[CONFIG_IEEE802154_RX_BUFFER_SIZE];
-
-/* Deferred off-channel TX fail notifications (avoid synchronous re-entry). */
-typedef struct {
-    bool                       pending;
-    const uint8_t              *frame;
-    esp_ieee802154_tx_error_t  err;
-} mux_virt_tx_fail_t;
-static mux_virt_tx_fail_t s_virt_tx_fail[MUX_CLIENT_N];
 
 /* Diagnostic counters. */
 static esp_ieee802154_mux_stats_t s_stats;
@@ -346,161 +377,111 @@ static void mux_sync_hw_flags_locked(void)
     ieee802154_pib_set_coordinator(any_coord);
 }
 
-static void IRAM_ATTR mux_dispatch_tx_done(esp_ieee802154_mux_client_t client,
-                                           const uint8_t *frame, const uint8_t *ack,
-                                           esp_ieee802154_frame_info_t *ack_info)
-{
-    s_stats.tx_ok[client]++;
-    if (s_client[client].has_cbs) {
-        if (s_client[client].cbs.tx_done_cb) {
-            s_client[client].cbs.tx_done_cb(frame, ack, ack_info);
-        }
-    } else if (client == ESP_IEEE802154_MUX_ZB) {
-        esp_ieee802154_transmit_done(frame, ack, ack_info);
-    } else if (ack) {
-        ieee802154_receive_handle_done(ack);
-    }
-}
-
 static void IRAM_ATTR mux_dispatch_tx_failed(esp_ieee802154_mux_client_t client,
                                              const uint8_t *frame,
                                              esp_ieee802154_tx_error_t error)
 {
     s_stats.tx_fail[client]++;
-    if (s_client[client].has_cbs) {
-        if (s_client[client].cbs.tx_failed_cb) {
-            s_client[client].cbs.tx_failed_cb(frame, error);
-        }
-    } else if (client == ESP_IEEE802154_MUX_ZB) {
-        esp_ieee802154_transmit_failed(frame, error);
+    if (s_client[client].cbs.tx_failed_cb) {
+        s_client[client].cbs.tx_failed_cb(frame, error);
     }
 }
 
 static void IRAM_ATTR mux_dispatch_ed_done(esp_ieee802154_mux_client_t client, int8_t power)
 {
-    if (s_client[client].has_cbs) {
-        if (s_client[client].cbs.ed_done_cb) {
-            s_client[client].cbs.ed_done_cb(power);
-        }
-    } else if (client == ESP_IEEE802154_MUX_ZB) {
-        esp_ieee802154_energy_detect_done(power);
+    if (s_client[client].cbs.ed_done_cb) {
+        s_client[client].cbs.ed_done_cb(power);
     }
 }
 
-static void mux_start_tx_locked(const mux_tx_req_t *req);
-static void mux_schedule_work_from_isr(void);
-static void mux_schedule_work_from_task(void);
-
-/* Pops and starts the oldest queued TX (FIFO fairness). Must be called under
- * ieee802154_enter_critical() when !s_tx_active && !s_ed_active. Returns true
- * if a queued frame was started on hardware. */
-static bool mux_try_pop_and_start_tx_locked(void)
+/* Wakes the worker, from a task or from the radio ISR. */
+static void IRAM_ATTR mux_schedule_work(void)
 {
-    while (!s_tx_active && !s_ed_active && s_tx_q_count > 0 && s_enable_count > 0) {
-        mux_tx_req_t req = s_tx_queue[s_tx_q_head];
-        s_tx_queue[s_tx_q_head].valid = false;
-        s_tx_q_head = (uint8_t)((s_tx_q_head + 1u) % MUX_CLIENT_N);
-        s_tx_q_count--;
-
-        if (!req.valid || !s_client[req.client].enabled) {
-            continue;
-        }
-        uint8_t hw_ch = ieee802154_pib_get_channel();
-        if (!mux_tx_channel_matches_hw(s_client[req.client].channel, hw_ch)) {
-            s_stats.tx_dropped_offch[req.client]++;
-            mux_dispatch_tx_failed(req.client, req.frame, ESP_IEEE802154_TX_ERR_CCA_BUSY);
-            continue;
-        }
-        mux_start_tx_locked(&req);
-        return true;
-    }
-    return false;
-}
-
-/* Dedicated high-priority worker: drains queued TX requests and deferred
- * virtual ED / off-channel TX fail notifications cleanly in task context AFTER
- * radio ISR next_operation() has completed. */
-static void mux_worker_task(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-        ieee802154_enter_critical();
-        s_tx_drain_pending = false;
-        s_virt_ed_pending  = false;
-
-        /* 1. Deliver deferred virtualized energy-detect completions. */
-        for (int i = 0; i < MUX_CLIENT_N; i++) {
-            if (s_virt_ed[i].pending) {
-                int8_t pwr = s_virt_ed[i].power;
-                s_virt_ed[i].pending = false;
-                mux_dispatch_ed_done((esp_ieee802154_mux_client_t)i, pwr);
-            }
-        }
-
-        /* 2. Deliver deferred off-channel TX failures. */
-        for (int i = 0; i < MUX_CLIENT_N; i++) {
-            if (s_virt_tx_fail[i].pending) {
-                const uint8_t *f = s_virt_tx_fail[i].frame;
-                esp_ieee802154_tx_error_t e = s_virt_tx_fail[i].err;
-                s_virt_tx_fail[i].pending = false;
-                mux_dispatch_tx_failed((esp_ieee802154_mux_client_t)i, f, e);
-            }
-        }
-
-        /* 3. Launch next queued TX if radio is no longer busy with TX or ED. */
-        (void)mux_try_pop_and_start_tx_locked();
-
-        ieee802154_exit_critical();
-    }
-}
-
-static void IRAM_ATTR mux_schedule_work_from_isr(void)
-{
-    if (s_tx_drain_pending || !s_mux_task) {
+    if (s_work_pending || !s_mux_task) {
         return;
     }
-    s_tx_drain_pending = true;
-    BaseType_t woken = pdFALSE;
-    vTaskNotifyGiveFromISR(s_mux_task, &woken);
-    if (woken == pdTRUE) {
-        portYIELD_FROM_ISR();
-    }
-}
-
-static void mux_schedule_work_from_task(void)
-{
-    if (s_tx_drain_pending || !s_mux_task) {
-        return;
-    }
-    s_tx_drain_pending = true;
-    xTaskNotifyGive(s_mux_task);
-}
-
-static void mux_schedule_work_auto(void)
-{
+    s_work_pending = true;
     if (xPortInIsrContext()) {
-        mux_schedule_work_from_isr();
+        BaseType_t woken = pdFALSE;
+        vTaskNotifyGiveFromISR(s_mux_task, &woken);
+        if (woken == pdTRUE) {
+            portYIELD_FROM_ISR();
+        }
     } else {
-        mux_schedule_work_from_task();
+        xTaskNotifyGive(s_mux_task);
     }
 }
 
-/* Must be called with ieee802154_enter_critical() held. */
-static void mux_start_tx_locked(const mux_tx_req_t *req)
+/* A TX or a scan is over: let the worker start a frame that waited for it. */
+static void IRAM_ATTR mux_radio_freed(void)
+{
+    if (s_tx_turns.waiting) {
+        mux_schedule_work();
+    }
+}
+
+/* Everything below named *_locked runs under ieee802154_enter_critical(). */
+
+/* Whether the radio is on the channel this client believes it is on. Not so
+ * while Zigbee surveys, or when the client picked a channel the lock refused. */
+static bool mux_on_channel_locked(esp_ieee802154_mux_client_t client)
+{
+    return mux_tx_channel_matches_hw(s_client[client].channel, ieee802154_pib_get_channel());
+}
+
+/* The client's stack backs off and tries again, as for a busy channel. */
+static void mux_refuse_tx_locked(esp_ieee802154_mux_client_t client, const uint8_t *frame)
+{
+    s_client[client].tx_refused = frame;
+    mux_schedule_work();
+}
+
+static void mux_answer_ed_locked(esp_ieee802154_mux_client_t client, int8_t power)
+{
+    s_client[client].ed_power    = power;
+    s_client[client].ed_answered = true;
+    mux_schedule_work();
+}
+
+static void IRAM_ATTR mux_ed_ended(void)
+{
+    s_ed_active = false;
+    ieee802154_ll_disable_rx_abort_events(MUX_ED_ABORTS);
+    mux_radio_freed();
+}
+
+static esp_err_t mux_ed_start_locked(esp_ieee802154_mux_client_t client, uint32_t duration)
+{
+    s_ed_active = true;
+    s_ed_owner  = client;
+    ieee802154_ll_enable_rx_abort_events(MUX_ED_ABORTS);
+    esp_err_t err = ieee802154_energy_detect(duration);
+    if (err != ESP_OK) {
+        mux_ed_ended();
+    }
+    return err;
+}
+
+/* Anything else a client asks of the radio ends its own scan, silently, as in
+ * the stock driver - a new scan included, which is how radio_ed.c replaces one
+ * that never finished. The radio goes back to receiving at once, so that it is
+ * never left in a scan nobody is told about. */
+static void mux_ed_cancel_own_locked(esp_ieee802154_mux_client_t client)
+{
+    if (s_ed_active && s_ed_owner == client) {
+        mux_ed_ended();
+        (void)ieee802154_receive();
+    }
+}
+
+static void mux_start_tx_locked(esp_ieee802154_mux_client_t client, mux_tx_req_t *req)
 {
     s_tx_active = true;
-    s_tx_owner  = req->client;
-    s_tx_frame  = req->frame;
+    s_tx_owner  = client;
 
     /* Isolate HW TX encryption registers between stacks. */
     if (req->sec.valid && req->sec.frame == req->frame) {
-        uint8_t key[IEEE802154_SECURITY_KEY_SIZE];
-        uint8_t addr[IEEE802154_SECURITY_ADDR_SIZE];
-        memcpy(key, req->sec.key, sizeof(key));
-        memcpy(addr, req->sec.addr, sizeof(addr));
-        ieee802154_transmit_security_config(req->sec.frame, key, addr);
+        ieee802154_transmit_security_config(req->sec.frame, req->sec.key, req->sec.addr);
     } else {
         ieee802154_sec_clear();
     }
@@ -514,25 +495,47 @@ static void mux_start_tx_locked(const mux_tx_req_t *req)
     }
 }
 
-static bool mux_enqueue_tx_locked(const mux_tx_req_t *req)
+/* Starts the frame that has waited longest, if the radio has nothing to do. */
+static void mux_start_waiting_tx_locked(void)
 {
-    /* Replace an existing queued entry for the same client if present. */
-    for (uint8_t i = 0; i < s_tx_q_count; i++) {
-        uint8_t idx = (uint8_t)((s_tx_q_head + i) % MUX_CLIENT_N);
-        if (s_tx_queue[idx].valid && s_tx_queue[idx].client == req->client) {
-            s_tx_queue[idx] = *req;
-            s_stats.tx_queued[req->client]++;
-            return true;
+    while (s_tx_turns.waiting && !s_tx_active && !s_ed_active) {
+        const esp_ieee802154_mux_client_t client = (esp_ieee802154_mux_client_t)s_tx_turns.first;
+        mux_turns_leave(&s_tx_turns, (uint8_t)client);
+        if (mux_on_channel_locked(client)) {
+            mux_start_tx_locked(client, &s_client[client].tx_wait);
+        } else {
+            mux_dispatch_tx_failed(client, s_client[client].tx_wait.frame, ESP_IEEE802154_TX_ERR_CCA_BUSY);
         }
     }
-    if (s_tx_q_count >= MUX_CLIENT_N) {
-        return false;
+}
+
+/* Dedicated high-priority worker: gives deferred answers and starts waiting TX
+ * cleanly in task context AFTER radio ISR next_operation() has completed. */
+static void mux_worker_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        ieee802154_enter_critical();
+        s_work_pending = false;
+
+        for (int i = 0; i < MUX_CLIENT_N; i++) {
+            mux_client_t *c = &s_client[i];
+            if (c->ed_answered) {
+                c->ed_answered = false;
+                mux_dispatch_ed_done((esp_ieee802154_mux_client_t)i, c->ed_power);
+            }
+            if (c->tx_refused) {
+                const uint8_t *frame = c->tx_refused;
+                c->tx_refused        = NULL;
+                mux_dispatch_tx_failed((esp_ieee802154_mux_client_t)i, frame, ESP_IEEE802154_TX_ERR_CCA_BUSY);
+            }
+        }
+        mux_start_waiting_tx_locked();
+
+        ieee802154_exit_critical();
     }
-    uint8_t tail = (uint8_t)((s_tx_q_head + s_tx_q_count) % MUX_CLIENT_N);
-    s_tx_queue[tail] = *req;
-    s_tx_q_count++;
-    s_stats.tx_queued[req->client]++;
-    return true;
 }
 
 /* ======================== Channel Policy & Stats ======================== */
@@ -559,11 +562,6 @@ void esp_ieee802154_mux_unlock_channel(void)
     s_trans_old_ch   = 0;
     s_trans_new_ch   = 0;
     ieee802154_exit_critical();
-}
-
-uint8_t esp_ieee802154_mux_get_locked_channel(void)
-{
-    return s_locked_channel;
 }
 
 void esp_ieee802154_mux_set_transition_channel(uint8_t old_ch, uint8_t new_ch)
@@ -608,11 +606,6 @@ void esp_ieee802154_mux_get_stats(esp_ieee802154_mux_stats_t *out)
     ieee802154_exit_critical();
 }
 
-void IRAM_ATTR esp_ieee802154_mux_set_zb_ed_abort_mask(uint32_t abort_mask)
-{
-    s_zb_ed_abort_mask = abort_mask;
-}
-
 bool IRAM_ATTR esp_ieee802154_mux_ed_is_hw_active(void)
 {
     return s_ed_active && s_ed_owner == ESP_IEEE802154_MUX_ZB;
@@ -625,8 +618,7 @@ esp_err_t esp_ieee802154_mux_register_cb(esp_ieee802154_mux_client_t client,
 {
     ESP_RETURN_ON_FALSE(valid_client(client), ESP_ERR_INVALID_ARG, IEEE802154_TAG, "Invalid mux client");
     ieee802154_enter_critical();
-    s_client[client].cbs     = cb_list;
-    s_client[client].has_cbs = true;
+    s_client[client].cbs = cb_list;
     ieee802154_exit_critical();
     return ESP_OK;
 }
@@ -635,8 +627,8 @@ esp_err_t esp_ieee802154_mux_unregister_cb(esp_ieee802154_mux_client_t client)
 {
     ESP_RETURN_ON_FALSE(valid_client(client), ESP_ERR_INVALID_ARG, IEEE802154_TAG, "Invalid mux client");
     ieee802154_enter_critical();
-    memset(&s_client[client].cbs, 0, sizeof(s_client[client].cbs));
-    s_client[client].has_cbs = false;
+    s_client[client].cbs = client == ESP_IEEE802154_MUX_ZB ? (esp_ieee802154_event_cb_list_t)MUX_ZB_EVENT_FUNCTIONS
+                                                           : (esp_ieee802154_event_cb_list_t){ 0 };
     ieee802154_exit_critical();
     return ESP_OK;
 }
@@ -697,6 +689,18 @@ esp_err_t esp_ieee802154_mux_enable(esp_ieee802154_mux_client_t client)
     return ESP_OK;
 }
 
+/* One client is done with a frame both were given; the last one frees it. */
+static esp_err_t IRAM_ATTR mux_release_shared_rx_locked(mux_shared_rx_t *rx, esp_ieee802154_mux_client_t client)
+{
+    rx->ref_mask &= (uint8_t)~BIT(client);
+    if (rx->ref_mask) {
+        return ESP_OK;
+    }
+    const uint8_t *frame = rx->frame;
+    rx->frame            = NULL;
+    return ieee802154_receive_handle_done(frame);
+}
+
 esp_err_t esp_ieee802154_mux_disable(esp_ieee802154_mux_client_t client)
 {
     ESP_RETURN_ON_FALSE(valid_client(client), ESP_ERR_INVALID_ARG, IEEE802154_TAG, "Invalid mux client");
@@ -706,21 +710,18 @@ esp_err_t esp_ieee802154_mux_disable(esp_ieee802154_mux_client_t client)
     }
 
     ieee802154_enter_critical();
+    mux_ed_cancel_own_locked(client);
+    mux_turns_leave(&s_tx_turns, (uint8_t)client);
     s_client[client].enabled      = false;
     s_client[client].want_rx      = false;
     s_client[client].tx_sec.valid = false;
-    s_virt_ed[client].pending     = false;
-    s_virt_tx_fail[client].pending = false;
+    s_client[client].tx_refused   = NULL;
+    s_client[client].ed_answered  = false;
 
     /* Release any shared RX references still held by this client. */
     for (int i = 0; i < CONFIG_IEEE802154_RX_BUFFER_SIZE; i++) {
         if (s_shared_rx[i].frame && (s_shared_rx[i].ref_mask & BIT(client))) {
-            s_shared_rx[i].ref_mask &= (uint8_t)~BIT(client);
-            if (s_shared_rx[i].ref_mask == 0) {
-                const uint8_t *f = s_shared_rx[i].frame;
-                s_shared_rx[i].frame = NULL;
-                ieee802154_receive_handle_done(f);
-            }
+            (void)mux_release_shared_rx_locked(&s_shared_rx[i], client);
         }
     }
 
@@ -734,14 +735,11 @@ esp_err_t esp_ieee802154_mux_disable(esp_ieee802154_mux_client_t client)
         ieee802154_ll_set_multipan_enable_mask((uint8_t)(mask & ~BIT(client)));
         mux_sync_hw_flags_locked();
         uint8_t other = (uint8_t)(client ^ 1u);
-        if (!s_client[other].want_rx && !s_tx_active && !s_ed_active && s_tx_q_count == 0) {
+        if (!s_client[other].want_rx && !s_tx_active && !s_ed_active && !s_tx_turns.waiting) {
             ieee802154_sleep();
         }
     } else {
-        s_tx_active  = false;
-        s_tx_frame   = NULL;
-        s_tx_q_count = 0;
-        s_ed_active  = false;
+        s_tx_active = false;
     }
     ieee802154_exit_critical();
 
@@ -953,59 +951,33 @@ static esp_err_t mux_transmit_common(esp_ieee802154_mux_client_t client, const u
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Calling transmit() cancels this client's own in-flight ED scan (matches
-     * stock driver behavior and radio_ed.c's give-up recovery path). */
-    if (s_ed_active && s_ed_owner == client) {
-        s_ed_active = false;
-    }
+    mux_ed_cancel_own_locked(client);
 
     /* Consume this client's staged TX security configuration (if any). */
-    mux_tx_sec_t sec = s_client[client].tx_sec;
+    const mux_tx_sec_t sec = s_client[client].tx_sec;
     s_client[client].tx_sec.valid = false;
 
-    uint8_t hw_ch = ieee802154_pib_get_channel();
-    if (!mux_tx_channel_matches_hw(s_client[client].channel, hw_ch)) {
-        /* Client is virtually tuned to a non-hardware channel (e.g. OT TX
-         * while ZB surveys, or an off-channel active scan probe while locked).
-         * Defer TX_ERR_CCA_BUSY so the stack backs off and retries cleanly. */
-        s_stats.tx_dropped_offch[client]++;
-        s_virt_tx_fail[client].pending = true;
-        s_virt_tx_fail[client].frame   = frame;
-        s_virt_tx_fail[client].err     = ESP_IEEE802154_TX_ERR_CCA_BUSY;
-        mux_schedule_work_auto();
+    if (!mux_on_channel_locked(client)) {
+        mux_refuse_tx_locked(client, frame);
         ieee802154_exit_critical();
         return ESP_OK;
     }
 
-    mux_tx_req_t req = {
-        .valid  = true,
-        .client = client,
-        .frame  = frame,
-        .cca    = cca,
-        .timed  = timed,
-        .time   = time,
-        .sec    = sec,
+    /* A frame that already waits goes first, this client's own included: only
+     * one that the radio still has no time for is replaced by the new one. */
+    mux_start_waiting_tx_locked();
+    s_client[client].tx_wait = (mux_tx_req_t) {
+        .frame = frame,
+        .cca   = cca,
+        .timed = timed,
+        .time  = time,
+        .sec   = sec,
     };
-
-    /* FIFO fairness: if the radio is idle and an earlier frame from either
-     * stack is already queued waiting for the worker task, start that oldest
-     * queued frame first so a busy Zigbee fan-out never starves Thread. */
-    if (!s_tx_active && !s_ed_active && s_tx_q_count > 0) {
-        (void)mux_try_pop_and_start_tx_locked();
+    mux_turns_join(&s_tx_turns, (uint8_t)client);
+    mux_start_waiting_tx_locked();
+    if (s_tx_turns.waiting & BIT(client)) {
+        s_stats.tx_queued[client]++;
     }
-
-    if (s_tx_active || s_ed_active) {
-        if (!mux_enqueue_tx_locked(&req)) {
-            s_virt_tx_fail[client].pending = true;
-            s_virt_tx_fail[client].frame   = frame;
-            s_virt_tx_fail[client].err     = ESP_IEEE802154_TX_ERR_CCA_BUSY;
-            mux_schedule_work_auto();
-        }
-        ieee802154_exit_critical();
-        return ESP_OK;
-    }
-
-    mux_start_tx_locked(&req);
     ieee802154_exit_critical();
     return ESP_OK;
 }
@@ -1031,10 +1003,7 @@ esp_err_t esp_ieee802154_mux_receive(esp_ieee802154_mux_client_t client)
         return ESP_ERR_INVALID_STATE;
     }
     s_client[client].want_rx = true;
-    if (s_ed_active && s_ed_owner == client) {
-        /* Calling receive() cancels this client's own in-flight ED scan. */
-        s_ed_active = false;
-    }
+    mux_ed_cancel_own_locked(client);
     /* Never clobber an active TX or ED owned by the other client! Once that
      * operation finishes, esp_ieee802154_dev.c's next_operation() automatically
      * re-enters RX because rx_when_idle is true. */
@@ -1057,6 +1026,7 @@ esp_err_t esp_ieee802154_mux_receive_at(esp_ieee802154_mux_client_t client, uint
         return ESP_ERR_INVALID_STATE;
     }
     s_client[client].want_rx = true;
+    mux_ed_cancel_own_locked(client);
     /* When the other client is also enabled (always-on RX coordinator/FTD),
      * the radio is already continuously receiving on the shared channel;
      * do not stop RX or arm a timed sleep window that would deafen the peer. */
@@ -1078,14 +1048,12 @@ esp_err_t esp_ieee802154_mux_sleep(esp_ieee802154_mux_client_t client)
 
     ieee802154_enter_critical();
     s_client[client].want_rx = false;
-    if (s_ed_active && s_ed_owner == client) {
-        s_ed_active = false;
-    }
+    mux_ed_cancel_own_locked(client);
 
     /* Only put hardware to sleep if NO other enabled client needs RX/TX/ED. */
     uint8_t other = (uint8_t)(client ^ 1u);
     if ((s_client[other].enabled && (s_client[other].want_rx || s_client[other].rx_when_idle)) ||
-        s_tx_active || s_ed_active || s_tx_q_count > 0) {
+        s_tx_active || s_ed_active || s_tx_turns.waiting) {
         ieee802154_exit_critical();
         return ESP_OK;
     }
@@ -1103,56 +1071,31 @@ esp_err_t esp_ieee802154_mux_energy_detect(esp_ieee802154_mux_client_t client, u
         ieee802154_exit_critical();
         return ESP_ERR_INVALID_STATE;
     }
-    uint8_t hw_ch = ieee802154_pib_get_channel();
-    bool ch_ok    = mux_tx_channel_matches_hw(s_client[client].channel, hw_ch);
-    bool hw_busy  = s_tx_active || s_ed_active;
+    mux_ed_cancel_own_locked(client);
+    const bool on_channel = mux_on_channel_locked(client);
+    const bool busy       = s_tx_active || s_ed_active;
+    esp_err_t  err        = ESP_OK;
 
     if (client == ESP_IEEE802154_MUX_ZB) {
-        /* Never fake a survey reading when OpenThread is briefly mid-TX: tell
-         * radio_ed.c the radio is busy so it leaves ED_ABORTS off (avoiding
-         * TX_CCA asserts) and retries a real hardware ED scan on the next tick. */
-        if (ch_ok && hw_busy) {
-            ieee802154_exit_critical();
-            return ESP_ERR_INVALID_STATE;
-        }
-        if (!ch_ok) {
+        if (!on_channel) {
             /* Off-channel Zigbee ED while locked (not in survey mode): report
              * INT8_MIN (ED_NO_READING) so survey_ed_cb never stores a fake dBm. */
-            s_stats.ed_virtualized[client]++;
-            s_virt_ed[client].pending = true;
-            s_virt_ed[client].power   = INT8_MIN;
-            s_virt_ed_pending = true;
-            mux_schedule_work_auto();
-            ieee802154_exit_critical();
-            return ESP_OK;
+            mux_answer_ed_locked(client, INT8_MIN);
+        } else if (busy) {
+            /* Never fake a survey reading when OpenThread is briefly mid-TX: tell
+             * radio_ed.c the radio is busy, and it asks again at its next tick. */
+            err = ESP_ERR_INVALID_STATE;
+        } else {
+            err = mux_ed_start_locked(client, duration);
         }
-    } else if (hw_busy || !ch_ok || s_survey_active) {
+    } else if (busy || !on_channel || s_survey_active) {
         /* Never let OpenThread hijack a Zigbee channel survey or run an
          * off-channel hardware ED scan while locked. Virtualize so OT prefers
          * the locked channel. */
-        s_stats.ed_virtualized[client]++;
-        s_virt_ed[client].pending = true;
-        s_virt_ed[client].power   = (s_locked_channel != 0 && s_client[client].channel == s_locked_channel)
-                                    ? -90 : -10;
-        s_virt_ed_pending = true;
-        mux_schedule_work_auto();
-        ieee802154_exit_critical();
-        return ESP_OK;
-    }
-
-    s_ed_active = true;
-    s_ed_owner  = client;
-    if (client == ESP_IEEE802154_MUX_ZB && s_zb_ed_abort_mask != 0) {
-        /* Enable ED abort events atomically under the radio spinlock ONLY right
-         * before starting a genuine hardware ED scan (never during peer TX_CCA). */
-        ieee802154_ll_enable_rx_abort_events(s_zb_ed_abort_mask);
-    }
-    esp_err_t err = ieee802154_energy_detect(duration);
-    if (err != ESP_OK) {
-        s_ed_active = false;
-        if (client == ESP_IEEE802154_MUX_ZB && s_zb_ed_abort_mask != 0) {
-            ieee802154_ll_disable_rx_abort_events(s_zb_ed_abort_mask);
-        }
+        const bool on_locked = s_locked_channel != 0 && s_client[client].channel == s_locked_channel;
+        mux_answer_ed_locked(client, on_locked ? -90 : -10);
+    } else {
+        err = mux_ed_start_locked(client, duration);
     }
     ieee802154_exit_critical();
     return err;
@@ -1166,20 +1109,13 @@ esp_err_t IRAM_ATTR esp_ieee802154_mux_receive_handle_done(esp_ieee802154_mux_cl
     }
 
     ieee802154_enter_critical();
-    for (int i = 0; i < CONFIG_IEEE802154_RX_BUFFER_SIZE; i++) {
+    mux_shared_rx_t *shared = NULL;
+    for (int i = 0; i < CONFIG_IEEE802154_RX_BUFFER_SIZE && !shared; i++) {
         if (s_shared_rx[i].frame == frame) {
-            s_shared_rx[i].ref_mask &= (uint8_t)~BIT(client);
-            if (s_shared_rx[i].ref_mask == 0) {
-                s_shared_rx[i].frame = NULL;
-                esp_err_t err = ieee802154_receive_handle_done(frame);
-                ieee802154_exit_critical();
-                return err;
-            }
-            ieee802154_exit_critical();
-            return ESP_OK;
+            shared = &s_shared_rx[i];
         }
     }
-    esp_err_t err = ieee802154_receive_handle_done(frame);
+    esp_err_t err = shared ? mux_release_shared_rx_locked(shared, client) : ieee802154_receive_handle_done(frame);
     ieee802154_exit_critical();
     return err;
 }
@@ -1289,42 +1225,24 @@ void IRAM_ATTR ieee802154_mux_isr_receive_done(uint8_t *data, esp_ieee802154_fra
         }
     }
 
-    if (target_mask & BIT(ESP_IEEE802154_MUX_OT)) {
-        s_stats.rx_routed[ESP_IEEE802154_MUX_OT]++;
-        if (s_client[ESP_IEEE802154_MUX_OT].has_cbs && s_client[ESP_IEEE802154_MUX_OT].cbs.rx_done_cb) {
-            s_client[ESP_IEEE802154_MUX_OT].cbs.rx_done_cb(data, frame_info);
-        } else {
-            esp_ieee802154_mux_receive_handle_done(ESP_IEEE802154_MUX_OT, data);
+    for (int i = 0; i < MUX_CLIENT_N; i++) {
+        if (!(target_mask & BIT(i))) {
+            continue;
         }
-    }
-
-    if (target_mask & BIT(ESP_IEEE802154_MUX_ZB)) {
-        s_stats.rx_routed[ESP_IEEE802154_MUX_ZB]++;
-        if (s_client[ESP_IEEE802154_MUX_ZB].has_cbs) {
-            if (s_client[ESP_IEEE802154_MUX_ZB].cbs.rx_done_cb) {
-                s_client[ESP_IEEE802154_MUX_ZB].cbs.rx_done_cb(data, frame_info);
-            } else {
-                esp_ieee802154_mux_receive_handle_done(ESP_IEEE802154_MUX_ZB, data);
-            }
+        s_stats.rx_routed[i]++;
+        if (s_client[i].cbs.rx_done_cb) {
+            s_client[i].cbs.rx_done_cb(data, frame_info);
         } else {
-            esp_ieee802154_receive_done(data, frame_info);
+            esp_ieee802154_mux_receive_handle_done((esp_ieee802154_mux_client_t)i, data);
         }
     }
 }
 
 void IRAM_ATTR ieee802154_mux_isr_receive_sfd_done(void)
 {
-    if (s_client[ESP_IEEE802154_MUX_OT].enabled && s_client[ESP_IEEE802154_MUX_OT].has_cbs &&
-        s_client[ESP_IEEE802154_MUX_OT].cbs.rx_sfd_done_cb) {
-        s_client[ESP_IEEE802154_MUX_OT].cbs.rx_sfd_done_cb();
-    }
-    if (s_client[ESP_IEEE802154_MUX_ZB].enabled) {
-        if (s_client[ESP_IEEE802154_MUX_ZB].has_cbs) {
-            if (s_client[ESP_IEEE802154_MUX_ZB].cbs.rx_sfd_done_cb) {
-                s_client[ESP_IEEE802154_MUX_ZB].cbs.rx_sfd_done_cb();
-            }
-        } else {
-            esp_ieee802154_receive_sfd_done();
+    for (int i = 0; i < MUX_CLIENT_N; i++) {
+        if (s_client[i].enabled && s_client[i].cbs.rx_sfd_done_cb) {
+            s_client[i].cbs.rx_sfd_done_cb();
         }
     }
 }
@@ -1332,22 +1250,19 @@ void IRAM_ATTR ieee802154_mux_isr_receive_sfd_done(void)
 void IRAM_ATTR ieee802154_mux_isr_transmit_done(const uint8_t *frame, const uint8_t *ack,
                                                 esp_ieee802154_frame_info_t *ack_frame_info)
 {
-    if (!s_tx_active) {
-        if (ack) {
-            ieee802154_receive_handle_done(ack);
-        }
-        return;
-    }
-
-    esp_ieee802154_mux_client_t owner = s_tx_owner;
+    const esp_ieee802154_mux_client_t owner = s_tx_owner;
+    const bool ours = s_tx_active;
     s_tx_active = false;
-    s_tx_frame  = NULL;
 
-    mux_dispatch_tx_done(owner, frame, ack, ack_frame_info);
-
-    if (s_tx_q_count > 0) {
-        mux_schedule_work_auto();
+    if (ours) {
+        s_stats.tx_ok[owner]++;
     }
+    if (ours && s_client[owner].cbs.tx_done_cb) {
+        s_client[owner].cbs.tx_done_cb(frame, ack, ack_frame_info);
+    } else if (ack) {
+        ieee802154_receive_handle_done(ack);
+    }
+    mux_radio_freed();
 }
 
 void IRAM_ATTR ieee802154_mux_isr_transmit_failed(const uint8_t *frame, esp_ieee802154_tx_error_t error)
@@ -1355,53 +1270,31 @@ void IRAM_ATTR ieee802154_mux_isr_transmit_failed(const uint8_t *frame, esp_ieee
     if (!s_tx_active) {
         return;
     }
-
-    esp_ieee802154_mux_client_t owner = s_tx_owner;
     s_tx_active = false;
-    s_tx_frame  = NULL;
-
-    mux_dispatch_tx_failed(owner, frame, error);
-
-    if (s_tx_q_count > 0) {
-        mux_schedule_work_auto();
-    }
+    mux_dispatch_tx_failed(s_tx_owner, frame, error);
+    mux_radio_freed();
 }
 
 void IRAM_ATTR ieee802154_mux_isr_transmit_sfd_done(uint8_t *frame)
 {
-    /* Enh-ACK SFD belongs to OpenThread (note: ot_radio_transmit_sfd_done
-     * asserts frame == &s_transmit_psdu || frame == s_enhack, so NEVER pass
-     * Zigbee TX or normal auto-ACK SFDs to OpenThread!). */
+    esp_ieee802154_mux_client_t owner;
+
     if (ieee802154_get_state() == IEEE802154_STATE_TX_ENH_ACK ||
         (s_last_enhack_buf != NULL && frame == s_last_enhack_buf)) {
-        if (s_client[ESP_IEEE802154_MUX_OT].has_cbs &&
-            s_client[ESP_IEEE802154_MUX_OT].cbs.tx_sfd_done_cb) {
-            s_client[ESP_IEEE802154_MUX_OT].cbs.tx_sfd_done_cb(frame);
-        }
-        return;
-    }
-
-    if (!s_tx_active) {
+        /* Enh-ACK SFD belongs to OpenThread (note: ot_radio_transmit_sfd_done
+         * asserts frame == &s_transmit_psdu || frame == s_enhack, so NEVER pass
+         * Zigbee TX or normal auto-ACK SFDs to OpenThread!). */
+        owner = ESP_IEEE802154_MUX_OT;
+    } else if (s_tx_active) {
+        owner = s_tx_owner;
+    } else if (s_client[ESP_IEEE802154_MUX_ZB].enabled) {
         /* Normal HW auto-ACK SFD (ZB-81); only notify ZB if enabled. */
-        if (s_client[ESP_IEEE802154_MUX_ZB].enabled && !s_client[ESP_IEEE802154_MUX_ZB].has_cbs) {
-            esp_ieee802154_transmit_sfd_done(frame);
-        }
+        owner = ESP_IEEE802154_MUX_ZB;
+    } else {
         return;
     }
-
-    if (s_tx_owner == ESP_IEEE802154_MUX_OT) {
-        if (s_client[ESP_IEEE802154_MUX_OT].has_cbs &&
-            s_client[ESP_IEEE802154_MUX_OT].cbs.tx_sfd_done_cb) {
-            s_client[ESP_IEEE802154_MUX_OT].cbs.tx_sfd_done_cb(frame);
-        }
-    } else {
-        if (s_client[ESP_IEEE802154_MUX_ZB].has_cbs) {
-            if (s_client[ESP_IEEE802154_MUX_ZB].cbs.tx_sfd_done_cb) {
-                s_client[ESP_IEEE802154_MUX_ZB].cbs.tx_sfd_done_cb(frame);
-            }
-        } else {
-            esp_ieee802154_transmit_sfd_done(frame);
-        }
+    if (s_client[owner].cbs.tx_sfd_done_cb) {
+        s_client[owner].cbs.tx_sfd_done_cb(frame);
     }
 }
 
@@ -1410,15 +1303,8 @@ void IRAM_ATTR ieee802154_mux_isr_energy_detect_done(int8_t power)
     if (!s_ed_active) {
         return;
     }
-
-    esp_ieee802154_mux_client_t owner = s_ed_owner;
-    s_ed_active = false;
-
-    mux_dispatch_ed_done(owner, power);
-
-    if (s_tx_q_count > 0) {
-        mux_schedule_work_auto();
-    }
+    mux_ed_ended();
+    mux_dispatch_ed_done(s_ed_owner, power);
 }
 
 void IRAM_ATTR ieee802154_mux_isr_ed_failed(uint16_t error)
@@ -1427,16 +1313,12 @@ void IRAM_ATTR ieee802154_mux_isr_ed_failed(uint16_t error)
     if (!s_ed_active) {
         return;
     }
-    esp_ieee802154_mux_client_t owner = s_ed_owner;
-    s_ed_active = false;
+    mux_ed_ended();
 
     /* Zigbee's radio_ed.c watch handles Zigbee ED retries; OpenThread expects
      * an energy-scan-done callback to unblock its scan state machine. */
-    if (owner == ESP_IEEE802154_MUX_OT) {
-        mux_dispatch_ed_done(owner, -90);
-    }
-    if (s_tx_q_count > 0) {
-        mux_schedule_work_auto();
+    if (s_ed_owner == ESP_IEEE802154_MUX_OT) {
+        mux_dispatch_ed_done(ESP_IEEE802154_MUX_OT, -90);
     }
 }
 
@@ -1447,7 +1329,6 @@ esp_err_t IRAM_ATTR ieee802154_mux_isr_enh_ack_generator(uint8_t *frame,
     /* Only IEEE 802.15.4-2015 frames (Thread 1.2+) require SW Enh-ACK.
      * Route to OpenThread if enabled and frame belongs to OT (or broadcast). */
     if (!s_client[ESP_IEEE802154_MUX_OT].enabled ||
-        !s_client[ESP_IEEE802154_MUX_OT].has_cbs ||
         !s_client[ESP_IEEE802154_MUX_OT].cbs.enh_ack_generator_cb) {
         return ESP_FAIL;
     }

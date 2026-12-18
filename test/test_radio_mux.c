@@ -170,11 +170,52 @@ static void test_channel_policy(void)
     check(mux_tx_channel_matches_hw(0, 15), "unset client_ch allows TX");
 }
 
+static void test_turns(void)
+{
+    mux_turns_t t = { 0 };
+
+    /* One waits: it is next, and asking again changes nothing. */
+    mux_turns_join(&t, MUX_CLIENT_ZB);
+    check(t.waiting == 0x02 && t.first == MUX_CLIENT_ZB, "ZB alone is next");
+    mux_turns_join(&t, MUX_CLIENT_ZB);
+    check(t.waiting == 0x02 && t.first == MUX_CLIENT_ZB, "ZB waits once");
+
+    /* Both wait: first come, first served, also when the first asks again. */
+    mux_turns_join(&t, MUX_CLIENT_OT);
+    check(t.waiting == 0x03 && t.first == MUX_CLIENT_ZB, "ZB asked first");
+    mux_turns_join(&t, MUX_CLIENT_ZB);
+    check(t.first == MUX_CLIENT_ZB, "a replaced frame keeps its turn");
+    mux_turns_leave(&t, MUX_CLIENT_ZB);
+    check(t.waiting == 0x01 && t.first == MUX_CLIENT_OT, "then OT");
+
+    /* A busy ZB queues behind a waiting OT every time: they alternate. */
+    for (int i = 0; i < 4; i++) {
+        mux_turns_join(&t, MUX_CLIENT_ZB);
+        check(t.first == MUX_CLIENT_OT, "OT is not starved");
+        mux_turns_leave(&t, MUX_CLIENT_OT);
+        mux_turns_join(&t, MUX_CLIENT_OT);
+        check(t.first == MUX_CLIENT_ZB, "ZB is not starved");
+        mux_turns_leave(&t, MUX_CLIENT_ZB);
+    }
+
+    /* Leaving out of turn (a client switched off), waiting or not. */
+    mux_turns_join(&t, MUX_CLIENT_ZB);
+    mux_turns_leave(&t, MUX_CLIENT_ZB);
+    check(t.waiting == 0x01 && t.first == MUX_CLIENT_OT, "the second one leaving keeps the first's turn");
+    mux_turns_leave(&t, MUX_CLIENT_ZB);
+    check(t.waiting == 0x01 && t.first == MUX_CLIENT_OT, "leaving without waiting changes no turn");
+    mux_turns_leave(&t, MUX_CLIENT_OT);
+    check(t.waiting == 0, "nobody waits");
+    mux_turns_join(&t, MUX_CLIENT_OT);
+    check(t.waiting == 0x01 && t.first == MUX_CLIENT_OT, "OT alone is next");
+}
+
 int main(void)
 {
     test_pan_parsing();
     test_rx_routing();
     test_channel_policy();
+    test_turns();
     printf("test_radio_mux all %d checks passed\n", checks);
     return 0;
 }

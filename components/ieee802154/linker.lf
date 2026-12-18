@@ -47,7 +47,6 @@ entries:
             esp_ieee802154_mux: ieee802154_mux_isr_enh_ack_generator (noflash)
             esp_ieee802154_mux: esp_ieee802154_mux_receive_handle_done (noflash)
             esp_ieee802154_mux: esp_ieee802154_mux_set_transmit_security (noflash)
-            esp_ieee802154_mux: esp_ieee802154_mux_set_zb_ed_abort_mask (noflash)
             esp_ieee802154_mux: esp_ieee802154_mux_ed_is_hw_active (noflash)
 
         if IEEE802154_DEBUG = y:
