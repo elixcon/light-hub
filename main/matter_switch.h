@@ -34,14 +34,18 @@ extern "C" {
 
 #define MATTER_SW_TRACK_EPS 12
 
+/* One direction of a wheel, within one multi-press sequence. */
+typedef struct {
+    uint16_t ep;
+    bool     active;       /* the sequence has begun: what follows is quiet */
+    uint8_t  counted;      /* the running count the wheel last gave */
+    uint8_t  early;        /* notches passed on at their InitialPress, ahead of the count */
+} matter_switch_scroll_t;
+
 typedef struct {
     bool     has_last_event;
     uint64_t last_event_num;
-    /* Bitmask of tracked endpoints currently emitting a scroll-wheel turn
-     * (so MultiPressOngoing ticks stay quiet and MultiPressComplete emits
-     * ZB_REMOTE_RELEASE to end the ramp promptly). */
-    uint16_t scroll_ep[MATTER_SW_TRACK_EPS];
-    bool     scroll_active[MATTER_SW_TRACK_EPS];
+    matter_switch_scroll_t scroll[MATTER_SW_TRACK_EPS];
     uint8_t  scroll_count;
 } matter_switch_node_t;
 
@@ -62,11 +66,19 @@ bool matter_switch_is_scroll(uint32_t feature_map, uint8_t multi_press_max);
  *              (updates last_event_num without firing stale buffered presses).
  * - `feature_map`, `multi_press_max`: Switch cluster metadata from discovery.
  * - `quiet_out`: set true on repeated scroll ticks so the capture ring and logs
- *                are not flooded (may be NULL). */
+ *                are not flooded (may be NULL).
+ * - `notches_out`: with ZB_REMOTE_TURN, how many notches this event adds (1 or
+ *                  more), 0 with any other (may be NULL).
+ *
+ * A wheel's notches are a multi-press. A BILRESA sends InitialPress for a notch at
+ * once and the count of all so far up to half a second later, so each InitialPress
+ * is passed on as one notch and taken off the count that follows: the first notch
+ * is not waited for, and the total is the wheel's own, also when events are lost.
+ * (The method of https://github.com/Vituhlos/ha-ikea-bilresa.) */
 zb_remote_ev_t matter_switch_decode(matter_switch_node_t *st, uint16_t ep, uint32_t event_id,
                                     uint8_t count, uint64_t event_num, bool priming,
                                     uint32_t feature_map, uint8_t multi_press_max,
-                                    bool *quiet_out);
+                                    bool *quiet_out, uint8_t *notches_out);
 
 #ifdef __cplusplus
 }

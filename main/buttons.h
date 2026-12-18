@@ -54,9 +54,8 @@ extern "C" {
  * half times the gap the remote itself leaves between frames, within these
  * bounds, and ZBTN_TICK_QUIET_US until a gap has been measured.
  *
- * It has to be learned. A BILRESA sends every 310-330 ms while it turns and
- * about once a second pressed against the top of its range (some write-ups say
- * 101 ms). A fixed timeout shorter than the gap ends the hold between every
+ * It has to be learned: one remote sends every 100 ms and another every second.
+ * A fixed timeout shorter than the gap ends the hold between every
  * pair of frames: each frame starts a new sweep and each silence sends a
  * release, and on a turn down the light goes down and back up on every frame. */
 #define ZBTN_TICK_QUIET_US      (800 * 1000)
@@ -71,6 +70,24 @@ extern "C" {
 #define ZBTN_TICK_REPEAT_MIN_US (500 * 1000)
 /* A longer gap than this is a new turn, not the remote's cadence. */
 #define ZBTN_TICK_GAP_MAX_US    (1500 * 1000)
+
+/* A wheel that counts its notches (ZB_REMOTE_TURN) does not sweep: each command
+ * moves the light by the notches since the last one, so it ends up where the wheel
+ * was turned to, however fast.
+ *
+ * A BILRESA passes its notches on in bursts 0.1 to 0.5 s apart. So commands go out
+ * at most this often, the first of a turn at once, and each takes ZBTN_TURN_FADE_DS,
+ * longer than most gaps, so that the light is still moving when the next one comes.
+ * Played back on recorded turns (the captures in github.com/Vituhlos/ha-ikea-bilresa)
+ * the light stood still for 2-4 % of the turn, against 40-50 % as a sweep. */
+#define ZBTN_TURN_GAP_US        (300 * 1000)
+#define ZBTN_TURN_FADE_DS       6
+/* The first notch after a pause this long is to be seen at once. */
+#define ZBTN_TURN_IDLE_US       (1500 * 1000)
+#define ZBTN_TURN_FIRST_DS      2
+/* The wheel closes a multi-press and opens the next several times in one turn, so
+ * what ends the turn is silence, longer than its longest gap. */
+#define ZBTN_TURN_QUIET_US      (1200 * 1000)
 
 /* How long a Stop waits before it ends a Move hold. An IKEA SYMFONISK (E1744)
  * turned steadily puts a Stop on air every 0.2-1.7 s and the next Move 21-67 ms
@@ -88,6 +105,8 @@ typedef struct {
     uint8_t pending_click;   /* a click waiting out the double-press window */
     uint8_t holding;
     uint8_t tick_hold;       /* the hold ends on silence, not on a release */
+    uint8_t turning;         /* the hold, or the last one, is a wheel's turn: see zbtn_turn */
+    uint8_t notches;         /* turned and not acted on yet */
     int64_t clicked_at;
     int64_t held_since;
     int64_t next_repeat;
@@ -106,11 +125,19 @@ zbc_btn_emit_t zbtn_end_now(zbc_zbtn_fsm_t *st);
 zbc_btn_emit_t zbtn_step(zbc_zbtn_fsm_t *st, zb_remote_ev_t ev, bool want_double,
                          int64_t now_us);
 
+/* The same for a wheel that turned by `notches`. They add up in the machine until
+ * zbtn_take_notches() collects them, which the one who acts on the LONG or the
+ * LONG_REPEAT does. */
+zbc_btn_emit_t zbtn_turn(zbc_zbtn_fsm_t *st, uint8_t notches, int64_t now_us);
+int            zbtn_take_notches(zbc_zbtn_fsm_t *st);
+
 /* A decoded press from a remote. Called from the Zigbee task, so it takes no
  * mutex and does not block: it steps the machine under the sampler's spinlock
  * and posts to the same queue a pin does. `key` may be ZB_REMOTE_KEY_ANY, which
- * a Stop uses to end whichever key of that endpoint is holding. */
-void buttons_remote_event(const uint8_t ieee[8], uint8_t ep, uint8_t key, zb_remote_ev_t ev);
+ * a Stop uses to end whichever key of that endpoint is holding. `notches` is how
+ * far a wheel turned, with ZB_REMOTE_TURN. */
+void buttons_remote_event(const uint8_t ieee[8], uint8_t ep, uint8_t key, zb_remote_ev_t ev,
+                          uint8_t notches);
 
 /* An occupancy report from a motion sensor, delivered by zb_coordinator in the
  * Zigbee task (zb_sensor_cb_t). Same contract as buttons_remote_event. */

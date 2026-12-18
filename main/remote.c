@@ -315,9 +315,10 @@ const char *remote_event_name(zb_remote_ev_t ev)
     case ZB_REMOTE_AGAIN:   return "click";
     case ZB_REMOTE_DOUBLE:  return "double";
     case ZB_REMOTE_TRIPLE:  return "triple";
-    /* The same word for both: to somebody learning a key, a wheel turning is a
+    /* The same word for all: to somebody learning a key, a wheel turning is a
      * hold, and the editor already knows what to do with one. */
     case ZB_REMOTE_HOLD:
+    case ZB_REMOTE_TURN:
     case ZB_REMOTE_HOLD_TICK: return "hold";
     case ZB_REMOTE_RELEASE: return "release";
     case ZB_REMOTE_IGNORED: return "ignored";

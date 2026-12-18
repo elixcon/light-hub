@@ -212,9 +212,10 @@ size_t zb_parent_changes(zb_parent_note_t *out, size_t max);
  * call back the other way would close the loop - the same reason curve_db.h is
  * kept out of zb_coordinator.c. Shaped like the SDK's own handler registration.
  * The callback runs in the Zigbee task with the stack lock held, so it must not
- * take the lock, block, or send anything. */
+ * take the lock, block, or send anything. `notches` comes with ZB_REMOTE_TURN and
+ * is 0 otherwise. */
 typedef void (*zb_remote_cb_t)(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t key,
-                               zb_remote_ev_t ev);
+                               zb_remote_ev_t ev, uint8_t notches);
 void zb_set_remote_handler(zb_remote_cb_t cb);
 
 /* An endpoint has gone from a device's record: a Light Node has stopped listing it (a
@@ -274,7 +275,7 @@ size_t zb_recent_remote_events(zb_remote_log_t *out, size_t max);
  * into the same capture ring and buttons.c handler used by Zigbee remotes.
  * Thread-safe (spinlock-only); safe to call from the CHIP task. */
 void zb_inject_remote_event(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t key,
-                            zb_remote_ev_t ev, bool quiet);
+                            zb_remote_ev_t ev, uint8_t notches, bool quiet);
 
 /* Every decoded command frame from a remote, Stops included - the ring above
  * keeps only presses and holds, eight of them, which cannot show what a whole

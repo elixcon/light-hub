@@ -37,10 +37,9 @@ typedef enum {
      * unsupported. */
     ZB_REMOTE_IGNORED,
     /* A hold that has no Stop of its own: each frame of a stream keeps it alive
-     * and silence ends it (used by Tuya ZG-101ZL holds and Matter-over-Thread
-     * scroll wheels). Deliberately not the same as HOLD - an Aqara sends nothing
-     * at all between its hold and its release, so a quiet timeout on every hold
-     * would cut those short. */
+     * and silence ends it (used by Tuya ZG-101ZL holds). Deliberately not the same
+     * as HOLD - an Aqara sends nothing at all between its hold and its release, so
+     * a quiet timeout on every hold would cut those short. */
     ZB_REMOTE_HOLD_TICK,
     /* One press from a remote that counts its own presses, so no second one
      * will follow to make it a double: it fires at once, whatever double rules
@@ -52,6 +51,8 @@ typedef enum {
      * NODE_BTN_SECOND). A double on a key that wants one, and otherwise a press of
      * its own, so two quick taps on a plain toggle still toggle twice. */
     ZB_REMOTE_AGAIN,
+    /* A wheel that counts its notches turned by some: how many comes beside it. */
+    ZB_REMOTE_TURN,
 } zb_remote_ev_t;
 
 /* The remotes whose frames need to be told apart from another remote's same

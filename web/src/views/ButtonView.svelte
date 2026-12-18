@@ -15,7 +15,7 @@
 	import { confirm } from "$lib/confirm.svelte.ts";
 	import { navigate } from "$lib/router.svelte.ts";
 	import { ALL_GESTURES, GESTURES, MAX_RULES, PINS, PIN_NOTE, PULLS, blankRule, cleanRules, remoteName, rowsUsed } from "$lib/buttons.ts";
-	import { gesturesFor, keyName, knownRemote, remotePath } from "$lib/remotes.ts";
+	import { gesturesFor, isWheel, keyName, knownRemote, remotePath } from "$lib/remotes.ts";
 	import { sensorPath } from "$lib/sensors.ts";
 	import { ago } from "$lib/format.ts";
 	import type { Gesture, InputKind, Pull, Rule } from "$lib/types.ts";
@@ -36,7 +36,9 @@
 	});
 
 	/* A known remote's key lists only the gestures it can send, by their names. */
-	const known = $derived(knownRemote(data.devices.find((d) => d.ieee === b.ieee)));
+	const device = $derived(data.devices.find((d) => d.ieee === b.ieee));
+	const known = $derived(knownRemote(device));
+	const wheel = $derived(b.source === "zigbee" && isWheel(device, b.ep));
 	const gestures = $derived(b.source === "zigbee" && live ? gesturesFor(b.key, known, live.events, b.ep) : GESTURES);
 
 	/* Seeded once per button; the poll must not wipe half-made edits. */
@@ -189,7 +191,7 @@
 			{#each gestures as [ev, label] (ev)}
 				<!-- A switch has no hold and no double press: only its flips do anything. -->
 				{#if b.source === "zigbee" || b.input === "button" || ev === "short"}
-					<GestureEditor gesture={ev} label={b.source === "gpio" && b.input === "switch" ? "Each flip" : label} rules={b.events[ev]} {left} ontest={() => test(ev)} />
+					<GestureEditor gesture={ev} label={b.source === "gpio" && b.input === "switch" ? "Each flip" : label} rules={b.events[ev]} {left} wheel={wheel && ev === "long"} ontest={() => test(ev)} />
 				{/if}
 			{/each}
 

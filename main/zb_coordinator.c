@@ -1669,7 +1669,7 @@ static void note_remote_event(uint16_t short_addr, uint8_t ep, uint8_t key, zb_r
     }
     if (quiet) {
         if (s_remote_cb) {
-            s_remote_cb(ieee, ep, key, ev);
+            s_remote_cb(ieee, ep, key, ev, 0);
         }
         return;
     }
@@ -1684,12 +1684,12 @@ static void note_remote_event(uint16_t short_addr, uint8_t ep, uint8_t key, zb_r
              remote_event_name(ev));
 
     if (s_remote_cb) {
-        s_remote_cb(ieee, ep, key, ev);
+        s_remote_cb(ieee, ep, key, ev, 0);
     }
 }
 
 void zb_inject_remote_event(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t key,
-                            zb_remote_ev_t ev, bool quiet)
+                            zb_remote_ev_t ev, uint8_t notches, bool quiet)
 {
     if (!ieee || ev == ZB_REMOTE_NONE || ev == ZB_REMOTE_IGNORED) {
         return;
@@ -1698,7 +1698,7 @@ void zb_inject_remote_event(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_
         remote_log_push(ieee, ep, key, ev, 0x003B /* Switch */, NULL, NULL);
     }
     if (s_remote_cb) {
-        s_remote_cb(ieee, ep, key, ev);
+        s_remote_cb(ieee, ep, key, ev, notches);
     }
 }
 

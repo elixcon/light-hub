@@ -2087,9 +2087,11 @@ esp_err_t lighting_target_nudge(const lighting_target_t *t, int delta_pct,
     }
 
     int base;
-    if (!on) {
+    if (!on && (pct <= 0 || lighting_target_known_off(t))) {
         /* A step up from dark starts at the bottom, so holding a button
-         * brings it up gently rather than restoring whatever it held last. */
+         * brings it up gently rather than restoring whatever it held last. Not
+         * known is not dark, though: a step down must still do something then, and
+         * the level last asked for is known - as run_hold (buttons.c) reads it. */
         base = 0;
     } else if (pct >= 0) {
         base = pct;

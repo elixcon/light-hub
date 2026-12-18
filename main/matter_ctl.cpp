@@ -643,10 +643,11 @@ public:
             }
         }
 
-        bool quiet = false;
+        bool    quiet   = false;
+        uint8_t notches = 0;
         const zb_remote_ev_t ev = matter_switch_decode(
             &n.sw_state, hdr.mPath.mEndpointId, hdr.mPath.mEventId, count,
-            hdr.mEventNumber, n.sub_priming, feat, mpm, &quiet);
+            hdr.mEventNumber, n.sub_priming, feat, mpm, &quiet, &notches);
         if (ev == ZB_REMOTE_NONE || ev == ZB_REMOTE_IGNORED) {
             return;
         }
@@ -658,7 +659,7 @@ public:
                      (unsigned)n.remote_id, (unsigned)hdr.mPath.mEndpointId,
                      remote_event_name(ev), (unsigned long)hdr.mPath.mEventId, (unsigned)count);
         }
-        zb_inject_remote_event(ieee, static_cast<uint8_t>(hdr.mPath.mEndpointId), 0, ev, quiet);
+        zb_inject_remote_event(ieee, static_cast<uint8_t>(hdr.mPath.mEndpointId), 0, ev, notches, quiet);
     }
 
     void OnDone(ReadClient *) override

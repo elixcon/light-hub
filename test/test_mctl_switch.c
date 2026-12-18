@@ -27,45 +27,46 @@ static void test_bilresa_dual_button(void)
 
     matter_switch_node_t st = { 0 };
     bool quiet = false;
+    uint8_t notches = 0;
 
     /* Initial subscription priming suppresses stale buffered events while
      * recording the highest EventNumber. */
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 10, true, f, m, &quiet) == ZB_REMOTE_NONE,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 10, true, f, m, &quiet, &notches) == ZB_REMOTE_NONE,
           "priming ignores historical press");
     check(st.has_last_event && st.last_event_num == 10, "priming records last EventNumber");
 
     /* Re-delivered stale event is deduplicated. */
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 10, false, f, m, &quiet) == ZB_REMOTE_NONE,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 10, false, f, m, &quiet, &notches) == ZB_REMOTE_NONE,
           "duplicate EventNumber 10 ignored");
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 9, false, f, m, &quiet) == ZB_REMOTE_NONE,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 9, false, f, m, &quiet, &notches) == ZB_REMOTE_NONE,
           "older EventNumber 9 ignored");
 
     /* Single press sequence: InitialPress -> ShortRelease -> MultiPressComplete(1). */
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 11, false, f, m, &quiet) == ZB_REMOTE_IGNORED,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 11, false, f, m, &quiet, &notches) == ZB_REMOTE_IGNORED,
           "InitialPress ignored on MSM button");
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_SHORT_RELEASE, 0, 12, false, f, m, &quiet) == ZB_REMOTE_IGNORED,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_SHORT_RELEASE, 0, 12, false, f, m, &quiet, &notches) == ZB_REMOTE_IGNORED,
           "ShortRelease ignored on MSM button (no double-fire)");
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 13, false, f, m, &quiet) == ZB_REMOTE_SINGLE,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 13, false, f, m, &quiet, &notches) == ZB_REMOTE_SINGLE,
           "MultiPressComplete(1) emits SINGLE");
 
     /* Double press sequence: InitialPress -> MultiPressOngoing(2) -> MultiPressComplete(2). */
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 14, false, f, m, &quiet) == ZB_REMOTE_IGNORED,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 14, false, f, m, &quiet, &notches) == ZB_REMOTE_IGNORED,
           "double press InitialPress ignored");
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_ONGOING, 2, 15, false, f, m, &quiet) == ZB_REMOTE_IGNORED,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_ONGOING, 2, 15, false, f, m, &quiet, &notches) == ZB_REMOTE_IGNORED,
           "MultiPressOngoing ignored on button");
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 2, 16, false, f, m, &quiet) == ZB_REMOTE_DOUBLE,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 2, 16, false, f, m, &quiet, &notches) == ZB_REMOTE_DOUBLE,
           "MultiPressComplete(2) emits DOUBLE");
 
     /* Triple press (e.g. E2490 wheel click with MultiPressMax >= 3). */
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 3, 17, false, f, 3, &quiet) == ZB_REMOTE_TRIPLE,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 3, 17, false, f, 3, &quiet, &notches) == ZB_REMOTE_TRIPLE,
           "MultiPressComplete(3) emits TRIPLE");
 
     /* Long press & release on ep 2 (bottom button). */
-    check(matter_switch_decode(&st, 2, MATTER_SW_EV_INITIAL_PRESS, 0, 18, false, f, m, &quiet) == ZB_REMOTE_IGNORED,
+    check(matter_switch_decode(&st, 2, MATTER_SW_EV_INITIAL_PRESS, 0, 18, false, f, m, &quiet, &notches) == ZB_REMOTE_IGNORED,
           "ep 2 InitialPress ignored");
-    check(matter_switch_decode(&st, 2, MATTER_SW_EV_LONG_PRESS, 0, 19, false, f, m, &quiet) == ZB_REMOTE_HOLD,
+    check(matter_switch_decode(&st, 2, MATTER_SW_EV_LONG_PRESS, 0, 19, false, f, m, &quiet, &notches) == ZB_REMOTE_HOLD,
           "ep 2 LongPress emits HOLD");
-    check(matter_switch_decode(&st, 2, MATTER_SW_EV_LONG_RELEASE, 0, 20, false, f, m, &quiet) == ZB_REMOTE_RELEASE,
+    check(matter_switch_decode(&st, 2, MATTER_SW_EV_LONG_RELEASE, 0, 20, false, f, m, &quiet, &notches) == ZB_REMOTE_RELEASE,
           "ep 2 LongRelease emits RELEASE");
 }
 
@@ -80,55 +81,81 @@ static void test_bilresa_scroll_wheel(void)
 
     matter_switch_node_t st = { 0 };
     bool quiet = false;
+    uint8_t notches = 0;
 
-    /* Turning wheel: InitialPress -> MultiPressOngoing(2) -> Ongoing(3) -> Complete(3). */
-    check(matter_switch_decode(&st, 2, MATTER_SW_EV_INITIAL_PRESS, 0, 1, false, f, m, &quiet) == ZB_REMOTE_HOLD_TICK,
-          "scroll InitialPress emits HOLD_TICK");
-    check(!quiet, "first scroll tick is NOT quiet (appears in capture ring)");
+    uint64_t num = 0;
+/* One event on `ep`: the notches it adds, or -1 when it is no turn. */
+#define TURN(ep, ev, count) \
+    (matter_switch_decode(&st, ep, MATTER_SW_EV_##ev, count, ++num, false, f, m, &quiet, &notches) == ZB_REMOTE_TURN \
+         ? (int)notches : -1)
 
-    check(matter_switch_decode(&st, 2, MATTER_SW_EV_MULTI_PRESS_ONGOING, 2, 2, false, f, m, &quiet) == ZB_REMOTE_HOLD_TICK,
-          "scroll MultiPressOngoing(2) emits HOLD_TICK");
-    check(quiet, "second scroll tick IS quiet");
+    /* A notch at once, then the running count of all of them: each counts once. */
+    check(TURN(2, INITIAL_PRESS, 0) == 1, "the first notch is passed on at once");
+    check(!quiet, "and is NOT quiet (appears in capture ring)");
+    check(TURN(2, SHORT_RELEASE, 0) == -1, "its release is nothing");
+    check(TURN(2, MULTI_PRESS_ONGOING, 5) == 4, "a count of 5 adds the other four");
+    check(quiet, "what follows IS quiet");
+    check(TURN(2, INITIAL_PRESS, 0) == 1, "a notch within the sequence is passed on at once too");
+    check(TURN(2, INITIAL_PRESS, 0) == 1, "and another");
+    check(TURN(2, MULTI_PRESS_ONGOING, 6) == -1, "a count that has only one of them adds nothing");
+    check(TURN(2, MULTI_PRESS_ONGOING, 9) == 2, "the next takes the other off: 9 in all");
+    check(TURN(2, MULTI_PRESS_COMPLETE, 9) == -1 && notches == 0, "the end adds nothing the count had");
 
-    check(matter_switch_decode(&st, 2, MATTER_SW_EV_MULTI_PRESS_ONGOING, 3, 3, false, f, m, &quiet) == ZB_REMOTE_HOLD_TICK,
-          "scroll MultiPressOngoing(3) emits HOLD_TICK");
-    check(quiet, "third scroll tick IS quiet");
+    /* The end carries what no count had, and the next sequence starts from nothing. */
+    check(TURN(2, INITIAL_PRESS, 0) == 1 && !quiet, "a new sequence is not quiet");
+    check(TURN(2, MULTI_PRESS_COMPLETE, 4) == 3, "its end brings the rest");
+    check(TURN(3, MULTI_PRESS_COMPLETE, 3) == 3 && !quiet, "an end alone brings all of it");
 
-    check(matter_switch_decode(&st, 2, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 3, 4, false, f, m, &quiet) == ZB_REMOTE_RELEASE,
-          "scroll MultiPressComplete ends hold with RELEASE");
-    check(!quiet, "scroll release is not quiet");
+    /* The two ways are counted apart. */
+    check(TURN(1, INITIAL_PRESS, 0) == 1 && TURN(2, INITIAL_PRESS, 0) == 1, "both ways at once");
+    check(TURN(1, MULTI_PRESS_ONGOING, 3) == 2 && TURN(2, MULTI_PRESS_ONGOING, 2) == 1, "each has its own count");
+    check(TURN(1, MULTI_PRESS_COMPLETE, 3) == -1 && TURN(2, MULTI_PRESS_COMPLETE, 2) == -1, "and its own end");
 
-    /* Quick 1-detent flick skipping InitialPress/Ongoing (only MultiPressComplete(1)). */
-    check(matter_switch_decode(&st, 3, MATTER_SW_EV_MULTI_PRESS_COMPLETE, 1, 5, false, f, m, &quiet) == ZB_REMOTE_HOLD_TICK,
-          "bare scroll MultiPressComplete(1) nudges with HOLD_TICK");
-    check(!quiet, "bare scroll flick is not quiet");
+    /* An end that was lost: a count below the last one is a new sequence. */
+    check(TURN(1, MULTI_PRESS_ONGOING, 7) == 7, "a lost InitialPress is made up for");
+    check(TURN(1, INITIAL_PRESS, 0) == 1, "the next sequence's first notch");
+    check(TURN(1, MULTI_PRESS_ONGOING, 3) == 2, "counts from nothing again");
+    check(TURN(1, MULTI_PRESS_COMPLETE, 3) == -1, "and ends");
 
-    /* Subsequent turn on ep 2 starts fresh (not quiet on first tick). */
-    check(matter_switch_decode(&st, 2, MATTER_SW_EV_INITIAL_PRESS, 0, 6, false, f, m, &quiet) == ZB_REMOTE_HOLD_TICK,
-          "next scroll turn emits HOLD_TICK");
-    check(!quiet, "new turn first tick is not quiet");
+    /* A count that says nothing: 0 is past MultiPressMax, more than that is wrong. */
+    check(TURN(1, INITIAL_PRESS, 0) == 1 && TURN(1, MULTI_PRESS_ONGOING, 19) == -1, "above the maximum is not believed");
+    check(TURN(1, MULTI_PRESS_COMPLETE, 0) == -1, "nor is 0, but it ends the sequence");
+    check(TURN(1, MULTI_PRESS_COMPLETE, 18) == 18, "so that the next starts from nothing");
+
+    /* Twice the same event, and what comes while the subscription is set up. */
+    num--;
+    check(TURN(1, MULTI_PRESS_COMPLETE, 18) == -1, "an event that comes again adds nothing");
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, ++num, true, f, m, &quiet, &notches) == ZB_REMOTE_NONE &&
+              notches == 0, "old turns are not made up for at a restart");
+#undef TURN
+
+    /* More endpoints than are kept track of. */
+    matter_switch_node_t full = { .scroll_count = MATTER_SW_TRACK_EPS };
+    check(matter_switch_decode(&full, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 1, false, f, m, NULL, NULL) == ZB_REMOTE_NONE,
+          "an endpoint too many does nothing");
 }
 
 static void test_simple_switches(void)
 {
     matter_switch_node_t st = { 0 };
     bool quiet = false;
+    uint8_t notches = 0;
 
     /* Plain MS + MSR button (no MSM): ShortRelease emits CLICK so buttons.c can pair doubles. */
     const uint32_t f_msr = MATTER_SW_FEAT_MS | MATTER_SW_FEAT_MSR;
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 1, false, f_msr, 0, &quiet) == ZB_REMOTE_IGNORED,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 1, false, f_msr, 0, &quiet, &notches) == ZB_REMOTE_IGNORED,
           "MS+MSR ignores InitialPress");
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_SHORT_RELEASE, 0, 2, false, f_msr, 0, &quiet) == ZB_REMOTE_CLICK,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_SHORT_RELEASE, 0, 2, false, f_msr, 0, &quiet, &notches) == ZB_REMOTE_CLICK,
           "MS+MSR ShortRelease emits CLICK");
 
     /* Bare MS button (neither MSR nor MSM): InitialPress emits CLICK. */
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 3, false, MATTER_SW_FEAT_MS, 0, &quiet) == ZB_REMOTE_CLICK,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_INITIAL_PRESS, 0, 3, false, MATTER_SW_FEAT_MS, 0, &quiet, &notches) == ZB_REMOTE_CLICK,
           "bare MS emits CLICK on InitialPress");
 
     /* Latching switch (LS): SwitchLatched emits SINGLE. */
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_LATCHED, 0, 4, false, MATTER_SW_FEAT_LS, 0, &quiet) == ZB_REMOTE_SINGLE,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_LATCHED, 0, 4, false, MATTER_SW_FEAT_LS, 0, &quiet, &notches) == ZB_REMOTE_SINGLE,
           "LS SwitchLatched emits SINGLE");
-    check(matter_switch_decode(&st, 1, MATTER_SW_EV_LATCHED, 0, 5, false, MATTER_SW_FEAT_MS, 0, &quiet) == ZB_REMOTE_NONE,
+    check(matter_switch_decode(&st, 1, MATTER_SW_EV_LATCHED, 0, 5, false, MATTER_SW_FEAT_MS, 0, &quiet, &notches) == ZB_REMOTE_NONE,
           "SwitchLatched ignored without LS feature");
 }
 

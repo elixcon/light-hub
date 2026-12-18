@@ -34,6 +34,14 @@ export interface KnownRemote {
   keys: KnownKey[];
 }
 
+/* Percent per notch of a wheel that counts them (matter_switch.c), where a dim's
+ * number is a step per notch and not a speed. */
+export const WHEEL_STEP = 3;
+
+/* Whether a button is the turning of such a wheel. */
+export const isWheel = (d: Device | undefined, ep: number | null | undefined): boolean =>
+  !!d?.endpoints.find((e) => e.ep === ep)?.features?.includes("scroll");
+
 /* Key numbers are remote.c's: 0 the on/off press, 2 up, 1 down. Each entry
  * follows the frames the device actually sends or its zigbee2mqtt converter -
  * see the remote section of CLAUDE.md before changing one. A remote that counts
@@ -52,13 +60,13 @@ export const KNOWN_REMOTES: KnownRemote[] = [
   },
   {
     title: "IKEA BILRESA scroll wheel", models: ["BILRESA#scroll"],
-    note: "Pressing the wheel switches, a double click sets full brightness, a triple click 20 %, and turning dims. Channel 1 uses endpoints 1–3; additional wheel channels can be added with Add a button.",
+    note: "Pressing the wheel switches, a double click sets full brightness, a triple click 20 %, and each notch you turn dims a step. Channel 1 uses endpoints 1–3; additional wheel channels can be added with Add a button.",
     /* Per channel: turned clockwise, turned anticlockwise, pressed. */
     keys: [
       { key: 0, ep: 3, label: "Wheel press", does: { short: ["toggle", 0], double: ["set", 100], triple: ["set", 20] },
         gestures: { short: "Click", double: "Double click", triple: "Triple click", long: "Hold" } },
-      { key: 0, ep: 1, label: "Turn up", does: { long: ["dim_up", 8] }, gestures: { long: "Turn up" } },
-      { key: 0, ep: 2, label: "Turn down", does: { long: ["dim_down", 8] }, gestures: { long: "Turn down" } },
+      { key: 0, ep: 1, label: "Turn up", does: { long: ["dim_up", WHEEL_STEP] }, gestures: { long: "Turn up" } },
+      { key: 0, ep: 2, label: "Turn down", does: { long: ["dim_down", WHEEL_STEP] }, gestures: { long: "Turn down" } },
     ],
   },
   {

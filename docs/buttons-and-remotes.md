@@ -72,9 +72,12 @@ local Thread network — each switch endpoint arrives as key `0` on its own endp
   `LongRelease`).
 - **E2490 scroll wheel**: endpoints 1–3 are channel 1 (endpoint 1 turned clockwise, endpoint 2
   turned anticlockwise, endpoint 3 pressed), with channels 2 and 3 on endpoints 4–6 and 7–9.
-  Turning the wheel sends repeated `InitialPress` / `MultiPressOngoing` ticks followed by
-  `MultiPressComplete`, which the coordinator turns into continuous hold-dimming that stops promptly
-  when the wheel stops. *Set up* creates channel 1's three buttons; additional wheel channels can be
+  Turning it is a long press, but not a sweep: the wheel counts its notches, and a `dim_up` or
+  `dim_down` rule moves the light by its `value` in percent for each one (*Set up* starts with 3), so
+  the light ends up where the wheel was turned to, however fast. The first notch acts at once. The
+  wheel passes the rest on in bursts up to half a second apart, and each command fades over 0.6 s
+  to bridge them. Counting follows
+  [ha-ikea-bilresa](https://github.com/Vituhlos/ha-ikea-bilresa). *Set up* creates channel 1's three buttons; additional wheel channels can be
   added with *Add a button*.
 
 The page shows the buttons of one remote as one card (`web/src/lib/remotes.ts` holds the table of
@@ -196,6 +199,8 @@ The `value` on a `dim_*` action is read as that many percent every 250 ms, so 6 
 four seconds from one end to the other. The commands themselves go out once a second, each covering
 the distance the clock says it should. Each command aims one interval ahead of the sweep, with a
 matching transition, so the lamps keep moving instead of arriving and waiting.
+
+A BILRESA scroll wheel is the exception: its `value` is percent per notch, and nothing sweeps.
 
 A hold with several `dim_*` rules moves each target from its own level at its own speed, up to four
 at once. The reversing ones turn round together.

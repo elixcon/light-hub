@@ -27,6 +27,8 @@
 #define ZBTN_TICK_QUIET_MAX_US  (1500 * 1000)
 #define ZBTN_TICK_GAP_MAX_US    (1500 * 1000)
 #define ZBTN_STOP_GRACE_US      (150 * 1000)
+#define ZBTN_TURN_GAP_US        (300 * 1000)
+#define ZBTN_TURN_QUIET_US      (1200 * 1000)
 #define NODE_CONTROL_EP         200
 
 typedef enum {
@@ -42,13 +44,15 @@ typedef enum {
 typedef enum {
     ZB_REMOTE_NONE = 0, ZB_REMOTE_CLICK, ZB_REMOTE_DOUBLE,
     ZB_REMOTE_HOLD, ZB_REMOTE_RELEASE, ZB_REMOTE_IGNORED, ZB_REMOTE_HOLD_TICK,
-    ZB_REMOTE_SINGLE, ZB_REMOTE_TRIPLE, ZB_REMOTE_AGAIN,
+    ZB_REMOTE_SINGLE, ZB_REMOTE_TRIPLE, ZB_REMOTE_AGAIN, ZB_REMOTE_TURN,
 } zb_remote_ev_t;
 
 typedef struct {
     uint8_t pending_click;
     uint8_t holding;
     uint8_t tick_hold;
+    uint8_t turning;
+    uint8_t notches;
     int64_t clicked_at;
     int64_t held_since;
     int64_t next_repeat;
@@ -406,8 +410,8 @@ static void ends_between(zbc_zbtn_fsm_t *st, int64_t *now, int64_t not_before, i
     ok(n == 0, "and it stays ended");
 }
 
-/* A BILRESA wheel never says it has stopped: it sends a frame every 310-330 ms
- * while it turns, then nothing. The hold has to end on silence, but not in the
+/* A tick remote never says it has stopped: say it sends a frame every 320 ms
+ * while it is held, then nothing. The hold has to end on silence, but not in the
  * gap between two frames, or the light goes down and back up on every frame of
  * a turn. */
 static void test_a_tick_hold_ends_on_silence(void)
@@ -633,8 +637,117 @@ static void test_a_released_tick_hold_leaves_no_trace(void)
        "and is not ended by silence");
 }
 
+/* Plays a wheel's bursts back with the sampler going in between and collects the
+ * notches as the buttons task does. Returns how many were collected. */
+typedef struct { int32_t ms; uint8_t notches; } burst_t;
+typedef struct { int longs, repeats, releases, commands; int64_t shortest, last_at; } played_t;
+
+static int play(zbc_zbtn_fsm_t *st, const burst_t *b, int n, int64_t tail_ms, played_t *p)
+{
+    const int64_t t0 = 5000000;
+    int got = 0, i = 0;
+    int64_t last = 0;
+    *p = (played_t){ .shortest = INT64_MAX };
+    for (int64_t t = 0; t <= (b[n - 1].ms + tail_ms) * 1000; t += 10000) {
+        for (bool frame = true; frame;) {
+            frame = i < n && b[i].ms * 1000LL <= t;
+            const zbc_btn_emit_t e = frame ? zbtn_turn(st, b[i++].notches, t0 + t)
+                                           : zbtn_step(st, ZB_REMOTE_NONE, false, t0 + t);
+            p->longs    += e == ZBC_EMIT_LONG;
+            p->repeats  += e == ZBC_EMIT_LONG_REPEAT;
+            p->releases += e == ZBC_EMIT_LONG_RELEASE;
+            if (e == ZBC_EMIT_LONG || e == ZBC_EMIT_LONG_REPEAT) {
+                const int k = zbtn_take_notches(st);
+                ok(k > 0, "a command with nothing turned");
+                got += k;
+                if (last && t0 + t - last < p->shortest) {
+                    p->shortest = t0 + t - last;
+                }
+                last = t0 + t;
+                p->last_at = t;
+                p->commands++;
+            }
+        }
+    }
+    return got;
+}
+
+/* Two real turns of a BILRESA E2490, from the captures in
+ * github.com/Vituhlos/ha-ikea-bilresa (MIT): a slow one down and a fast one up.
+ * Every notch counts once, in one turn, with no command closer than the gap. */
+static void test_a_wheels_turn_counts_every_notch(void)
+{
+    static const burst_t slow[] = {
+        { 0, 1 }, { 504, 1 }, { 659, 2 }, { 1010, 1 }, { 1156, 4 }, { 1501, 1 }, { 1650, 4 }, { 2004, 1 },
+        { 2160, 3 }, { 2650, 1 }, { 3100, 1 }, { 3270, 2 }, { 3600, 1 }, { 3790, 2 }, { 4100, 1 }, { 4310, 2 },
+        { 4620, 1 }, { 4790, 4 }, { 5110, 1 }, { 5320, 2 }, { 5810, 1 } };
+    static const burst_t fast[] = {
+        { 0, 1 }, { 120, 1 }, { 360, 5 }, { 480, 1 }, { 600, 3 }, { 720, 1 }, { 960, 1 }, { 1200, 4 },
+        { 1320, 1 }, { 1560, 1 }, { 1680, 1 }, { 1920, 4 }, { 2040, 1 }, { 2280, 5 }, { 2520, 1 }, { 2760, 5 },
+        { 2880, 1 }, { 3120, 1 }, { 3240, 5 }, { 3480, 1 }, { 3600, 5 }, { 3840, 1 }, { 3960, 4 } };
+    zbc_zbtn_fsm_t st = { 0 };
+    played_t p;
+    ok(play(&st, slow, 21, 2000, &p) == 37, "the slow turn is 37 notches");
+    ok(p.longs == 1 && p.releases == 1 && !st.holding, "and one turn, ended by silence");
+    ok(p.shortest >= ZBTN_TURN_GAP_US, "with no two commands closer than the gap");
+    ok(play(&st, fast, 23, 2000, &p) == 54, "the fast turn is 54 notches");
+    ok(p.longs == 1 && p.releases == 1, "and one turn");
+    ok(p.shortest >= ZBTN_TURN_GAP_US && p.commands <= p.last_at / ZBTN_TURN_GAP_US + 1,
+       "in no more commands than the gap allows");
+    ok(p.last_at <= 3960 * 1000 + ZBTN_TURN_GAP_US, "the last notch waits no longer than the gap");
+}
+
+static void test_a_wheels_notch_is_not_waited_for(void)
+{
+    zbc_zbtn_fsm_t st = { 0 };
+    int64_t now = 1000000;
+    zbc_btn_emit_t got[16];
+    expect(zbtn_turn(&st, 1, now), ZBC_EMIT_LONG, "the first notch acts at once");
+    ok(zbtn_take_notches(&st) == 1 && zbtn_take_notches(&st) == 0, "and is collected once");
+    int n = tick_until(&st, false, &now, now + ZBTN_TURN_QUIET_US - 20000, got, 16);
+    ok(n == 0, "a wheel that rests repeats nothing");
+    n = tick_until(&st, false, &now, now + 40000, got, 16);
+    ok(n == 1 && got[0] == ZBC_EMIT_LONG_RELEASE, "and its turn ends");
+
+    /* A message the full queue lost: the notches are still there at the next step. */
+    zbtn_turn(&st, 2, now);
+    zbtn_turn(&st, 3, now + 10000);
+    n = tick_until(&st, false, &now, now + ZBTN_TURN_GAP_US + 10000, got, 16);
+    ok(n == 1 && got[0] == ZBC_EMIT_LONG_REPEAT && zbtn_take_notches(&st) == 5, "nothing turned is lost");
+
+    /* More than fits stops at the most that does. */
+    zbtn_turn(&st, 250, now);
+    zbtn_turn(&st, 250, now);
+    ok(zbtn_take_notches(&st) == UINT8_MAX, "the sum does not wrap");
+
+    /* A plain hold afterwards, as the page's Test sends, is a hold again. */
+    zbtn_end_now(&st);
+    expect(zbtn_step(&st, ZB_REMOTE_HOLD, false, now), ZBC_EMIT_LONG, "a hold after a turn starts");
+    ok(!st.turning && !st.tick_hold, "and is no turn");
+    n = tick_until(&st, false, &now, now + 2 * BTN_REPEAT_US + 5000, got, 16);
+    ok(n == 2 && got[0] == ZBC_EMIT_LONG_REPEAT, "it sweeps, and silence does not end it");
+}
+
+/* No rule fits, or the stack is down: nobody collects the notches. The turn has to
+ * end all the same, and the next one must not act on what was left. */
+static void test_a_turn_nobody_acts_on_ends(void)
+{
+    zbc_zbtn_fsm_t st = { 0 };
+    int64_t now = 1000000;
+    zbc_btn_emit_t got[16];
+    expect(zbtn_turn(&st, 4, now), ZBC_EMIT_LONG, "a turn starts");
+    const int n = tick_until(&st, false, &now, now + 2 * ZBTN_TURN_QUIET_US, got, 16);
+    ok(n >= 1 && got[n - 1] == ZBC_EMIT_LONG_RELEASE, "and ends although its notches are still there");
+    ok(!st.holding && n <= ZBTN_TURN_QUIET_US / ZBTN_TURN_GAP_US + 1, "once, and repeats no more");
+    expect(zbtn_turn(&st, 1, now), ZBC_EMIT_LONG, "the next turn starts");
+    ok(zbtn_take_notches(&st) == 1, "with its own notches only");
+}
+
 int main(void)
 {
+    test_a_wheels_turn_counts_every_notch();
+    test_a_turn_nobody_acts_on_ends();
+    test_a_wheels_notch_is_not_waited_for();
     test_a_tick_hold_ends_on_silence();
     test_a_wheel_repeats_at_its_own_pace();
     test_a_second_turn_starts_at_the_learned_pace();

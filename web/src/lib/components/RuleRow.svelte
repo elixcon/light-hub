@@ -7,9 +7,11 @@
 	import { WHENS, ACTIONS, DELAYS, MAX_DELAY_S, takesValue, isDimAction, canWait, delayLabel, lightChoices, lightKey, isLightRule } from "$lib/buttons.ts";
 	import { data } from "$lib/state.svelte.ts";
 	import type { Rule, Action, When } from "$lib/types.ts";
-	/* `sensor` for a motion sensor's rules, which are never held and so never dim. */
-	let { rule, first, showWhen, removable, onremove, sensor = false }:
-		{ rule: Rule; first: boolean; showWhen: boolean; removable: boolean; onremove: () => void; sensor?: boolean } = $props();
+	import { WHEEL_STEP } from "$lib/remotes.ts";
+	/* `sensor` for a motion sensor's rules, which are never held and so never dim;
+	 * `wheel` for the turning of a wheel that counts its notches. */
+	let { rule, first, showWhen, removable, onremove, sensor = false, wheel = false }:
+		{ rule: Rule; first: boolean; showWhen: boolean; removable: boolean; onremove: () => void; sensor?: boolean; wheel?: boolean } = $props();
 	const lights = $derived(lightChoices(data.devices));
 	const light = $derived(isLightRule(rule) ? lights.find((l) => l.k === lightKey(rule.ieee!, rule.ep!)) : undefined);
 	/* A light has no Adaptive Lighting - that is a room's mode - and one that
@@ -24,7 +26,7 @@
 		 * numbers, so crossing between them picks a fresh default. */
 		const wasDim = isDimAction(rule.do);
 		rule.do = v;
-		if (isDimAction(v) && !wasDim) rule.value = 6;
+		if (isDimAction(v) && !wasDim) rule.value = wheel ? WHEEL_STEP : 6;
 		if (v === "set" && (wasDim || !(rule.value >= 1))) rule.value = 60;
 		if (!canWait(v)) rule.delay = 0;
 	}
@@ -87,7 +89,7 @@
 	</select>
 	{#if takesValue(rule.do)}
 		<input class="num" type="number" min="1" max="100" value={rule.value} aria-label="Amount" oninput={(e) => (rule.value = clamp(e.currentTarget.value))} />
-		<span class="text-muted-foreground text-xs">{rule.do === "set" ? "%" : "% steps"}</span>
+		<span class="text-muted-foreground text-xs">{rule.do === "set" ? "%" : wheel ? "% per notch" : "% steps"}</span>
 	{/if}
 	{#if canWait(rule.do)}
 		<select class="sel" aria-label="When it runs" value={delayChoice} onchange={(e) => setDelay(e.currentTarget.value)}>

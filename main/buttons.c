@@ -42,6 +42,9 @@ zbc_btn_emit_t zbtn_end_now(zbc_zbtn_fsm_t *st)
  * learned from the remote rather than fixed. */
 static int64_t zbtn_tick_quiet(const zbc_zbtn_fsm_t *st)
 {
+    if (st->turning) {
+        return ZBTN_TURN_QUIET_US;
+    }
     if (st->tick_gap <= 0) {
         return ZBTN_TICK_QUIET_US;
     }
@@ -109,6 +112,7 @@ zbc_btn_emit_t zbtn_step(zbc_zbtn_fsm_t *st, zb_remote_ev_t ev, bool want_double
             return ZBC_EMIT_NONE;
         }
         st->tick_hold    = ev == ZB_REMOTE_HOLD_TICK;
+        st->turning      = 0;
         st->holding      = 1;
         st->stop_at      = 0;
         st->held_since   = now_us;
@@ -176,6 +180,21 @@ zbc_btn_emit_t zbtn_step(zbc_zbtn_fsm_t *st, zb_remote_ev_t ev, bool want_double
         break;
     }
 
+    if (st->holding && st->turning) {
+        /* Silence comes first: notches nobody collects - no rule fits, or the stack
+         * is down - must not keep the turn going. ZBTN_HOLD_MAX_US is not for a
+         * turn, which cannot run on for ever as a hold can. */
+        if (now_us - st->last_tick >= zbtn_tick_quiet(st)) {
+            return zbtn_end_now(st);
+        }
+        /* Nothing repeats but what was turned meanwhile. */
+        if (st->notches == 0 || now_us < st->next_repeat) {
+            return ZBC_EMIT_NONE;
+        }
+        st->next_repeat = now_us + ZBTN_TURN_GAP_US;
+        return ZBC_EMIT_LONG_REPEAT;
+    }
+
     if (st->holding) {
         /* A Stop nothing carried on from. */
         if (st->stop_at && now_us >= st->stop_at) {
@@ -208,6 +227,36 @@ zbc_btn_emit_t zbtn_step(zbc_zbtn_fsm_t *st, zb_remote_ev_t ev, bool want_double
         return ZBC_EMIT_SHORT;
     }
     return ZBC_EMIT_NONE;
+}
+
+zbc_btn_emit_t zbtn_turn(zbc_zbtn_fsm_t *st, uint8_t notches, int64_t now_us)
+{
+    const bool fresh = !st->holding || !st->turning;
+    if (fresh) {
+        st->notches = 0;
+    }
+    const int sum = st->notches + notches;
+    st->notches   = sum > UINT8_MAX ? UINT8_MAX : (uint8_t)sum;
+    st->last_tick = now_us;
+    if (fresh) {
+        st->holding       = 1;
+        st->tick_hold     = 1;
+        st->turning       = 1;
+        st->pending_click = 0;
+        st->stop_at       = 0;
+        st->tick_gap      = 0;       /* a wheel's bursts are nobody's cadence */
+        st->held_since    = now_us;
+        st->next_repeat   = now_us + ZBTN_TURN_GAP_US;
+        return ZBC_EMIT_LONG;
+    }
+    return zbtn_step(st, ZB_REMOTE_NONE, false, now_us);
+}
+
+int zbtn_take_notches(zbc_zbtn_fsm_t *st)
+{
+    const int n = st->notches;
+    st->notches = 0;
+    return n;
 }
 
 /* Whether a press counts towards opening the box. Clicks on the on/off key only: a Hue
@@ -1252,8 +1301,10 @@ static uint16_t nudge_ds(int64_t gap)
 /* A dim bound to a short or a double press - or a remote's Step, which is a
  * click - is a single nudge of each dimming rule's target. The stream is one
  * per button, so how long ago the last nudge was, the transition and the
- * reversing direction are worked out once for the press. */
-static void run_nudges(int slot, const zbc_btn_rule_t *rules, int n, int64_t now)
+ * reversing direction are worked out once for the press.
+ *
+ * A wheel's turn is one too, of as many steps as it has `notches`; 0 for a press. */
+static void run_nudges(int slot, const zbc_btn_rule_t *rules, int n, int notches, int64_t now)
 {
     bool any = false, cycles = false;
     for (int r = 0; r < n; r++) {
@@ -1270,7 +1321,8 @@ static void run_nudges(int slot, const zbc_btn_rule_t *rules, int n, int64_t now
      * long ago the last nudge was, and it must not move between them. */
     const int64_t  gap      = nudge_gap(slot, now);
     const bool     sweeping = gap <= BTN_NUDGE_STREAM_US;
-    const uint16_t tds      = nudge_ds(gap);
+    const uint16_t tds      = notches == 0             ? nudge_ds(gap)
+                            : gap > ZBTN_TURN_IDLE_US ? ZBTN_TURN_FIRST_DS : ZBTN_TURN_FADE_DS;
 
     portENTER_CRITICAL(&s_live_mux);
     const uint16_t owner     = s_live[slot].id;   /* see run_hold */
@@ -1291,7 +1343,8 @@ static void run_nudges(int slot, const zbc_btn_rule_t *rules, int n, int64_t now
                          : rule->action == ZBC_ACT_DIM_DOWN ? -1 : 1;
         const lighting_target_t t = rule_target(rule);
         int landed = -1;
-        lighting_target_nudge(&t, dir * (rule->action_arg ? rule->action_arg : 6), tds, sweeping, &landed);
+        const int step = (rule->action_arg ? rule->action_arg : 6) * (notches ? notches : 1);
+        lighting_target_nudge(&t, dir * step, tds, sweeping, &landed);
         if (rule->action == ZBC_ACT_DIM_CYCLE && !turned && landed >= 0) {
             turned = true;
             portENTER_CRITICAL(&s_live_mux);
@@ -1410,15 +1463,25 @@ static void run_case(int slot, uint16_t id, const zbc_btn_rule_t *rules, int n, 
                                                                : case_toggle(rules, n, rule_lit);
 
     /* Only a hold sweeps. A dim bound to a short or a double press is a single
-     * nudge, which is a reasonable thing to want. */
-    if (emit == ZBC_EMIT_LONG || emit == ZBC_EMIT_LONG_REPEAT) {
+     * nudge, which is a reasonable thing to want, and a wheel's turn is as many as
+     * it has notches. */
+    const bool held = emit == ZBC_EMIT_LONG || emit == ZBC_EMIT_LONG_REPEAT;
+    portENTER_CRITICAL(&s_live_mux);
+    const bool turned  = held && s_live[slot].src == ZBC_BTN_SRC_ZIGBEE && s_live[slot].zfsm.turning;
+    const int  notches = turned ? zbtn_take_notches(&s_live[slot].zfsm) : 0;
+    portEXIT_CRITICAL(&s_live_mux);
+    if (turned) {
+        if (notches > 0) {
+            run_nudges(slot, rules, n, notches, now);
+        }
+    } else if (held) {
         portENTER_CRITICAL(&s_live_mux);
         s_live[slot].hold_iv_us = s_live[slot].src == ZBC_BTN_SRC_ZIGBEE
                                 ? (int32_t)zbtn_repeat_us(&s_live[slot].zfsm) : BTN_REPEAT_US;
         portEXIT_CRITICAL(&s_live_mux);
         run_hold(slot, rules, n, emit == ZBC_EMIT_LONG, now);
     } else {
-        run_nudges(slot, rules, n, now);
+        run_nudges(slot, rules, n, 0, now);
     }
 
     /* Everything else fires once; the repeats of a hold are ignored. */
@@ -1665,7 +1728,7 @@ esp_err_t buttons_start(void)
  * Same contract as the sampler: spinlock only, no blocking, no lighting calls -
  * the queue and the buttons task do the rest. */
 void buttons_remote_event(const uint8_t ieee[ZBC_BTN_IEEE_LEN], uint8_t ep, uint8_t key,
-                          zb_remote_ev_t ev)
+                          zb_remote_ev_t ev, uint8_t notches)
 {
     if (!s_queue || !ieee || ev == ZB_REMOTE_NONE) {
         return;
@@ -1674,8 +1737,9 @@ void buttons_remote_event(const uint8_t ieee[ZBC_BTN_IEEE_LEN], uint8_t ep, uint
 
     /* One dial cannot turn both ways at once. A hold starting on one key ends a
      * hold on any other key of the same endpoint first, or a wheel turned back
-     * would run two sweeps against each other until the old one timed out - a
-     * BILRESA's for ZBTN_TICK_QUIET_US, an E1744's until its Stop. The release is
+     * would run two sweeps against each other until the old one timed out - an
+     * E1744's until its Stop. (A BILRESA's two ways are two endpoints, but its turns
+     * are no sweeps: see ZBTN_TURN_GAP_US.) The release is
      * queued ahead of the new hold, so the lamps are stopped before they turn. */
     /* Except that a Move-based hold keeps its direction until its Stop. An IKEA
      * SYMFONISK (E1744) turned steadily one way sends Move down, Move up, Move
@@ -1728,7 +1792,8 @@ void buttons_remote_event(const uint8_t ieee[ZBC_BTN_IEEE_LEN], uint8_t ep, uint
             id = s_live[i].id;
             s_live[i].last_event_us = now;
             zbc_state_bump();         /* "last heard" on the button's page */
-            emit = zbtn_step(&s_live[i].zfsm, ev, s_live[i].want_double, now);
+            emit = ev == ZB_REMOTE_TURN ? zbtn_turn(&s_live[i].zfsm, notches, now)
+                                        : zbtn_step(&s_live[i].zfsm, ev, s_live[i].want_double, now);
             if (remote_press_unlocks(ev, key, ep)) {
                 unlocked = unlock_tap(&s_live[i].unlock, now);
             }

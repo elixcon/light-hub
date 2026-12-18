@@ -3,20 +3,52 @@
 
 #include <stddef.h>
 
-static bool *scroll_slot(matter_switch_node_t *st, uint16_t ep, bool create)
+static matter_switch_scroll_t *scroll_slot(matter_switch_node_t *st, uint16_t ep)
 {
     for (uint8_t i = 0; i < st->scroll_count; i++) {
-        if (st->scroll_ep[i] == ep) {
-            return &st->scroll_active[i];
+        if (st->scroll[i].ep == ep) {
+            return &st->scroll[i];
         }
     }
-    if (!create || st->scroll_count >= MATTER_SW_TRACK_EPS) {
+    if (st->scroll_count >= MATTER_SW_TRACK_EPS) {
         return NULL;
     }
-    uint8_t idx = st->scroll_count++;
-    st->scroll_ep[idx]     = ep;
-    st->scroll_active[idx] = false;
-    return &st->scroll_active[idx];
+    matter_switch_scroll_t *w = &st->scroll[st->scroll_count++];
+    *w = (matter_switch_scroll_t){ .ep = ep };
+    return w;
+}
+
+/* The notches a wheel's event adds to those already passed on. */
+static uint8_t scroll_notches(matter_switch_scroll_t *w, uint32_t event_id, uint8_t count, uint8_t max)
+{
+    if (event_id == MATTER_SW_EV_INITIAL_PRESS) {
+        w->active = true;
+        if (w->early < UINT8_MAX) {
+            w->early++;
+        }
+        return 1;
+    }
+
+    const bool complete = event_id == MATTER_SW_EV_MULTI_PRESS_COMPLETE;
+    uint8_t    add      = 0;
+    /* 0 is a sequence that ran past MultiPressMax, and says nothing of how far. */
+    if (count > 0 && count <= max) {
+        if (count < w->counted) {
+            w->counted = 0;      /* the last sequence's end was lost: this is a new one */
+        }
+        add = count - w->counted;
+        const uint8_t known = add < w->early ? add : w->early;
+        add       -= known;
+        w->early  -= known;
+        w->counted = count;
+        w->active  = true;
+    }
+    if (complete) {
+        w->active  = false;
+        w->counted = 0;
+        w->early   = 0;
+    }
+    return add;
 }
 
 bool matter_switch_is_scroll(uint32_t feature_map, uint8_t multi_press_max)
@@ -27,10 +59,13 @@ bool matter_switch_is_scroll(uint32_t feature_map, uint8_t multi_press_max)
 zb_remote_ev_t matter_switch_decode(matter_switch_node_t *st, uint16_t ep, uint32_t event_id,
                                     uint8_t count, uint64_t event_num, bool priming,
                                     uint32_t feature_map, uint8_t multi_press_max,
-                                    bool *quiet_out)
+                                    bool *quiet_out, uint8_t *notches_out)
 {
     if (quiet_out) {
         *quiet_out = false;
+    }
+    if (notches_out) {
+        *notches_out = 0;
     }
     if (!st) {
         return ZB_REMOTE_NONE;
@@ -51,25 +86,27 @@ zb_remote_ev_t matter_switch_decode(matter_switch_node_t *st, uint16_t ep, uint3
     }
 
     if (matter_switch_is_scroll(feature_map, multi_press_max)) {
-        bool *active = scroll_slot(st, ep, true);
+        matter_switch_scroll_t *w = scroll_slot(st, ep);
+        if (!w) {
+            return ZB_REMOTE_NONE;
+        }
         switch (event_id) {
         case MATTER_SW_EV_INITIAL_PRESS:
         case MATTER_SW_EV_MULTI_PRESS_ONGOING:
-            if (active) {
-                if (quiet_out) {
-                    *quiet_out = *active;
-                }
-                *active = true;
+        case MATTER_SW_EV_MULTI_PRESS_COMPLETE: {
+            const bool    quiet = w->active;
+            const uint8_t add   = scroll_notches(w, event_id, count, multi_press_max);
+            if (add == 0) {
+                return ZB_REMOTE_IGNORED;
             }
-            return ZB_REMOTE_HOLD_TICK;
-        case MATTER_SW_EV_MULTI_PRESS_COMPLETE:
-            if (active && *active) {
-                *active = false;
-                return ZB_REMOTE_RELEASE;
+            if (quiet_out) {
+                *quiet_out = quiet;
             }
-            /* Device jumped straight to MultiPressComplete without InitialPress
-             * or Ongoing: emit a single tick so a quick flick still nudges. */
-            return count > 0 ? ZB_REMOTE_HOLD_TICK : ZB_REMOTE_IGNORED;
+            if (notches_out) {
+                *notches_out = add;
+            }
+            return ZB_REMOTE_TURN;
+        }
         case MATTER_SW_EV_SHORT_RELEASE:
             return ZB_REMOTE_IGNORED;
         default:
