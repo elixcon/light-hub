@@ -14,6 +14,13 @@
 #include <stdio.h>
 #include <string.h>
 
+/* zb_coordinator.h's, which the region reads an On/Off by. */
+typedef enum {
+    ZB_ONOFF_OFF = 0,
+    ZB_ONOFF_ON,
+    ZB_ONOFF_TOGGLE,
+} zb_onoff_cmd_t;
+
 #include "mctl-gate.inc"
 
 static int failures;
@@ -95,23 +102,22 @@ static void test_level_before_colour(void)
     EXPECT(next(&g, 70, true, &c) && c.kind == MCTL_CMD_XY && c.a == 3, "xy did not replace hue");
 }
 
-/* The warm-off is two calls: a dim to the bottom, then the colour-and-off. The
- * second must queue behind the first - were the first to wait for the kick, the
- * second would replace it and the lamp would never be parked. */
-static void test_warm_off_keeps_its_dim(void)
+/* Without a transition a warm-off is the colour, then the off. It queues behind a
+ * command of the same channel that has not gone yet instead of replacing it. */
+static void test_instant_warm_off(void)
 {
     mctl_gate_t g = { 0 };
     mctl_cmd_t  c;
-    const mctl_cmd_t dim = mk(MCTL_CMD_LEVEL, 3, 0), warm = mk(MCTL_CMD_WARM_OFF, 454, 0);
-    mctl_gate_admit(&g, &dim, 0);          /* both before anything is sent */
+    const mctl_cmd_t first = mk(MCTL_CMD_LEVEL, 3, 0), warm = mk(MCTL_CMD_WARM_OFF, 454, 0);
+    mctl_gate_admit(&g, &first, 0);        /* both before anything is sent */
     mctl_gate_admit(&g, &warm, 0);
-    EXPECT(next(&g, 1000, true, &c) && c.kind == MCTL_CMD_LEVEL && c.a == 3, "the dim was replaced");
+    EXPECT(next(&g, 1000, true, &c) && c.kind == MCTL_CMD_LEVEL && c.a == 3, "the first command was replaced");
     mctl_gate_done(&g, 2000);
-    EXPECT(next(&g, 2000, true, &c) && c.kind == MCTL_CMD_WARM_OFF && c.step == 0,
-           "the warm-off's colour did not follow the dim");
+    EXPECT(next(&g, 2000, true, &c) && c.kind == MCTL_CMD_WARM_OFF && c.step == MCTL_WARM_COLOUR,
+           "the warm-off did not start with its colour");
     EXPECT(!next(&g, 2001, true, &c), "the off overtook the colour");
     mctl_gate_done(&g, 3000);
-    EXPECT(next(&g, 3000, true, &c) && c.kind == MCTL_CMD_WARM_OFF && c.step == 1 && c.a == 454,
+    EXPECT(next(&g, 3000, true, &c) && c.kind == MCTL_CMD_WARM_OFF && c.step == MCTL_WARM_OFF && c.a == 454,
            "the off did not follow its colour");
     /* A level asked for meanwhile waits for the off, not the other way round. */
     const mctl_cmd_t lvl = mk(MCTL_CMD_LEVEL, 100, 0);
@@ -119,6 +125,164 @@ static void test_warm_off_keeps_its_dim(void)
     EXPECT(!next(&g, 3200, true, &c), "a level overtook the off");
     mctl_gate_done(&g, 4000);
     EXPECT(next(&g, 4000, true, &c) && c.kind == MCTL_CMD_LEVEL, "the level after the off was lost");
+}
+
+/* When the off of a 0.8 s warm-off is due, counted from its dim's answer. */
+#define OFF8 1700000
+
+/* A warm-off sent at `t` that has had its dim and its colour answered at once and
+ * waits for the dim to end. */
+static mctl_gate_t fading(int64_t t, uint16_t ds)
+{
+    mctl_gate_t g    = { 0 };
+    mctl_cmd_t  c, warm = mk(MCTL_CMD_WARM_OFF, 454, 1);
+    warm.transition_ds  = ds;
+    mctl_gate_admit(&g, &warm, t);
+    EXPECT(next(&g, t, true, &c) && c.step == MCTL_WARM_DIM && c.transition_ds == ds, "no dim first");
+    mctl_gate_done(&g, t);
+    EXPECT(next(&g, t, true, &c) && c.step == MCTL_WARM_COLOUR && c.transition_ds == ds, "no colour with the dim");
+    mctl_gate_done(&g, t);
+    return g;
+}
+
+/* The colour is there when the dim ends, however long the dim took to be answered,
+ * and the off waits for the dim counted from its answer. */
+static void test_colour_ends_with_the_dim(void)
+{
+    static const struct { int64_t rtt_us; uint16_t colour_ds; } k[] = {
+        { 0, 8 }, { 1, 7 }, { 100000, 7 }, { 150000, 6 }, { 790000, 0 }, { 800000, 0 }, { 3 * S, 0 },
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        mctl_gate_t g = { 0 };
+        mctl_cmd_t  c, warm = mk(MCTL_CMD_WARM_OFF, 454, 1);
+        warm.transition_ds  = 8;
+        mctl_gate_admit(&g, &warm, 0);
+        next(&g, 1 * S, true, &c);                          /* a second for the session */
+        const int64_t t = 1 * S + k[i].rtt_us;
+        mctl_gate_done(&g, t);
+        EXPECT(next(&g, t, true, &c) && c.step == MCTL_WARM_COLOUR && c.transition_ds == k[i].colour_ds,
+               "answered after %lld us: colour over %u ds, not %u", (long long)k[i].rtt_us, c.transition_ds,
+               k[i].colour_ds);
+        mctl_gate_done(&g, t + 100000);
+        EXPECT(!next(&g, t + OFF8 - 1, true, &c) && next(&g, t + OFF8, true, &c) && c.step == MCTL_WARM_OFF,
+               "answered after %lld us: the off did not wait for the dim", (long long)k[i].rtt_us);
+        /* A colour answered after the dim has run: the off goes at once. */
+        g.inflight.step = MCTL_WARM_COLOUR;
+        mctl_gate_done(&g, t + 5 * S);
+        EXPECT(next(&g, t + 5 * S, true, &c) && c.step == MCTL_WARM_OFF, "the off waited for nothing");
+    }
+}
+
+/* With a transition the off waits for it: sent at once, it cut the fade short and
+ * the lamp jumped to its warmest at nearly full brightness (2026-12-18). */
+static void test_warm_off_waits_for_its_fade(void)
+{
+    mctl_cmd_t  c;
+    mctl_gate_t g = fading(10 * S, 8);
+    EXPECT(mctl_gate_due_in(&g, 10 * S) == OFF8, "due in %lld us", (long long)mctl_gate_due_in(&g, 10 * S));
+    EXPECT(!next(&g, 10 * S + OFF8 - 1, true, &c), "the off cut the fade short");
+    EXPECT(next(&g, 10 * S + OFF8, true, &c) && c.kind == MCTL_CMD_WARM_OFF && c.step == MCTL_WARM_OFF, "no off after the fade");
+    EXPECT(mctl_gate_due_in(&g, 10 * S + OFF8) == 0, "an off on its way is still due");
+    mctl_gate_done(&g, 12 * S);
+    EXPECT(!g.busy, "the gate did not end idle");
+
+    /* The stale limit counts from when the off was due, and still ends it. */
+    g = fading(0, 30);
+    EXPECT(next(&g, 5 * S + MCTL_STALE_US - 1, true, &c) && c.step == MCTL_WARM_OFF, "the off went stale during its fade");
+    g = fading(0, 30);
+    EXPECT(!next(&g, 5 * S + MCTL_STALE_US, true, &c) && !g.busy, "a stale off went");
+
+    /* Whatever says on or off or how bright, meanwhile, replaces the off. */
+    const mctl_cmd_t on = mk(MCTL_CMD_ONOFF, ZB_ONOFF_ON, 0), lvl = mk(MCTL_CMD_LEVEL, 100, 0);
+    const mctl_cmd_t in = mk(MCTL_CMD_FADE_IN, 100, 0), off = mk(MCTL_CMD_ONOFF, ZB_ONOFF_OFF, 0);
+    const mctl_cmd_t *newer[] = { &on, &lvl, &in, &off };
+    for (int i = 0; i < 4; i++) {
+        g = fading(0, 8);
+        mctl_gate_admit(&g, newer[i], 300000);
+        EXPECT(next(&g, 300000, true, &c) && c.kind == newer[i]->kind && c.a == newer[i]->a && c.step == 0,
+               "command %u waited for the off", newer[i]->kind);
+        mctl_gate_done(&g, 400000);
+        while (next(&g, 3 * S, true, &c)) {
+            EXPECT(c.kind != MCTL_CMD_WARM_OFF, "the off came after command %u", newer[i]->kind);
+            mctl_gate_done(&g, 3 * S);
+        }
+    }
+
+    /* The same for one that comes while the dim or the colour is still on its way. */
+    mctl_cmd_t warm    = mk(MCTL_CMD_WARM_OFF, 454, 1);
+    warm.transition_ds = 8;
+    for (int step = MCTL_WARM_DIM; step <= MCTL_WARM_COLOUR; step++) {
+        g = (mctl_gate_t){ 0 };
+        mctl_gate_admit(&g, &warm, 0);
+        next(&g, 0, true, &c);
+        if (step == MCTL_WARM_COLOUR) {
+            mctl_gate_done(&g, 500);
+            next(&g, 500, true, &c);
+        }
+        EXPECT(c.step == step, "at step %d, not %d", c.step, step);
+        mctl_gate_admit(&g, &lvl, 1000);
+        mctl_gate_done(&g, 2000);
+        EXPECT(next(&g, 2000, true, &c) && c.kind == MCTL_CMD_LEVEL && !g.pending[MCTL_CH_LEVEL].kind,
+               "a level behind step %d did not replace the off", step);
+    }
+
+    /* A Toggle means "from off", and a colour says nothing of on or off: both wait. */
+    const mctl_cmd_t toggle = mk(MCTL_CMD_ONOFF, ZB_ONOFF_TOGGLE, 0), ct = mk(MCTL_CMD_CT, 300, 0);
+    const mctl_cmd_t *later[] = { &toggle, &ct };
+    for (int i = 0; i < 2; i++) {
+        g = fading(0, 8);
+        mctl_gate_admit(&g, later[i], 300000);
+        EXPECT(!next(&g, 300000, true, &c), "command %u overtook the off", later[i]->kind);
+        EXPECT(next(&g, OFF8, true, &c) && c.kind == MCTL_CMD_WARM_OFF, "the off was lost to %u", later[i]->kind);
+        mctl_gate_done(&g, 2 * S);
+        EXPECT(next(&g, 2 * S, true, &c) && c.kind == later[i]->kind, "command %u was lost", later[i]->kind);
+    }
+
+    /* A second fade out changes nothing, whenever it comes. */
+    const mctl_cmd_t again = mk(MCTL_CMD_FADE_OFF, 0, 0);
+    g = fading(0, 8);
+    mctl_gate_admit(&g, &again, 300000);
+    EXPECT(!next(&g, 300000, true, &c), "a second off cut the fade short");
+    EXPECT(next(&g, OFF8, true, &c) && c.kind == MCTL_CMD_WARM_OFF, "a second off replaced the first");
+    g = (mctl_gate_t){ 0 };
+    mctl_gate_admit(&g, &warm, 0);
+    next(&g, 0, true, &c);
+    mctl_gate_admit(&g, &again, 1000);
+    mctl_gate_done(&g, 2000);
+    EXPECT(next(&g, 2000, true, &c) && c.step == MCTL_WARM_COLOUR, "a second off behind the dim replaced it");
+    mctl_gate_done(&g, 3000);
+    EXPECT(!next(&g, 3000, true, &c) && next(&g, 2000 + OFF8, true, &c) && c.step == MCTL_WARM_OFF,
+           "a second off behind the dim cut the fade short");
+    mctl_gate_done(&g, 2 * S);
+    EXPECT(!g.busy, "the second off was left behind");
+}
+
+/* A lamp that switched itself off at the end of its dim needs no off. */
+static void test_dark_before_its_off(void)
+{
+    mctl_cmd_t  c;
+    mctl_gate_t g = fading(0, 8);
+    EXPECT(!mctl_gate_dark(&g) && !g.busy, "the off still waits for a dark lamp");
+    EXPECT(!next(&g, 5 * S, true, &c), "a dark lamp was sent an off");
+
+    /* What waited behind the off goes now. */
+    const mctl_cmd_t toggle = mk(MCTL_CMD_ONOFF, ZB_ONOFF_TOGGLE, 0);
+    g = fading(0, 8);
+    mctl_gate_admit(&g, &toggle, 300000);
+    EXPECT(mctl_gate_dark(&g) && next(&g, 1 * S, true, &c) && c.kind == MCTL_CMD_ONOFF, "the toggle still waited");
+    EXPECT(!mctl_gate_dark(&g) && g.busy && g.sent, "a toggle on its way was dropped");
+
+    /* Said while the dim or another command is out, it changes nothing: that may be
+     * a report from before it. */
+    mctl_cmd_t warm    = mk(MCTL_CMD_WARM_OFF, 454, 1);
+    warm.transition_ds = 8;
+    g = (mctl_gate_t){ 0 };
+    EXPECT(!mctl_gate_dark(&g) && !g.busy, "an idle gate did something");
+    mctl_gate_admit(&g, &warm, 0);
+    EXPECT(!mctl_gate_dark(&g) && next(&g, 0, true, &c) && c.step == MCTL_WARM_DIM, "the dim was dropped");
+    EXPECT(!mctl_gate_dark(&g) && g.sent, "a dim on its way was dropped");
+    mctl_gate_done(&g, 1000);
+    EXPECT(!mctl_gate_dark(&g) && next(&g, 1000, true, &c) && c.step == MCTL_WARM_COLOUR, "the colour was dropped");
 }
 
 static void test_fade_in_is_two_steps(void)
@@ -220,14 +384,15 @@ static void test_unanswered_goes_again(void)
     mctl_gate_done(&g, 2 * A);
     EXPECT(!g.busy, "the gate did not end idle");
 
-    /* The second step of a two-step command repeats that step, not the first. */
+    /* A later step of a command with several repeats that step, not the first. */
     const mctl_cmd_t warm = mk(MCTL_CMD_WARM_OFF, 454, 0);
     mctl_gate_admit(&g, &warm, 100 * S);
     next(&g, 100 * S, true, &c);
     mctl_gate_done(&g, 100 * S);
     next(&g, 100 * S, true, &c);
     mctl_gate_again(&g);
-    EXPECT(next(&g, 100 * S + A, true, &c) && c.kind == MCTL_CMD_WARM_OFF && c.step == 1, "the off was not repeated");
+    EXPECT(next(&g, 100 * S + A, true, &c) && c.kind == MCTL_CMD_WARM_OFF && c.step == MCTL_WARM_OFF,
+           "the off was not repeated");
     mctl_gate_done(&g, 100 * S + A);
 
     /* Nobody ever answers: the tries end at the stale limit, counted from the press. */
@@ -268,7 +433,10 @@ int main(void)
 {
     test_first_goes_second_waits();
     test_level_before_colour();
-    test_warm_off_keeps_its_dim();
+    test_instant_warm_off();
+    test_colour_ends_with_the_dim();
+    test_warm_off_waits_for_its_fade();
+    test_dark_before_its_off();
     test_fade_in_is_two_steps();
     test_waiting_for_a_session();
     test_unanswered_goes_again();

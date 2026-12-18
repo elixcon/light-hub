@@ -1127,15 +1127,18 @@ static esp_err_t out_set_xy(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16
 }
 
 /* The colour and the off as one gated command - see off_endpoint. A wired light
- * never gets here: it takes its colour while dark and needs no pairing. */
-static esp_err_t out_warm_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t mireds, bool plain_off)
+ * never gets here: it takes its colour while dark and needs no pairing.
+ * `matter_ds` is how long a Matter lamp dims and warms before its off; a Zigbee
+ * lamp is dimmed by the caller and set to the colour at once. */
+static esp_err_t out_warm_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t mireds, bool plain_off,
+                              uint16_t matter_ds)
 {
     if (stream_holds(ieee, ep)) {
         return LIGHTING_ERR_STREAMING;
     }
     uint16_t           id  = 0;
     const light_kind_t k   = light_kind(ieee, &id);
-    const esp_err_t    err = k == LIGHT_MATTER ? mctl_warm_off(id, mireds, plain_off)
+    const esp_err_t    err = k == LIGHT_MATTER ? mctl_warm_off(id, mireds, plain_off, matter_ds)
                                                : zb_warm_off(ieee, ep, mireds, plain_off);
     if (err == ESP_OK) {
         /* The one off that is not switch_endpoint's or out_fade_off's. It follows
@@ -1330,6 +1333,12 @@ static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const z
     return err;
 }
 
+/* The longest a Matter lamp dims and warms as it goes off. Until it is dark it says
+ * it is lit, so its off, at the latest (mctl_off_after_us: half as long again and
+ * half a second), has to go well inside the time our own word outranks that. */
+#define WARM_FADE_MAX_DS 30
+_Static_assert(WARM_FADE_MAX_DS * 150000LL + 1000000LL < OWN_WORD_US, "a fading lamp would read as lit again");
+
 /* Switch an endpoint off, leaving it at its warmest white on the way out when
  * the setting asks for it, so that whatever switches it on next - this
  * coordinator, a remote, a Matter controller - lights it warm. Lamps keep their
@@ -1341,7 +1350,12 @@ static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const z
  *
  * The colour and the off are one gated command (zb_warm_off), not two calls: the
  * gate drains ZBC_CH_LEVEL before ZBC_CH_COLOR, so an off queued beside a colour
- * goes out first and the colour arrives too late. */
+ * goes out first and the colour arrives too late.
+ *
+ * A Matter lamp warms as it dims, like a filament, down to the very bottom, where
+ * it switches itself off (mctl_warm_off does all of it). Set to the colour at once,
+ * as a Zigbee lamp is, an IKEA KAJPLATS showed its warmest white at 94 % before it
+ * began to dim (2026-12-18). */
 static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
                               const zbc_endpoint_t *e, uint16_t transition_ds, al_shift_t al)
 {
@@ -1375,9 +1389,10 @@ static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
                      : switch_endpoint(ieee, ep, ZB_ONOFF_OFF);
         out_set_ct(ieee, ep, mireds, transition_ds);
     } else {
-        /* Down to the bottom first - not to hide the colour change: the gate sends
-         * the colour when this frame is confirmed, one round trip in, so it lands
-         * near full brightness, and the off cuts the dim short a round trip later.
+        /* Down to the bottom first. For a Zigbee lamp that does not hide the colour
+         * change: the gate sends the colour when this frame is confirmed, one round
+         * trip in, so it lands near full brightness, and the off cuts the dim short
+         * a round trip later.
          * The dim leaves the lamp parked at PARKED_LEVEL while dark, and that is
          * load-bearing: a Hue LST002 that went dark at its old level ignores the
          * colour its next switch-on sends and stays at its warmest; parked, it
@@ -1388,10 +1403,18 @@ static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
          * Not through set_brightness_ex, which records what it sends as the level
          * to come back to - the lamp would return at 1 %. The callers have
          * already taken the restore level. */
+        uint16_t matter_ds = 0;
+        uint16_t id        = 0;
         if (fade && (e->features & ZBC_FEAT_LEVEL)) {
-            out_set_level(ieee, ep, PARKED_LEVEL, transition_ds);
+            if (light_kind(ieee, &id) == LIGHT_MATTER) {
+                matter_ds = transition_ds < WARM_FADE_MAX_DS ? transition_ds : WARM_FADE_MAX_DS;
+            } else {
+                out_set_level(ieee, ep, PARKED_LEVEL, transition_ds);
+            }
         }
-        err = out_warm_off(ieee, ep, mireds, !fade);
+        /* A lamp that has faded already gets a plain Off: OffWithEffect would hold
+         * it at the bottom for another 0.8 s. */
+        err = out_warm_off(ieee, ep, mireds, !fade || matter_ds > 0, matter_ds);
         if (err == ZB_ERR_UNREACHABLE || err == LIGHTING_ERR_STREAMING) {
             return err;           /* nothing to fall back to: it is not there, or not ours */
         }

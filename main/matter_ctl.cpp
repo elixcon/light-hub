@@ -62,14 +62,21 @@ typedef enum {
     MCTL_CMD_LEVEL,     /* a: level 1-254 */
     MCTL_CMD_FADE_IN,   /* a: level; two steps - to the bottom at once, then the ramp */
     MCTL_CMD_CT,        /* a: mireds */
-    MCTL_CMD_WARM_OFF,  /* a: mireds, b: 1 for a plain Off; two steps - the colour, then the off */
+    MCTL_CMD_WARM_OFF,  /* a: mireds, b: 1 for a plain Off; the mctl_warm_step_t steps */
     MCTL_CMD_HS,        /* a: hue 0-254, b: saturation 0-254 */
     MCTL_CMD_XY,        /* a: CIE x, b: CIE y, both /65536 */
 } mctl_cmd_kind_t;
 
+/* The steps of a warm-off. Without a transition it starts at the colour. */
+typedef enum {
+    MCTL_WARM_DIM = 0,       /* down to the bottom, over the transition */
+    MCTL_WARM_COLOUR,        /* to the colour, over what is left of it */
+    MCTL_WARM_OFF,           /* the off, once the dim has run */
+} mctl_warm_step_t;
+
 typedef struct {
     uint8_t  kind;           /* mctl_cmd_kind_t */
-    uint8_t  step;           /* which step of a two-step command is next */
+    uint8_t  step;           /* which step of a command with several is next */
     uint16_t a, b;
     uint16_t transition_ds;
 } mctl_cmd_t;
@@ -101,8 +108,9 @@ typedef struct {
 typedef struct {
     bool       busy;          /* a command holds the slot: on its way, or taken and waiting to go */
     bool       sent;          /* ...and it is on its way */
-    int64_t    since_us;      /* when the command in the slot was asked for */
+    int64_t    since_us;      /* when the command in the slot was asked for, or is due: see mctl_gate_done */
     int64_t    sent_us;
+    int64_t    off_due_us;    /* when a warm-off's off is due, from its dim's answer on */
     mctl_cmd_t inflight;
     mctl_cmd_t pending[MCTL_CH_COUNT];
     int64_t    queued_us[MCTL_CH_COUNT];
@@ -113,28 +121,53 @@ static int mctl_channel(uint8_t kind)
     return kind == MCTL_CMD_CT || kind == MCTL_CMD_HS || kind == MCTL_CMD_XY ? MCTL_CH_COLOR : MCTL_CH_LEVEL;
 }
 
-static bool mctl_two_step(uint8_t kind)
+/* How long after a warm-off's dim was answered its off goes. A lamp switches itself
+ * off at the end of the dim, so the off is only for one that did not, and must not
+ * come early: it would cut the last of the fade. An IKEA KAJPLATS ends its dim
+ * late, 1 s on 3 s: it stalls at 6-8 % while its colour still fades. Without a
+ * colour fade, or with one over half the time, it is on time (2026-12-18). */
+static int64_t mctl_off_after_us(uint16_t dim_ds)
 {
-    return kind == MCTL_CMD_FADE_IN || kind == MCTL_CMD_WARM_OFF;
+    return dim_ds * 150000LL + 500000LL;
+}
+
+static uint8_t mctl_first_step(const mctl_cmd_t *c)
+{
+    return c->kind == MCTL_CMD_WARM_OFF && c->transition_ds == 0 ? MCTL_WARM_COLOUR : 0;
+}
+
+/* Whether `c` takes the place of a warm-off whose off has not gone yet. What is
+ * asked for while the lamp still fades is what is wanted now: an On must not be
+ * followed by the off it came after. Not a colour, which says nothing about on or
+ * off, nor a Toggle, which counts on the off having gone. */
+static bool mctl_ends_warm_off(const mctl_cmd_t *c)
+{
+    return c->kind != MCTL_CMD_NONE && mctl_channel(c->kind) == MCTL_CH_LEVEL &&
+           !(c->kind == MCTL_CMD_ONOFF && c->a != ZB_ONOFF_ON && c->a != ZB_ONOFF_OFF);
 }
 
 /* A new command. A free slot is taken at once - as the Zigbee gate sends at once -
  * so that a caller's second command queues behind its first instead of replacing
- * it: the warm-off's dim, then its colour-and-off, are two calls. Otherwise it
+ * it. So is the slot of a warm-off waiting for its dim to end. Otherwise it
  * replaces whatever waits on its channel. */
 static void mctl_gate_admit(mctl_gate_t *g, const mctl_cmd_t *c, int64_t now_us)
 {
-    if (!g->busy) {
+    const bool fading = g->busy && !g->sent && g->inflight.kind == MCTL_CMD_WARM_OFF &&
+                        g->inflight.step == MCTL_WARM_OFF && now_us < g->since_us;
+    if (fading && c->kind == MCTL_CMD_FADE_OFF) {
+        return;      /* a second off while the first one fades: it is on its way out */
+    }
+    if (!g->busy || (fading && mctl_ends_warm_off(c))) {
         g->busy          = true;
         g->sent          = false;
         g->since_us      = now_us;
         g->inflight      = *c;
-        g->inflight.step = 0;
+        g->inflight.step = mctl_first_step(c);
         return;
     }
     const int ch        = mctl_channel(c->kind);
     g->pending[ch]      = *c;
-    g->pending[ch].step = 0;
+    g->pending[ch].step = mctl_first_step(c);
     g->queued_us[ch]    = now_us;
 }
 
@@ -144,6 +177,7 @@ static void mctl_gate_promote(mctl_gate_t *g)
 {
     g->busy          = false;
     g->sent          = false;
+    g->off_due_us    = 0;
     g->inflight.kind = MCTL_CMD_NONE;
     for (int ch = 0; ch < MCTL_CH_COUNT; ch++) {
         if (g->pending[ch].kind != MCTL_CMD_NONE) {
@@ -180,7 +214,7 @@ static bool mctl_gate_next(mctl_gate_t *g, int64_t now_us, bool can_send, mctl_c
             mctl_gate_promote(g);
             continue;
         }
-        if (!can_send) {
+        if (!can_send || now_us < g->since_us) {
             return false;
         }
         g->sent    = true;
@@ -190,20 +224,51 @@ static bool mctl_gate_next(mctl_gate_t *g, int64_t now_us, bool can_send, mctl_c
     }
 }
 
-/* The command on its way was answered, or failed. The first step of a two-step
- * command lets the second out whether or not it arrived - the second is the part
- * that matters, the first only how it looks (FADE_IN) or what the lamp is left at
- * (WARM_OFF); otherwise the slot passes to whatever waits. */
+/* The command on its way was answered, or failed. One with several steps lets the
+ * next out whether or not this one arrived - the last is the part that matters, the
+ * others only how it looks (FADE_IN) or what the lamp is left at (WARM_OFF);
+ * otherwise the slot passes to whatever waits.
+ *
+ * A warm-off's colour gets the transition less the time the dim took to be
+ * answered, so that it is there when the dim ends: a lamp that is off by then keeps
+ * the colour it had got to. The off is due once the dim has surely run (see
+ * mctl_off_after_us), and the stale limit counts from then. A newer command that came
+ * meanwhile takes the place of what is left - see mctl_ends_warm_off. */
 static void mctl_gate_done(mctl_gate_t *g, int64_t now_us)
 {
     if (!g->busy || !g->sent) {
         return;
     }
-    if (mctl_two_step(g->inflight.kind) && g->inflight.step == 0) {
-        g->inflight.step = 1;
-        g->sent          = false;
-        g->since_us      = now_us;
+    mctl_cmd_t *c = &g->inflight;
+    if (c->kind == MCTL_CMD_FADE_IN && c->step == 0) {
+        c->step     = 1;
+        g->sent     = false;
+        g->since_us = now_us;
         return;
+    }
+    if (c->kind == MCTL_CMD_WARM_OFF && c->step != MCTL_WARM_OFF) {
+        mctl_cmd_t *newer = &g->pending[MCTL_CH_LEVEL];
+        if (newer->kind == MCTL_CMD_FADE_OFF) {
+            newer->kind = MCTL_CMD_NONE;      /* as in mctl_gate_admit */
+        }
+        if (!mctl_ends_warm_off(newer)) {
+            g->sent     = false;
+            g->since_us = now_us;
+            if (c->step == MCTL_WARM_DIM) {
+                const int64_t dim_us  = c->transition_ds * 100000LL;
+                const int64_t left_us = dim_us - (now_us - g->sent_us);
+                g->off_due_us         = now_us + mctl_off_after_us(c->transition_ds);
+                c->transition_ds      = left_us > 0 ? (uint16_t)(left_us / 100000) : 0;
+                c->step               = MCTL_WARM_COLOUR;
+            } else {
+                if (g->off_due_us > now_us) {
+                    g->since_us = g->off_due_us;
+                }
+                g->off_due_us = 0;
+                c->step       = MCTL_WARM_OFF;
+            }
+            return;
+        }
     }
     mctl_gate_promote(g);
 }
@@ -222,6 +287,24 @@ static void mctl_gate_again(mctl_gate_t *g)
         return;
     }
     g->sent = false;
+}
+
+/* The lamp says it is dark: the off of a warm-off that waits for the dim to end has
+ * nothing left to do, and sent later it could meet a lamp somebody else switched on
+ * again. True when a command waited behind it and can go now. */
+static bool mctl_gate_dark(mctl_gate_t *g)
+{
+    if (!g->busy || g->sent || g->inflight.kind != MCTL_CMD_WARM_OFF || g->inflight.step != MCTL_WARM_OFF) {
+        return false;
+    }
+    mctl_gate_promote(g);
+    return g->busy;
+}
+
+/* How long until the command in the slot is due, 0 when nothing waits for a time. */
+static int64_t mctl_gate_due_in(const mctl_gate_t *g, int64_t now_us)
+{
+    return g->busy && !g->sent && now_us < g->since_us ? g->since_us - now_us : 0;
 }
 
 /* Whether a device that left a command unanswered needs a new session. A single
@@ -664,7 +747,11 @@ public:
             return;
         }
         bool changed = false;
+        bool go      = false;
         portENTER_CRITICAL(&s_mux);
+        if (field == 0 && v == 0) {
+            go = mctl_gate_dark(&l.gate);
+        }
         switch (field) {
         case 0: changed = l.on_off != v; l.on_off = (int8_t)v; break;
         case 1: changed = l.level != v; l.level = (int16_t)v; break;
@@ -678,6 +765,9 @@ public:
         }
         portEXIT_CRITICAL(&s_mux);
         changed_ |= changed;
+        if (go) {
+            kick();
+        }
     }
 
 private:
@@ -883,9 +973,12 @@ CHIP_ERROR send_cmd(int li, const mctl_cmd_t & c, const SessionHandle & s)
     case MCTL_CMD_CT:
         return send_ct(li, s, c.a, c.transition_ds);
     case MCTL_CMD_WARM_OFF:
-        /* Transition 0 on the colour: the off follows as soon as it is answered,
-         * which would cut a transition short. See zb_warm_off. */
-        return c.step == 0 ? send_ct(li, s, c.a, 0) : send_off(li, s, c.b != 0, c.kind);
+        /* The bottom of the range with on/off: a lamp switches itself off as it
+         * gets there, with no stop on the way. The Off is for one that stays lit
+         * at the bottom instead, as a Hue does over Zigbee. */
+        return c.step == MCTL_WARM_DIM      ? send_level(li, s, 1, c.transition_ds)
+               : c.step == MCTL_WARM_COLOUR ? send_ct(li, s, c.a, c.transition_ds)
+                                            : send_off(li, s, c.b != 0, c.kind);
     case MCTL_CMD_HS: {
         ColorControl::Commands::MoveToHueAndSaturation::Type req;
         req.hue            = (uint8_t)c.a;
@@ -956,7 +1049,7 @@ void answered(int li, uint32_t gen, bool gated, uint8_t kind, CHIP_ERROR err)
 
     portENTER_CRITICAL(&s_mux);
     const bool off_step = (l.gate.inflight.kind == MCTL_CMD_FADE_OFF) ||
-                          (l.gate.inflight.kind == MCTL_CMD_WARM_OFF && l.gate.inflight.step == 1 &&
+                          (l.gate.inflight.kind == MCTL_CMD_WARM_OFF && l.gate.inflight.step == MCTL_WARM_OFF &&
                            l.gate.inflight.b == 0);
     if (err != CHIP_NO_ERROR && is_unsupported_command(err) && off_step && !l.no_off_effect) {
         /* A lamp without the Lighting feature refuses OffWithEffect. It gets a
@@ -1051,6 +1144,14 @@ void reconnect(node_t & n)
     set_up(n, false);
 }
 
+void service();
+
+/* A command that waited for its time: see mctl_gate_done. */
+void due_cb(System::Layer *, void *)
+{
+    service();
+}
+
 /* Everything that sends, on the CHIP task: subscriptions to start, sessions to set
  * up, commands to put on air. Run from the tick and from every kick. */
 void service()
@@ -1093,7 +1194,8 @@ void service()
     /* Those still waiting for their turn (or waiting for Wi-Fi). */
     hold_untried(now);
 
-    int dropped = 0, timed_out = 0;
+    int     dropped = 0, timed_out = 0;
+    int64_t due_us = 0;      /* until the first command that waits for its time */
     for (int li = 0; li < kLamps; li++) {
         lamp_t & l = s_lamps[li];
         if (!l.used) {
@@ -1112,7 +1214,11 @@ void service()
         }
         go      = mctl_gate_next(&l.gate, now, ready, &c, &dropped, &timed_out);
         waiting = l.stop_wanted || (l.gate.busy && !l.gate.sent);
+        const int64_t due = mctl_gate_due_in(&l.gate, now);
         portEXIT_CRITICAL(&s_mux);
+        if (due > 0 && (due_us == 0 || due < due_us)) {
+            due_us = due;
+        }
 
         if (!ready) {
             if (waiting && node_network_ready(n, now, wifi_ok, thread_ok)) {
@@ -1137,6 +1243,12 @@ void service()
                 answered(li, l.gen, true, c.kind, err);
             }
         }
+    }
+    /* The tick alone could leave a lamp glowing at the bottom half a second longer.
+     * Starting the timer again moves it. */
+    if (due_us > 0) {
+        DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32((uint32_t)(due_us / 1000 + 1)), due_cb,
+                                              nullptr);
     }
     if (dropped || timed_out) {
         portENTER_CRITICAL(&s_mux);
@@ -1675,9 +1787,9 @@ esp_err_t mctl_fade_off(uint16_t id)
     return submit(id, cmd(MCTL_CMD_FADE_OFF), 0);
 }
 
-esp_err_t mctl_warm_off(uint16_t id, uint16_t mireds, bool plain_off)
+esp_err_t mctl_warm_off(uint16_t id, uint16_t mireds, bool plain_off, uint16_t transition_ds)
 {
-    return submit(id, cmd(MCTL_CMD_WARM_OFF, mireds, plain_off ? 1 : 0), ZBC_FEAT_COLOR_TEMP);
+    return submit(id, cmd(MCTL_CMD_WARM_OFF, mireds, plain_off ? 1 : 0, transition_ds), ZBC_FEAT_COLOR_TEMP);
 }
 
 esp_err_t mctl_set_ct(uint16_t id, uint16_t mireds, uint16_t transition_ds)

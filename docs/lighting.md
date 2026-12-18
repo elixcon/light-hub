@@ -77,6 +77,10 @@ down to 1 %, then set to its warmest white and switched off in one command. Lamp
 temperature while they are off, so the next switch-on starts warm, whether it comes from this
 coordinator, a remote or a Matter controller.
 
+A Matter light warms as it dims, like a filament: brightness and colour move together over the fade
+time (at most 3 s), all the way down to dark. Anything asked of the light before it is dark, such as
+switching it on again, replaces the off.
+
 The dim leaves the lamp at the bottom of its range while it is dark, which is where the next
 switch-on fades up from. It also decides whether a Hue lamp takes the colour that follows a
 switch-on: from the bottom of its range it does, and from its old brightness it ignores it. The

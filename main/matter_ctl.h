@@ -50,7 +50,10 @@ esp_err_t mctl_set_onoff(uint16_t id, zb_onoff_cmd_t cmd);
 esp_err_t mctl_set_level(uint16_t id, uint8_t level, uint16_t transition_ds);
 esp_err_t mctl_fade_in(uint16_t id, uint8_t level, uint16_t transition_ds);
 esp_err_t mctl_fade_off(uint16_t id);
-esp_err_t mctl_warm_off(uint16_t id, uint16_t mireds, bool plain_off);
+/* Down to dark and to the colour side by side over `transition_ds`, then the off;
+ * with 0, the colour and the off at once. A command that comes before the off has
+ * gone replaces it. */
+esp_err_t mctl_warm_off(uint16_t id, uint16_t mireds, bool plain_off, uint16_t transition_ds);
 esp_err_t mctl_set_ct(uint16_t id, uint16_t mireds, uint16_t transition_ds);
 esp_err_t mctl_set_hs(uint16_t id, uint8_t hue, uint8_t saturation, uint16_t transition_ds);
 esp_err_t mctl_set_xy(uint16_t id, uint16_t x, uint16_t y, uint16_t transition_ds);
