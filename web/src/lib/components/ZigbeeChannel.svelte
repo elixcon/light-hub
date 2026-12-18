@@ -18,6 +18,7 @@
 	import { api, post } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
+	import { sleep } from "$lib/utils.ts";
 	import { moveWarning, rankChannels, verdict, whyNotFree, zigbeeMhz, overlaps, PREFERRED, ZIGBEE_CHANNELS,
 		type WifiAp, type ChannelRating } from "$lib/channels.ts";
 	import type { ChannelSurveyAnswer } from "$lib/types.ts";
@@ -59,7 +60,6 @@
 	let measured = $state(false);
 	let note = $state("");
 	let picked = $state<number | null>(null);
-	const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 	async function survey() {
 		phase = "wifi"; note = ""; picked = null;

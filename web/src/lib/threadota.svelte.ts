@@ -4,8 +4,10 @@
  * shared 16 KiB RAM ring buffer. */
 import { toast } from "./toast.svelte.ts";
 import { app, data, refresh, setStatusHook } from "./state.svelte.ts";
-import { api, post, del } from "./api.ts";
-import { askedSince, bytesToBase64 } from "./zbota.ts";
+import { post, del } from "./api.ts";
+import { createPushStream } from "./pushstream.ts";
+import { sleep } from "./utils.ts";
+import { WAKE_WAIT_MS, askedSince, bytesToBase64 } from "./zbota.ts";
 import { matterVersionText, parseMatterOtaFile } from "./threadota.ts";
 import type { Device, ThreadOtaCandidate, ThreadOtaStatus } from "./types.ts";
 
@@ -17,66 +19,11 @@ export const threadota = $state({
   asking: null as string | null,
 });
 
-let localStream: { file: Uint8Array; nodeId: string; pushing: boolean } | null = null;
+const setOta = (next: ThreadOtaStatus) => { if (app.status?.thread) app.status.thread.ota = next; };
 
-function onBeforeUnload(ev: BeforeUnloadEvent) {
-  ev.preventDefault();
-  ev.returnValue = "";
-}
+const push = createPushStream<ThreadOtaStatus>("/api/thread/ota/chunk", () => app.status?.thread?.ota, setOta);
 
-function clearLocalStream() {
-  if (!localStream) return;
-  localStream = null;
-  if (typeof window !== "undefined") window.removeEventListener("beforeunload", onBeforeUnload);
-}
-
-async function pumpLocalStream(offset: number, length: number) {
-  const s = localStream;
-  if (!s || s.pushing) return;
-  s.pushing = true;
-  let off = offset;
-  let len = length;
-  try {
-    while (localStream === s && len > 0 && off < s.file.byteLength) {
-      const end = Math.min(off + len, s.file.byteLength);
-      const chunk = s.file.subarray(off, end);
-      const next = await api<ThreadOtaStatus>(`/api/thread/ota/chunk?offset=${off}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: chunk as BodyInit,
-      });
-      if (app.status?.thread) app.status.thread.ota = next;
-      if (next.source !== "push" || next.need_offset == null || !next.need_len || next.need_offset === off) {
-        if (next.source !== "push" || next.state === "applying" || next.state === "finished" ||
-          next.state === "failed" || next.state === "idle") {
-          clearLocalStream();
-        }
-        break;
-      }
-      off = next.need_offset;
-      len = next.need_len;
-    }
-  } catch (err: any) {
-    if (localStream === s && app.status?.thread?.ota?.source !== "push") clearLocalStream();
-    if (err?.message && !localStream) toast(err.message);
-  } finally {
-    s.pushing = false;
-  }
-}
-
-export function syncThreadOta(ota: ThreadOtaStatus | null | undefined) {
-  if (!localStream) return;
-  if (!ota || ota.source !== "push" || ota.state === "idle" || ota.state === "applying" ||
-    ota.state === "finished" || ota.state === "failed") {
-    clearLocalStream();
-    return;
-  }
-  if (ota.need_offset != null && ota.need_len != null && ota.need_len > 0) {
-    pumpLocalStream(ota.need_offset, ota.need_len);
-  }
-}
-
-setStatusHook((s) => syncThreadOta(s.thread?.ota));
+setStatusHook((s) => push.sync(s.thread?.ota));
 
 export type ThreadUpdateCheck =
   | { kind: "unknown" }
@@ -84,9 +31,6 @@ export type ThreadUpdateCheck =
   | { kind: "unsupported" }
   | { kind: "current" }
   | { kind: "available"; candidate: ThreadOtaCandidate };
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const WAKE_WAIT_MS = 90_000;
 
 export async function askThreadDevice(d: Device): Promise<{ device: Device; answered: boolean }> {
   const nodeId = d.node_id;
@@ -129,8 +73,7 @@ export async function checkThreadUpdate(device: Device): Promise<ThreadUpdateChe
     return { kind: !answered && d.icd ? "no_answer" : "unknown" };
   }
 
-  const st = await post<ThreadOtaStatus>("/api/thread/ota/check", { node_id: nodeId });
-  if (app.status?.thread) app.status.thread.ota = st;
+  setOta(await post<ThreadOtaStatus>("/api/thread/ota/check", { node_id: nodeId }));
 
   const until = Date.now() + 30_000;
   while (Date.now() < until) {
@@ -164,23 +107,21 @@ export async function installThreadCandidate(d: Device, cand: ThreadOtaCandidate
   if (!nodeId) return;
   if (threadota.busy) { toast("Another Thread firmware update is starting already"); return; }
   threadota.busy = true;
-  clearLocalStream();
+  push.clear();
   try {
     if (alreadyStreamingUrl(cand)) {
       show(nodeId, null, `Asking ${d.name} to fetch it…`);
-      const st = await post<ThreadOtaStatus>("/api/thread/ota/notify", { node_id: nodeId });
-      if (app.status?.thread) app.status.thread.ota = st;
+      setOta(await post<ThreadOtaStatus>("/api/thread/ota/notify", { node_id: nodeId }));
     } else {
       show(nodeId, null, `Starting stream of ${matterVersionText(cand.software_version, cand.software_version_string)}…`);
-      const st = await post<ThreadOtaStatus>("/api/thread/ota/url", {
+      setOta(await post<ThreadOtaStatus>("/api/thread/ota/url", {
         node_id: nodeId,
         url: cand.ota_url,
         vendor_id: cand.vendor_id,
         product_id: cand.product_id,
         software_version: cand.software_version,
         file_size: cand.file_size,
-      });
-      if (app.status?.thread) app.status.thread.ota = st;
+      }));
     }
     threadota.nodeId = null;
     threadota.message = "";
@@ -199,7 +140,7 @@ export async function installThreadFile(d: Device, picked: File) {
   if (!nodeId) return;
   if (threadota.busy) { toast("Another Thread firmware update is starting already"); return; }
   threadota.busy = true;
-  clearLocalStream();
+  push.clear();
   try {
     show(nodeId, null, `Reading ${picked.name}…`);
     const file = new Uint8Array(await picked.arrayBuffer());
@@ -217,24 +158,21 @@ export async function installThreadFile(d: Device, picked: File) {
     show(nodeId, null, "Starting local firmware stream…");
     const header_b64 = bytesToBase64(file.subarray(0, header.headerSize));
     const st = await post<ThreadOtaStatus>("/api/thread/ota/stream", { node_id: nodeId, header_b64 });
-    if (app.status?.thread) app.status.thread.ota = st;
+    setOta(st);
+    push.start(file);
 
-    localStream = { file, nodeId, pushing: false };
-    if (typeof window !== "undefined") window.addEventListener("beforeunload", onBeforeUnload);
-
-    if (st.need_offset != null && st.need_len != null && st.need_len > 0) {
+    if (st.need_offset != null && st.need_len) {
       show(nodeId, 0.5, "Sending the start of the file…");
-      await pumpLocalStream(st.need_offset, st.need_len);
+      await push.pump(st.need_offset, st.need_len);
     }
 
     show(nodeId, 1, `Asking ${d.name} to fetch it…`);
-    const notified = await post<ThreadOtaStatus>("/api/thread/ota/notify", { node_id: nodeId });
-    if (app.status?.thread) app.status.thread.ota = notified;
+    setOta(await post<ThreadOtaStatus>("/api/thread/ota/notify", { node_id: nodeId }));
     threadota.nodeId = null;
     threadota.message = "";
     toast(`Streaming ${picked.name} to ${d.name} — keep this tab open`);
   } catch (err: any) {
-    clearLocalStream();
+    push.clear();
     show(nodeId, 0, `Not installed: ${err.message}`);
     toast(`Not installed: ${err.message}`);
   } finally {
@@ -271,7 +209,7 @@ export async function cancelThreadTarget() {
 }
 
 export async function removeThreadImage() {
-  clearLocalStream();
+  push.clear();
   try {
     await del("/api/thread/ota/image");
     toast("Thread firmware stream cleared");

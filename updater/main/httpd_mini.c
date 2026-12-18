@@ -88,38 +88,56 @@ static void hm_trim_ows(const char **p, size_t *len)
     }
 }
 
+/* One header line. `name` is NULL for a line with no colon in it. */
+typedef struct {
+    const char *name;
+    size_t      nlen;
+    const char *val;      /* without the spaces around it */
+    size_t      vlen;
+} hm_line_t;
+
+/* The line at `*pos`, moving `*pos` on to the next. False at the end. */
+static bool hm_next_line(const char *hdrs, size_t hdrs_len, size_t *pos, hm_line_t *out)
+{
+    if (*pos >= hdrs_len) {
+        return false;
+    }
+    size_t end = *pos;
+    while (end + 1 < hdrs_len && !(hdrs[end] == '\r' && hdrs[end + 1] == '\n')) {
+        end++;
+    }
+    const char  *line  = hdrs + *pos;
+    const size_t len   = end - *pos;
+    const char  *colon = memchr(line, ':', len);
+    *pos               = (end + 2 <= hdrs_len) ? end + 2 : hdrs_len;
+    *out               = (hm_line_t){ 0 };
+    if (colon) {
+        out->name = line;
+        out->nlen = (size_t)(colon - line);
+        out->val  = colon + 1;
+        out->vlen = len - out->nlen - 1;
+        hm_trim_ows(&out->val, &out->vlen);
+    }
+    return true;
+}
+
 /* Looks up header `field` (case-insensitive) inside `hdrs[0..hdrs_len)`.
  * Returns 0 on match, 1 if absent, -1 if present but truncated (without
  * writing partial data, as auth_http.c's http_same_origin relies on). */
 static int hm_find_hdr(const char *hdrs, size_t hdrs_len, const char *field,
                        char *val, size_t val_size)
 {
-    size_t pos = 0;
-    while (pos < hdrs_len) {
-        size_t line_end = pos;
-        while (line_end + 1 < hdrs_len && !(hdrs[line_end] == '\r' && hdrs[line_end + 1] == '\n')) {
-            line_end++;
-        }
-        const char *line     = hdrs + pos;
-        size_t      line_len = line_end - pos;
-        pos                  = (line_end + 2 <= hdrs_len) ? line_end + 2 : hdrs_len;
-
-        const char *colon = memchr(line, ':', line_len);
-        if (!colon) {
+    size_t    pos = 0;
+    hm_line_t l;
+    while (hm_next_line(hdrs, hdrs_len, &pos, &l)) {
+        if (!l.name || !hm_ieq_n(l.name, l.nlen, field)) {
             continue;
         }
-        size_t name_len = (size_t)(colon - line);
-        if (!hm_ieq_n(line, name_len, field)) {
-            continue;
-        }
-        const char *v    = colon + 1;
-        size_t      vlen = line_len - name_len - 1;
-        hm_trim_ows(&v, &vlen);
-        if (vlen + 1 > val_size) {
+        if (l.vlen + 1 > val_size) {
             return -1;
         }
-        memcpy(val, v, vlen);
-        val[vlen] = '\0';
+        memcpy(val, l.val, l.vlen);
+        val[l.vlen] = '\0';
         return 0;
     }
     return 1;
@@ -132,21 +150,13 @@ static int hm_find_cookie(const char *hdrs, size_t hdrs_len, const char *name,
 {
     const size_t nlen = strlen(name);
     size_t       pos  = 0;
-    while (pos < hdrs_len) {
-        size_t line_end = pos;
-        while (line_end + 1 < hdrs_len && !(hdrs[line_end] == '\r' && hdrs[line_end + 1] == '\n')) {
-            line_end++;
-        }
-        const char *line     = hdrs + pos;
-        size_t      line_len = line_end - pos;
-        pos                  = (line_end + 2 <= hdrs_len) ? line_end + 2 : hdrs_len;
-
-        const char *colon = memchr(line, ':', line_len);
-        if (!colon || !hm_ieq_n(line, (size_t)(colon - line), "Cookie")) {
+    hm_line_t    l;
+    while (hm_next_line(hdrs, hdrs_len, &pos, &l)) {
+        if (!l.name || !hm_ieq_n(l.name, l.nlen, "Cookie")) {
             continue;
         }
-        const char *p   = colon + 1;
-        const char *end = line + line_len;
+        const char *p   = l.val;
+        const char *end = l.val + l.vlen;
         while (p < end) {
             const char *semi = memchr(p, ';', (size_t)(end - p));
             const char *seg  = p;
@@ -274,49 +284,36 @@ static hm_parse_res_t hm_parse_request(const char *buf, size_t hdr_end, hm_parse
     out->hdrs_len = (hdr_end >= rl_end + 4) ? (hdr_end - rl_end - 4) : 0;
 
     /* Scan Content-Length, Transfer-Encoding, and Expect. */
-    bool   have_cl = false;
-    size_t pos     = 0;
-    while (pos < out->hdrs_len) {
-        size_t lend = pos;
-        while (lend + 1 < out->hdrs_len && !(out->hdrs[lend] == '\r' && out->hdrs[lend + 1] == '\n')) {
-            lend++;
-        }
-        const char *line = out->hdrs + pos;
-        size_t      llen = lend - pos;
-        pos              = (lend + 2 <= out->hdrs_len) ? lend + 2 : out->hdrs_len;
-
-        const char *colon = memchr(line, ':', llen);
-        if (!colon) {
+    bool      have_cl = false;
+    size_t    pos     = 0;
+    hm_line_t l;
+    while (hm_next_line(out->hdrs, out->hdrs_len, &pos, &l)) {
+        if (!l.name) {
             return HM_PARSE_BAD_REQ;
         }
-        size_t      nlen = (size_t)(colon - line);
-        const char *v    = colon + 1;
-        size_t      vlen = llen - nlen - 1;
-        hm_trim_ows(&v, &vlen);
-
-        if (hm_ieq_n(line, nlen, "Content-Length")) {
-            if (vlen == 0) {
+        if (hm_ieq_n(l.name, l.nlen, "Content-Length")) {
+            if (l.vlen == 0) {
                 return HM_PARSE_BAD_REQ;
             }
             unsigned long cl = 0;
-            for (size_t i = 0; i < vlen; i++) {
-                if (v[i] < '0' || v[i] > '9') {
+            for (size_t i = 0; i < l.vlen; i++) {
+                if (l.val[i] < '0' || l.val[i] > '9') {
                     return HM_PARSE_BAD_REQ;
                 }
-                if (cl > ((unsigned long)INT_MAX - (unsigned long)(v[i] - '0')) / 10ul) {
+                if (cl > ((unsigned long)INT_MAX - (unsigned long)(l.val[i] - '0')) / 10ul) {
                     return HM_PARSE_BAD_REQ;
                 }
-                cl = cl * 10ul + (unsigned long)(v[i] - '0');
+                cl = cl * 10ul + (unsigned long)(l.val[i] - '0');
             }
             if (have_cl && out->content_len != (size_t)cl) {
                 return HM_PARSE_BAD_REQ;
             }
             out->content_len = (size_t)cl;
             have_cl          = true;
-        } else if (hm_ieq_n(line, nlen, "Transfer-Encoding")) {
+        } else if (hm_ieq_n(l.name, l.nlen, "Transfer-Encoding")) {
             return HM_PARSE_LENGTH_REQ;
-        } else if (hm_ieq_n(line, nlen, "Expect")) {
-            if (hm_ieq_n(v, vlen, "100-continue")) {
+        } else if (hm_ieq_n(l.name, l.nlen, "Expect")) {
+            if (hm_ieq_n(l.val, l.vlen, "100-continue")) {
                 out->expect_continue = true;
             }
         }
@@ -385,17 +382,19 @@ static void send_simple(int fd, const char *status, const char *body)
     }
 }
 
+/* What the esp_http_server calls answer for a lookup above. */
+static esp_err_t hm_lookup_err(int r)
+{
+    return r == 0 ? ESP_OK : r < 0 ? ESP_ERR_HTTPD_RESULT_TRUNC : ESP_ERR_NOT_FOUND;
+}
+
 esp_err_t httpd_req_get_hdr_value_str(httpd_req_t *req, const char *field, char *val, size_t val_size)
 {
     if (!req || !req->aux || !field || !val || val_size == 0) {
         return ESP_ERR_INVALID_ARG;
     }
     const hm_req_aux_t *a = req->aux;
-    int                 r = hm_find_hdr(a->parsed.hdrs, a->parsed.hdrs_len, field, val, val_size);
-    if (r == 0) {
-        return ESP_OK;
-    }
-    return r < 0 ? ESP_ERR_HTTPD_RESULT_TRUNC : ESP_ERR_NOT_FOUND;
+    return hm_lookup_err(hm_find_hdr(a->parsed.hdrs, a->parsed.hdrs_len, field, val, val_size));
 }
 
 esp_err_t httpd_req_get_cookie_val(httpd_req_t *req, const char *cookie_name, char *val, size_t *val_size)
@@ -404,11 +403,7 @@ esp_err_t httpd_req_get_cookie_val(httpd_req_t *req, const char *cookie_name, ch
         return ESP_ERR_INVALID_ARG;
     }
     const hm_req_aux_t *a = req->aux;
-    int                 r = hm_find_cookie(a->parsed.hdrs, a->parsed.hdrs_len, cookie_name, val, val_size);
-    if (r == 0) {
-        return ESP_OK;
-    }
-    return r < 0 ? ESP_ERR_HTTPD_RESULT_TRUNC : ESP_ERR_NOT_FOUND;
+    return hm_lookup_err(hm_find_cookie(a->parsed.hdrs, a->parsed.hdrs_len, cookie_name, val, val_size));
 }
 
 esp_err_t httpd_req_get_url_query_str(httpd_req_t *req, char *buf, size_t buf_len)
@@ -416,11 +411,7 @@ esp_err_t httpd_req_get_url_query_str(httpd_req_t *req, char *buf, size_t buf_le
     if (!req || !buf || buf_len == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    int r = hm_query_str(req->uri, buf, buf_len);
-    if (r == 0) {
-        return ESP_OK;
-    }
-    return r < 0 ? ESP_ERR_HTTPD_RESULT_TRUNC : ESP_ERR_NOT_FOUND;
+    return hm_lookup_err(hm_query_str(req->uri, buf, buf_len));
 }
 
 esp_err_t httpd_query_key_value(const char *qry_str, const char *key, char *val, size_t val_size)
@@ -428,11 +419,7 @@ esp_err_t httpd_query_key_value(const char *qry_str, const char *key, char *val,
     if (!qry_str || !key || !val || val_size == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    int r = hm_query_val(qry_str, key, val, val_size);
-    if (r == 0) {
-        return ESP_OK;
-    }
-    return r < 0 ? ESP_ERR_HTTPD_RESULT_TRUNC : ESP_ERR_NOT_FOUND;
+    return hm_lookup_err(hm_query_val(qry_str, key, val, val_size));
 }
 
 int httpd_req_recv(httpd_req_t *req, char *buf, size_t buf_len)

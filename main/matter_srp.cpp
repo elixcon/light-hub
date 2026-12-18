@@ -67,8 +67,6 @@ static size_t srp_parse_txt(const uint8_t *wire, size_t wire_len,
 }
 /* >>> end host-test region: srp-txt <<< */
 
-#ifndef ZBC_HOST_TEST
-
 #include "sdkconfig.h"
 
 #if CONFIG_ZBC_THREAD
@@ -217,4 +215,3 @@ __wrap__ZN4chip5Dnssd16ChipDnssdResolveEPNS0_12DnssdServiceENS_4Inet11InterfaceI
 }
 
 #endif /* CONFIG_ZBC_THREAD */
-#endif /* !ZBC_HOST_TEST */

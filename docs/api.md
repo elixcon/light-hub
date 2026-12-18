@@ -64,8 +64,8 @@ The web page polls `GET /api/state` instead of the separate routes, because `esp
 answers one request at a time and each request costs airtime the Zigbee network needs. `rev` names
 the state the tables were built from. Pass it back as `GET /api/state?rev=...`, and if nothing has
 changed the answer is `{status, auth, rev, unchanged: true}` with no tables, which is what most
-polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tables in `heap`:
-those are only on `/api/status`.
+polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tables in `heap`, and with only
+`running` and `ota` in `thread`: the rest is only on `/api/status`.
 
 ## Access
 

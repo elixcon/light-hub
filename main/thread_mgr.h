@@ -45,21 +45,19 @@ bool thread_mgr_is_attached(void);
 /* Return current operational status. */
 void thread_mgr_get_status(thread_status_t *out);
 
-/* Return the lwIP `struct netif *` for the OpenThread interface, or NULL. */
-void *thread_mgr_get_lwip_netif(void);
-
 /* Copy the Active Operational Dataset TLVs (for Matter NetworkCommissioning
  * AddOrUpdateThreadNetwork). Returns ESP_OK and sets *len_inout. */
 esp_err_t thread_mgr_get_dataset_tlvs(uint8_t *buf, size_t *len_inout);
 
 /* Schedule a Thread Pending Operational Dataset channel migration to `new_ch`
- * (delay_ms before switching) to keep Thread locked to Zigbee. */
+ * (delay_ms before switching) to keep Thread locked to Zigbee. Refused while
+ * Thread is not running; thread_mgr_follow starts it on the right channel. */
 esp_err_t thread_mgr_migrate_channel(uint8_t new_ch, uint32_t delay_ms);
 
-/* Called when Zigbee lands on (or falls back to) `zb_ch`: locks the radio mux
- * immediately if Thread is already on `zb_ch`, or as soon as Thread's pending
- * channel change completes. */
-void thread_mgr_confirm_channel(uint8_t zb_ch);
+/* Called when Zigbee lands on (or falls back to) `channel`: locks the radio mux
+ * immediately if Thread is already there or not running, or as soon as Thread's
+ * pending channel change completes; and starts Thread if it is not running. */
+void thread_mgr_follow(uint8_t channel, uint16_t zb_pan_id);
 
 /* Resolve a Matter operational service (`<compressedFabricId>-<nodeId>`) from
  * the local SRP Server table.

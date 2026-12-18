@@ -245,7 +245,7 @@ const endAdaptive = (g) => { if (g.adaptive.active) g.adaptive = { ...g.adaptive
 http.createServer(async (req, res) => {
   const u = new URL(req.url, "http://x"); const p = u.pathname.split("/").filter(Boolean); const m = req.method;
   await new Promise((r) => setTimeout(r, 40));
-  if (u.pathname === "/api/state") { const s = adaptiveNow().adaptive_now; groups.forEach((g) => syncGroup(g, s)); return json(res, 200, { status: status(), devices, groups, buttons, remotes, auth }); }
+  if (u.pathname === "/api/state") { const s = adaptiveNow().adaptive_now; groups.forEach((g) => syncGroup(g, s)); const st = status(); return json(res, 200, { status: { ...st, thread: { running: st.thread.running, ota: st.thread.ota } }, devices, groups, buttons, remotes, auth }); }
   if (u.pathname === "/api/status") return json(res, 200, status());
   if (u.pathname === "/api/auth") return json(res, 200, auth);
   if (u.pathname === "/api/auth/keys" && m === "GET") return json(res, 200, { keys: [{ id: 1, kind: "browser", name: "Chrome on macOS", last_used_s_ago: 3, current: true }, { id: 2, kind: "api", name: "Home Assistant", last_used_s_ago: -1, current: false }], max: 8 });

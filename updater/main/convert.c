@@ -384,10 +384,6 @@ static cv_relayout_t cv_relayout_plan(const cv_part_t *nt, int n_new, const cv_p
     return r;
 }
 
-static inline bool cv_is_older_table(const cv_part_t *nt, int n_new, const cv_part_t *ot, int n_old)
-{
-    return cv_relayout_plan(nt, n_new, ot, n_old).ok;
-}
 /* >>> end host-test region: convert-plan <<< */
 
 _Static_assert(CONFIG_PARTITION_TABLE_OFFSET == CV_TABLE_OFFSET, "convert-plan assumes the table at 0x8000");

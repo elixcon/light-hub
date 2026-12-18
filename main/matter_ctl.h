@@ -90,7 +90,7 @@ uint8_t   mctl_fabric_index(void);
 /* Why our fabric could not be made - the first pairing makes it: the box's Matter
  * fabric table is full (a controller has to go), or a controller is adding the box
  * at this moment and the table's pending state is theirs. And why a pairing has to
- * wait: a Zigbee device is being sent firmware (zb_ota_hold). Codes of our own, above
+ * wait: a device is being sent firmware (ota_stream_hold). Codes of our own, above
  * every ESP-IDF range, as ZB_ERR_UNREACHABLE is. */
 #define MCTL_ERR_NO_FABRIC_SLOT ((esp_err_t)0x5A0101)
 #define MCTL_ERR_BRIDGE_BUSY    ((esp_err_t)0x5A0102)
@@ -123,8 +123,11 @@ bool mctl_pair_log(int i, char out[MCTL_PAIR_LOG_LEN]);
 esp_err_t mctl_rescan_node(uint64_t node_id);
 
 /* Tells a device to forget our fabric (RemoveFabric), best effort, and stops
- * talking to it. For after its last row was removed from mlight_db. */
+ * talking to it. */
 esp_err_t mctl_remove_node(uint64_t node_id, uint8_t lamp_fabric);
+/* For after one of a device's rows was removed: mctl_remove_node once no table
+ * has a row of it any more, and mctl_reload. */
+void      mctl_release_node(uint64_t node_id, uint8_t lamp_fabric);
 
 /* RemoveFabric on every device, for a Matter or factory reset that is about to
  * erase our fabric. Waits at most `timeout_ms` for the answers; a lamp that misses

@@ -19,14 +19,12 @@
  *
  * Which task calls what:
  *   HTTP task:   zb_ota_start_url, zb_ota_start_push, zb_ota_handle_chunk,
- *                zb_ota_forget, zb_ota_set_target, zb_ota_hold,
- *                zb_ota_status_json, etc.
+ *                zb_ota_forget, zb_ota_set_target, zb_ota_status_json, etc.
  *   Fetch task:  on-demand HTTP/HTTPS Range fetches into the ring.
  *   Zigbee task: zb_ota_note_client, zb_ota_note_attr, zb_ota_wake_heard,
  *                zb_ota_notify_confirmed.
  *   Work task:   zb_ota_note_query, zb_ota_admit, zb_ota_read_block,
  *                zb_ota_note_end, zb_ota_wake_take/sent.
- *   Bridge task: zb_ota_unhold.
  *
  * One lock, s_mux, a spinlock held for a copy of one block at most. This module
  * never takes the Zigbee stack lock and never includes zb_coordinator.h. */
@@ -50,30 +48,21 @@ extern "C" {
 typedef void (*zb_ota_cb_t)(void);
 void zb_ota_set_callbacks(zb_ota_cb_t on_data_ready, zb_ota_cb_t on_url_ready);
 
-/* Call once at startup after device_db_init(). */
-esp_err_t zb_ota_init(void);
-
-/* A pairing over Bluetooth and a firmware download each need most of the free
- * heap, so they never run at the same time. zb_ota_hold takes the heap for a
- * pairing: false, and nothing has changed, while an image is being fetched or a
- * device is being sent one. Until zb_ota_unhold every new stream is refused, and
- * a device that asks for its next block is told to wait. */
-bool zb_ota_hold(void);
-void zb_ota_unhold(void);
-
 /* True when an image header is active and ready to be offered/served. */
 bool zb_ota_has_image(void);
 
 /* Starts streaming an image from an HTTP/HTTPS URL (async probe + initial
- * prefetch in zb_ota_fetch_task). `ieee` may be NULL or the one target device
- * (which is auto-notified once the initial probe succeeds). Returns NULL on
- * acceptance, or an error string (reason for 400/409/500). */
-const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zbc_ota_expect_t *expect);
+ * prefetch on the fetch task). `ieee` may be NULL or the one target device
+ * (which is auto-notified once the initial probe succeeds). A refusal says why
+ * in `*why`; see ota_stream.h. */
+esp_err_t zb_ota_start_url(const char *url, const uint8_t *ieee, const zbc_ota_expect_t *expect,
+                           const char **why);
 
 /* Starts a browser-pushed local file stream with a raw (already-unwrapped)
  * Zigbee OTA header (`hdr_bytes`, length `hdr_len` in 56..69). `ieee` may be
- * NULL or the target device. Returns NULL on acceptance, or an error string. */
-const char *zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const uint8_t *ieee, zbc_ota_hdr_t *hdr_out);
+ * NULL or the target device. */
+esp_err_t zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const uint8_t *ieee,
+                            const char **why);
 
 /* Receives raw bytes for an active push stream starting at 1 KiB-aligned
  * `offset` and puts them into the ring. Answers the HTTP request. */
@@ -95,7 +84,7 @@ void zb_ota_note_query(uint16_t short_addr, uint8_t ep, const zbc_ota_qni_t *q);
 void zb_ota_note_attr(uint16_t short_addr, uint8_t ep, uint16_t attr_id, uint32_t value);
 
 /* Raw ZCL OTA server hooks, called from zb_work_task. */
-bool zb_ota_admit(uint16_t short_addr, uint8_t ep, const zbc_ota_qni_t *q, zbc_ota_hdr_t *hdr_out);
+bool zb_ota_admit(uint16_t short_addr, const zbc_ota_qni_t *q, zbc_ota_hdr_t *hdr_out);
 
 typedef enum {
     ZB_OTA_BLK_OK = 0,     /* data copied to `buf`, `*len_out` bytes, `*hdr_out` filled */

@@ -66,7 +66,7 @@ typedef struct {
  *   Restored onto a live network, channel_restore() would move the coordinator
  *   alone and leave every lamp behind on the old channel.
  * - al_running, levels, lstate<id>, light<id>: runtime state.
- * - crash, zota_len, zota_crc, upd_wait, wifi_setup1: diagnostics and one-shots.
+ * - crash, upd_wait, wifi_setup1: diagnostics and one-shots.
  * A new setting or table belongs here, or a backup silently leaves it out. */
 static const cb_entry_t CB_ENTRIES[] = {
     { "name",        CB_STR,  CB_SECT_SETTINGS },

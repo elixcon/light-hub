@@ -150,22 +150,20 @@ static zbc_ota_hdr_t    s_hdr;
 static zbc_ota_expect_t s_expect;
 static uint32_t         s_base_offset;
 static uint32_t         s_wait_responses;
-static char             s_probe_err[OTA_STREAM_ERR_MAX];
 
 static bool    s_has_target;
 static uint8_t s_target[ZBC_IEEE_LEN];
 
 typedef struct {
-    bool             has_target;
-    uint8_t          target[ZBC_IEEE_LEN];
-    zbc_ota_expect_t expect;
+    const uint8_t          *ieee;     /* NULL for no target */
+    const zbc_ota_expect_t *expect;   /* a URL's, or NULL */
+    const zbc_ota_hdr_t    *hdr;      /* a pushed file's, known before it is sent */
 } start_req_t;
 
 typedef struct {
     xfer_phase_t phase;
     uint8_t      ieee[ZBC_IEEE_LEN];
     uint16_t     short_addr;
-    uint8_t      ep;
     uint32_t     from_version;
     uint32_t     to_version;
     uint32_t     offset;
@@ -211,22 +209,23 @@ static void zb_stream_accepted(void *ctx)
 {
     const start_req_t *req = (const start_req_t *)ctx;
     portENTER_CRITICAL(&s_mux);
-    s_expect         = req->expect;
+    s_expect = req->expect ? *req->expect : (zbc_ota_expect_t){ 0 };
+    if (req->hdr) {
+        s_hdr = *req->hdr;
+    }
     s_base_offset    = 0;
     s_wait_responses = 0;
-    s_probe_err[0]   = '\0';
-    s_has_target     = req->has_target;
-    if (req->has_target) {
-        memcpy(s_target, req->target, ZBC_IEEE_LEN);
+    s_has_target     = req->ieee != NULL;
+    if (req->ieee) {
+        memcpy(s_target, req->ieee, ZBC_IEEE_LEN);
     }
     s_xfer.phase = XFER_NONE;
     portEXIT_CRITICAL(&s_mux);
 }
 
 static const char *zb_stream_parse_header(const uint8_t *buf, size_t have, uint32_t remote_total,
-                                          uint32_t *base_offset_out, uint32_t *total_out, void *ctx)
+                                          uint32_t *base_offset_out, uint32_t *total_out)
 {
-    (void)ctx;
     zbc_ota_expect_t expect;
     portENTER_CRITICAL(&s_mux);
     expect = s_expect;
@@ -252,9 +251,8 @@ static const char *zb_stream_parse_header(const uint8_t *buf, size_t have, uint3
     return NULL;
 }
 
-static void zb_stream_url_ready(void *ctx, uint32_t pieces_buffered)
+static void zb_stream_url_ready(uint32_t pieces_buffered)
 {
-    (void)ctx;
     zbc_ota_hdr_t hdr;
     uint32_t      base_offset;
     bool          should_notify;
@@ -264,7 +262,6 @@ static void zb_stream_url_ready(void *ctx, uint32_t pieces_buffered)
     base_offset   = s_base_offset;
     should_notify = s_has_target;
     ready_cb      = s_on_url_ready;
-    s_probe_err[0] = '\0';
     portEXIT_CRITICAL(&s_mux);
 
     ESP_LOGI(TAG, "Streaming Zigbee image: manufacturer 0x%04x, type 0x%04x, version 0x%08" PRIx32 ", %" PRIu32
@@ -284,30 +281,21 @@ static void zb_stream_data_ready(void)
     }
 }
 
-static void zb_stream_probe_failed(const char *why)
-{
-    portENTER_CRITICAL(&s_mux);
-    strlcpy(s_probe_err, why ? why : "download failed", sizeof(s_probe_err));
-    portEXIT_CRITICAL(&s_mux);
-}
-
 static void zb_stream_evicted(void)
 {
     portENTER_CRITICAL(&s_mux);
-    s_has_target   = false;
-    s_xfer.phase   = XFER_NONE;
-    s_probe_err[0] = '\0';
+    s_has_target = false;
+    s_xfer.phase = XFER_NONE;
     portEXIT_CRITICAL(&s_mux);
     zb_stream_data_ready();
 }
 
 static const ota_stream_ops_t s_stream_ops = {
-    .on_accepted     = zb_stream_accepted,
-    .parse_header    = zb_stream_parse_header,
-    .on_url_ready    = zb_stream_url_ready,
-    .on_data_ready   = zb_stream_data_ready,
-    .on_probe_failed = zb_stream_probe_failed,
-    .on_evicted      = zb_stream_evicted,
+    .on_accepted   = zb_stream_accepted,
+    .parse_header  = zb_stream_parse_header,
+    .on_url_ready  = zb_stream_url_ready,
+    .on_data_ready = zb_stream_data_ready,
+    .on_evicted    = zb_stream_evicted,
 };
 
 /* ------------------------------------------------------------------- init */
@@ -318,21 +306,6 @@ void zb_ota_set_callbacks(zb_ota_cb_t on_data_ready, zb_ota_cb_t on_url_ready)
     s_on_url_ready  = on_url_ready;
 }
 
-esp_err_t zb_ota_init(void)
-{
-    return ota_stream_init();
-}
-
-bool zb_ota_hold(void)
-{
-    return ota_stream_hold();
-}
-
-void zb_ota_unhold(void)
-{
-    ota_stream_unhold();
-}
-
 bool zb_ota_has_image(void)
 {
     return ota_stream_has_image(OTA_OWNER_ZIGBEE);
@@ -340,52 +313,30 @@ bool zb_ota_has_image(void)
 
 /* ---------------------------------------------------------- session start */
 
-const char *zb_ota_start_url(const char *url, const uint8_t *ieee, const zbc_ota_expect_t *expect)
+esp_err_t zb_ota_start_url(const char *url, const uint8_t *ieee, const zbc_ota_expect_t *expect,
+                           const char **why)
 {
-    start_req_t req = { 0 };
-    req.has_target  = ieee != NULL;
-    if (ieee) {
-        memcpy(req.target, ieee, ZBC_IEEE_LEN);
-    }
-    if (expect) {
-        req.expect = *expect;
-    }
+    start_req_t req = { .ieee = ieee, .expect = expect };
     return ota_stream_start_url(OTA_OWNER_ZIGBEE, &s_stream_ops, url,
-                                ZBC_OTA_WRAPPER_MAX + ZBC_OTA_HDR_MAX, &req);
+                                ZBC_OTA_WRAPPER_MAX + ZBC_OTA_HDR_MAX, &req, why);
 }
 
-const char *zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const uint8_t *ieee, zbc_ota_hdr_t *hdr_out)
+esp_err_t zb_ota_start_push(const uint8_t *hdr_bytes, size_t hdr_len, const uint8_t *ieee,
+                            const char **why)
 {
     zbc_ota_hdr_t hdr;
-    const char   *why = zbc_ota_header_check(hdr_bytes, hdr_len, 0, &hdr);
-    if (why) {
-        return why;
+    *why = zbc_ota_header_check(hdr_bytes, hdr_len, 0, &hdr);
+    if (*why) {
+        return ESP_ERR_INVALID_ARG;
     }
-    const char *no = ota_stream_start_push(OTA_OWNER_ZIGBEE, &s_stream_ops, hdr.total);
-    if (no) {
-        return no;
+    start_req_t req = { .ieee = ieee, .hdr = &hdr };
+    esp_err_t   err = ota_stream_start_push(OTA_OWNER_ZIGBEE, &s_stream_ops, hdr.total, &req, why);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Local Zigbee image stream: manufacturer 0x%04x, type 0x%04x, version 0x%08" PRIx32 ", %" PRIu32
+                      " bytes, '%s'",
+                 hdr.manuf_code, hdr.image_type, hdr.file_version, hdr.total, hdr.hdr_string);
     }
-
-    portENTER_CRITICAL(&s_mux);
-    s_hdr            = hdr;
-    s_base_offset    = 0;
-    s_wait_responses = 0;
-    s_probe_err[0]   = '\0';
-    s_has_target     = ieee != NULL;
-    if (ieee) {
-        memcpy(s_target, ieee, ZBC_IEEE_LEN);
-    }
-    s_xfer.phase = XFER_NONE;
-    portEXIT_CRITICAL(&s_mux);
-
-    if (hdr_out) {
-        *hdr_out = hdr;
-    }
-    ESP_LOGI(TAG, "Local Zigbee image stream: manufacturer 0x%04x, type 0x%04x, version 0x%08" PRIx32 ", %" PRIu32
-                  " bytes, '%s'",
-             hdr.manuf_code, hdr.image_type, hdr.file_version, hdr.total, hdr.hdr_string);
-    zbc_state_bump();
-    return NULL;
+    return err;
 }
 
 esp_err_t zb_ota_handle_chunk(httpd_req_t *req, uint32_t offset)
@@ -396,9 +347,8 @@ esp_err_t zb_ota_handle_chunk(httpd_req_t *req, uint32_t offset)
 void zb_ota_forget(void)
 {
     portENTER_CRITICAL(&s_mux);
-    s_has_target   = false;
-    s_xfer.phase   = XFER_NONE;
-    s_probe_err[0] = '\0';
+    s_has_target = false;
+    s_xfer.phase = XFER_NONE;
     portEXIT_CRITICAL(&s_mux);
     ota_stream_clear(OTA_OWNER_ZIGBEE);
     ESP_LOGI(TAG, "Zigbee device firmware stream cleared");
@@ -496,22 +446,9 @@ void zb_ota_note_query(uint16_t short_addr, uint8_t ep, const zbc_ota_qni_t *q)
     }
     uint8_t    ieee[ZBC_IEEE_LEN];
     const bool known   = device_db_ieee_by_short(short_addr, ieee);
-    const bool have    = ota_stream_has_image(OTA_OWNER_ZIGBEE);
     bool       changed = false;
     portENTER_CRITICAL(&s_mux);
     s_queries++;
-    s_last.seen       = true;
-    s_last.ieee_known = known;
-    if (known) {
-        memcpy(s_last.ieee, ieee, ZBC_IEEE_LEN);
-    }
-    s_last.short_addr = short_addr;
-    s_last.q          = *q;
-    s_last.at_us      = esp_timer_get_time();
-    s_last.answer     = (!have) ? "no image selected"
-                        : (q->manuf_code != s_hdr.manuf_code || q->image_type != s_hdr.image_type)
-                            ? "the image is for another manufacturer or model"
-                            : "pending admission";
     if (known) {
         zota_wake_clear(s_wake, ZOTA_WAKE_ROWS, ieee);
     }
@@ -652,7 +589,7 @@ bool zb_ota_device_info(const uint8_t ieee[ZBC_IEEE_LEN], zb_ota_device_t *out)
 
 /* --------------------------------------------------------------- transfer */
 
-bool zb_ota_admit(uint16_t short_addr, uint8_t ep, const zbc_ota_qni_t *q, zbc_ota_hdr_t *hdr_out)
+bool zb_ota_admit(uint16_t short_addr, const zbc_ota_qni_t *q, zbc_ota_hdr_t *hdr_out)
 {
     uint8_t       ieee[ZBC_IEEE_LEN];
     const bool    known = device_db_ieee_by_short(short_addr, ieee);
@@ -687,7 +624,6 @@ bool zb_ota_admit(uint16_t short_addr, uint8_t ep, const zbc_ota_qni_t *q, zbc_o
         s_xfer.phase        = XFER_SENDING;
         memcpy(s_xfer.ieee, ieee, ZBC_IEEE_LEN);
         s_xfer.short_addr   = short_addr;
-        s_xfer.ep           = ep;
         s_xfer.from_version = q->file_version;
         s_xfer.to_version   = s_hdr.file_version;
         s_xfer.size         = s_hdr.total;
@@ -719,7 +655,7 @@ bool zb_ota_admit(uint16_t short_addr, uint8_t ep, const zbc_ota_qni_t *q, zbc_o
     ESP_LOGW(TAG, "0x%04x starts downloading version 0x%08" PRIx32 " over 0x%08" PRIx32 " (%" PRIu32 " bytes)",
              short_addr, hdr.file_version, q->file_version, hdr.total);
     zbc_state_bump();
-    ota_stream_kick_refill(OTA_OWNER_ZIGBEE, 0, false);
+    ota_stream_kick_refill(OTA_OWNER_ZIGBEE, 0);
     return true;
 }
 
@@ -818,26 +754,21 @@ bool zb_ota_note_end(uint16_t short_addr, const zbc_ota_uer_t *req, uint32_t *fr
                         s_xfer.short_addr == short_addr && have &&
                         req->manuf_code == s_hdr.manuf_code && req->image_type == s_hdr.image_type &&
                         req->file_version == s_hdr.file_version;
-    if (ours) {
+    if (ours || replay) {
         if (from_version) {
             *from_version = s_xfer.from_version;
         }
         if (hdr_out) {
             *hdr_out = s_hdr;
         }
+    }
+    if (ours) {
         s_xfer.phase       = XFER_DONE;
         s_xfer.status      = req->status;
         s_xfer.progress_us = esp_timer_get_time();
         if (req->status == ZBC_OTA_STATUS_SUCCESS) {
             s_xfer.offset = s_xfer.size;
             s_has_target  = false;
-        }
-    } else if (replay) {
-        if (from_version) {
-            *from_version = s_xfer.from_version;
-        }
-        if (hdr_out) {
-            *hdr_out = s_hdr;
         }
     }
     portEXIT_CRITICAL(&s_mux);
@@ -905,28 +836,15 @@ cJSON *zb_ota_status_json(void)
     const uint32_t     n_delivered   = s_notify_delivered;
     const uint32_t     n_undelivered = s_notify_undelivered;
     const notify_cnf_t n_last        = s_notify_last;
-    char               probe_err[sizeof(s_probe_err)];
-    memcpy(probe_err, s_probe_err, sizeof(probe_err));
     portEXIT_CRITICAL(&s_mux);
 
     ota_stream_stats_t st;
     const uint32_t     cursor = xfer.phase == XFER_SENDING ? xfer.offset : 0;
     ota_stream_get_stats(OTA_OWNER_ZIGBEE, cursor, &st);
 
-    const char *state = state_name(&st, &xfer, now);
-    const char *err   = st.error[0] ? st.error : probe_err;
-
     cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "state", state);
-    cJSON_AddNumberToObject(o, "ring", st.ring_bytes);
-    cJSON_AddNumberToObject(o, "buffered", st.buffered);
-    if (st.src == OTA_SRC_URL) {
-        cJSON_AddStringToObject(o, "source", "url");
-    } else if (st.src == OTA_SRC_PUSH) {
-        cJSON_AddStringToObject(o, "source", "push");
-    } else {
-        cJSON_AddNullToObject(o, "source");
-    }
+    cJSON_AddStringToObject(o, "state", state_name(&st, &xfer, now));
+    ota_stream_add_json(o, &st, NULL);
     if (st.have) {
         cJSON *img = cJSON_AddObjectToObject(o, "image");
         cJSON_AddNumberToObject(img, "manufacturer_code", hdr.manuf_code);
@@ -938,21 +856,7 @@ cJSON *zb_ota_status_json(void)
     } else {
         cJSON_AddNullToObject(o, "image");
     }
-    if (err[0]) {
-        cJSON_AddStringToObject(o, "error", err);
-    } else {
-        cJSON_AddNullToObject(o, "error");
-    }
     add_ieee(o, "target", has_target, target);
-    if (st.need) {
-        cJSON_AddNumberToObject(o, "need_offset", st.need_offset);
-        cJSON_AddNumberToObject(o, "need_len", st.need_len);
-    } else {
-        cJSON_AddNullToObject(o, "need_offset");
-        cJSON_AddNullToObject(o, "need_len");
-    }
-    cJSON_AddNumberToObject(o, "fetches", st.fetches);
-    cJSON_AddNumberToObject(o, "fetch_errors", st.fetch_errors);
     cJSON_AddNumberToObject(o, "wait_responses", waits);
 
     if (xfer.phase != XFER_NONE) {

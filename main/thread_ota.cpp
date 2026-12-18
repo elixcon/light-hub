@@ -197,8 +197,6 @@ static bool tota_bdx_plan_block(uint32_t offset, uint32_t total, uint16_t max_bl
 }
 /* >>> end host-test region: tota-admit <<< */
 
-#ifndef ZBC_HOST_TEST
-
 #include "sdkconfig.h"
 #include "thread_ota.h"
 
@@ -299,7 +297,6 @@ struct xfer_t {
     uint16_t     bdx_status;
     uint8_t      next_log_pct;
     uint8_t      token[kUpdateTokenLen];
-    char         file_des[24];
     char         fail_reason[64];
 };
 
@@ -319,15 +316,15 @@ struct check_t {
     uint16_t           vendor_id;
     uint16_t           product_id;
     uint32_t           current_ver;
-    bool               available;
-    zbc_mota_dcl_ver_t cand;
+    zbc_mota_dcl_ver_t *cand;         /* on the heap while there is a newer version to offer */
     char               error[OTA_STREAM_ERR_MAX];
     int64_t            at_us;
 };
 
 struct start_req_t {
-    uint64_t          node_id;
-    zbc_mota_expect_t expect;
+    uint64_t              node_id;
+    zbc_mota_expect_t     expect;
+    const zbc_mota_hdr_t *hdr;        /* a pushed file's, known before it is sent */
 };
 
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -335,9 +332,7 @@ portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t          s_file_gen;
 zbc_mota_hdr_t    s_hdr;
 zbc_mota_expect_t s_expect;
-bool              s_has_target;
-uint64_t          s_target_node;
-char              s_probe_err[OTA_STREAM_ERR_MAX];
+uint64_t          s_target_node;      /* 0 for no target */
 
 xfer_t       s_xfer;
 last_query_t s_last;
@@ -351,28 +346,13 @@ check_t      s_check;
 void schedule_notify(uint64_t node_id);
 void schedule_ask(uint64_t node_id);
 void schedule_bdx_data_ready();
-void schedule_bdx_abort(bool mark_failed, const char *reason);
+void schedule_bdx_abort();
 
 /* ----------------------------------------------------- helpers */
 
 void fmt_node_id(uint64_t node_id, char out[17])
 {
     snprintf(out, 17, "%016" PRIX64, node_id);
-}
-
-void copy_char_span(char *dst, size_t cap, const CharSpan & in)
-{
-    if (cap == 0) {
-        return;
-    }
-    size_t n = in.size() < cap - 1 ? in.size() : cap - 1;
-    if (n < in.size()) {
-        while (n > 0 && ((unsigned char)in.data()[n] & 0xC0) == 0x80) {
-            n--;
-        }
-    }
-    memcpy(dst, in.data(), n);
-    dst[n] = '\0';
 }
 
 node_info_t *info_slot_locked(uint64_t node_id, bool create)
@@ -440,28 +420,62 @@ bool lookup_node_vid_pid(uint64_t node_id, uint16_t *vid_out, uint16_t *pid_out,
     return false;
 }
 
-const char *validate_thread_node(uint64_t node_id, uint16_t *vid_out, uint16_t *pid_out)
+esp_err_t refuse(esp_err_t err, const char *text, const char **why)
+{
+    *why = text;
+    return err;
+}
+
+esp_err_t validate_thread_node(uint64_t node_id, const char **why,
+                               uint16_t *vid_out = nullptr, uint16_t *pid_out = nullptr)
 {
     if (!mctl_running() || !mctl_has_fabric()) {
-        return "Matter controller is not running";
+        return refuse(ESP_ERR_INVALID_STATE, "Matter controller is not running", why);
     }
     if (!thread_mgr_is_started()) {
-        return "Thread network is not running";
+        return refuse(ESP_ERR_INVALID_STATE, "Thread network is not running", why);
     }
     if (node_id == 0) {
-        return "node_id is required";
+        return refuse(ESP_ERR_INVALID_ARG, "node_id is required", why);
     }
     uint16_t vid = 0, pid = 0;
     bool     is_thread = false;
     if (!lookup_node_vid_pid(node_id, &vid, &pid, &is_thread)) {
-        return "unknown Matter device";
+        return refuse(ESP_ERR_NOT_FOUND, "unknown Matter device", why);
     }
     if (!is_thread) {
-        return "only local Thread devices are updated here";
+        return refuse(ESP_ERR_INVALID_ARG, "only local Thread devices are updated here", why);
     }
     if (vid_out) *vid_out = vid;
     if (pid_out) *pid_out = pid;
-    return nullptr;
+    return ESP_OK;
+}
+
+esp_err_t require_image(const char **why)
+{
+    return ota_stream_has_image(OTA_OWNER_THREAD)
+        ? ESP_OK : refuse(ESP_ERR_INVALID_STATE, "no Thread firmware image is ready", why);
+}
+
+/* Whatever the caller expects of the image, it must be for this device: its
+ * VID/PID, and newer than what it runs when that is known. */
+void expect_node(zbc_mota_expect_t *exp, uint64_t node_id, uint16_t vid, uint16_t pid)
+{
+    if (vid != 0) {
+        exp->has_vendor = true;
+        exp->vendor_id  = vid;
+    }
+    if (pid != 0) {
+        exp->has_product = true;
+        exp->product_id  = pid;
+    }
+    portENTER_CRITICAL(&s_mux);
+    const node_info_t *info = info_slot_locked(node_id, false);
+    if (info && info->sw_known && !exp->has_current_version) {
+        exp->has_current_version = true;
+        exp->current_version     = info->sw_version;
+    }
+    portEXIT_CRITICAL(&s_mux);
 }
 
 /* ----------------------------------------------------- async BDX sender */
@@ -472,6 +486,8 @@ public:
     CHIP_ERROR Prepare(const ScopedNodeId & peer, const char *file_des, uint32_t total_size)
     {
         AbortAndReset(false, nullptr);
+        mBlockBuf = static_cast<uint8_t *>(malloc(TOTA_BDX_MAX_BLOCK));
+        VerifyOrReturnError(mBlockBuf != nullptr, CHIP_ERROR_NO_MEMORY);
 
         BitFlags<bdx::TransferControlFlags> flags;
         flags.Set(bdx::TransferControlFlags::kReceiverDrive);
@@ -514,6 +530,8 @@ public:
         mActive  = false;
         mWaiting = false;
         mPeer    = ScopedNodeId();
+        free(mBlockBuf);
+        mBlockBuf = nullptr;
         if (fail_reason) {
             MarkFailed(0, fail_reason);
         }
@@ -800,8 +818,6 @@ private:
             case bdx::TransferSession::OutputEventType::kAckEOFReceived: {
                 ESP_LOGW(TAG, "Thread node 0x%016" PRIx64 " finished BDX download (%" PRIu32 " bytes)",
                          mPeer.GetNodeId(), mTotalSize);
-                const uint64_t nid = mPeer.GetNodeId();
-                (void)nid;
                 AbortAndReset(false, nullptr);
                 portENTER_CRITICAL(&s_mux);
                 if (s_xfer.phase == XFER_SENDING) {
@@ -846,7 +862,7 @@ private:
     uint32_t                     mOffset      = 0;
     uint16_t                     mBlockSize   = TOTA_BDX_MAX_BLOCK;
     char                         mFileDes[24] = {};
-    uint8_t                      mBlockBuf[TOTA_BDX_MAX_BLOCK];
+    uint8_t                    * mBlockBuf    = nullptr;   /* TOTA_BDX_MAX_BLOCK, while mActive */
 };
 
 ThreadBdxSender s_bdx;
@@ -919,7 +935,7 @@ public:
                 info->queried_us = now;
             }
         }
-        in.has_target      = s_has_target;
+        in.has_target      = s_target_node != 0;
         in.target_node     = s_target_node;
         in.other_xfer_busy = (s_xfer.phase == XFER_SENDING && s_xfer.node_id != nid &&
                               now - s_xfer.progress_us < OTA_STREAM_STALL_US);
@@ -990,12 +1006,11 @@ public:
         s_xfer.progress_us  = now;
         s_xfer.next_log_pct = 10;
         memcpy(s_xfer.token, token, sizeof(token));
-        strlcpy(s_xfer.file_des, file_des, sizeof(s_xfer.file_des));
         s_last.answer = nullptr;
         portEXIT_CRITICAL(&s_mux);
 
         ota_stream_xfer_begin(OTA_OWNER_THREAD);
-        ota_stream_kick_refill(OTA_OWNER_THREAD, 0, false);
+        ota_stream_kick_refill(OTA_OWNER_THREAD, 0);
 
         rsp.status = OtaSoftwareUpdateProvider::StatusEnum::kUpdateAvailable;
         rsp.imageURI.Emplace(uri_span);
@@ -1034,7 +1049,7 @@ public:
             s_xfer.phase       = XFER_APPLYING;
             s_xfer.offset      = s_xfer.size;
             s_xfer.progress_us = now;
-            s_has_target       = false;
+            s_target_node      = 0;
             strlcpy(ver_str, s_xfer.to_version_str, sizeof(ver_str));
         }
         portEXIT_CRITICAL(&s_mux);
@@ -1162,7 +1177,7 @@ public:
             } else if (path.mAttributeId == BasicInformation::Attributes::SoftwareVersionString::Id) {
                 CharSpan s;
                 if (DataModel::Decode(*data, s) == CHIP_NO_ERROR) {
-                    copy_char_span(mSwStr, sizeof(mSwStr), s);
+                    mctl::copy_span(mSwStr, sizeof(mSwStr), s);
                 }
             } else if (path.mAttributeId == BasicInformation::Attributes::HardwareVersion::Id) {
                 if (DataModel::Decode(*data, mHwVer) == CHIP_NO_ERROR) {
@@ -1290,10 +1305,6 @@ void send_announce_on_session(uint64_t node_id, const SessionHandle & session)
     if (own_node == kUndefinedNodeId) {
         return;
     }
-    const uint64_t cfid = mctl::fabric_compressed_id();
-    if (cfid != 0) {
-        thread_mgr_set_matter_service(cfid, own_node, CHIP_PORT);
-    }
 
     OtaSoftwareUpdateRequestor::Commands::AnnounceOTAProvider::Type cmd;
     cmd.providerNodeID     = own_node;
@@ -1392,6 +1403,17 @@ void run_ep0_read_on_session(uint64_t node_id, const SessionHandle & session)
     }
 }
 
+/* `flags`: TOTA_WAKE_ASK | TOTA_WAKE_NOTIFY. */
+void run_node_ops(uint64_t node_id, uint8_t flags, const SessionHandle & session)
+{
+    if (flags & TOTA_WAKE_ASK) {
+        run_ep0_read_on_session(node_id, session);
+    }
+    if (flags & TOTA_WAKE_NOTIFY) {
+        write_default_provider_then_announce(node_id, session);
+    }
+}
+
 /* Connects to `node_id` via CASE (if matter_ctl does not already hold an active
  * session) to perform an ep0 read and/or AnnounceOTAProvider, then self-deletes. */
 struct NodeSessionOp {
@@ -1406,12 +1428,7 @@ struct NodeSessionOp {
     static void OnConn(void * ctx, Messaging::ExchangeManager &, const SessionHandle & session)
     {
         auto *op = static_cast<NodeSessionOp *>(ctx);
-        if (op->flags & TOTA_WAKE_ASK) {
-            run_ep0_read_on_session(op->node_id, session);
-        }
-        if (op->flags & TOTA_WAKE_NOTIFY) {
-            write_default_provider_then_announce(op->node_id, session);
-        }
+        run_node_ops(op->node_id, op->flags, session);
         Platform::Delete(op);
     }
 
@@ -1442,12 +1459,7 @@ void dispatch_node_op_chip(uint64_t node_id, uint8_t flags)
     if (mctl::node_active_session(node_id, existing)) {
         auto s = existing.Get();
         if (s.HasValue()) {
-            if (flags & TOTA_WAKE_ASK) {
-                run_ep0_read_on_session(node_id, s.Value());
-            }
-            if (flags & TOTA_WAKE_NOTIFY) {
-                write_default_provider_then_announce(node_id, s.Value());
-            }
+            run_node_ops(node_id, flags, s.Value());
             return;
         }
     }
@@ -1500,32 +1512,14 @@ void schedule_bdx_data_ready()
     (void)DeviceLayer::PlatformMgr().ScheduleWork(bdx_data_ready_work, 0);
 }
 
-struct bdx_abort_req_t {
-    bool mark_failed;
-    char reason[64];
-};
-
-void bdx_abort_work(intptr_t arg)
+void bdx_abort_work(intptr_t)
 {
-    auto *r = reinterpret_cast<bdx_abort_req_t *>(arg);
-    s_bdx.AbortAndReset(true, (r && r->mark_failed) ? r->reason : nullptr);
-    Platform::Delete(r);
+    s_bdx.AbortAndReset(true, nullptr);
 }
 
-void schedule_bdx_abort(bool mark_failed, const char *reason)
+void schedule_bdx_abort()
 {
-    auto *r = Platform::New<bdx_abort_req_t>();
-    if (!r) {
-        return;
-    }
-    r->mark_failed = mark_failed;
-    r->reason[0]   = '\0';
-    if (reason) {
-        strlcpy(r->reason, reason, sizeof(r->reason));
-    }
-    if (DeviceLayer::PlatformMgr().ScheduleWork(bdx_abort_work, reinterpret_cast<intptr_t>(r)) != CHIP_NO_ERROR) {
-        Platform::Delete(r);
-    }
+    (void)DeviceLayer::PlatformMgr().ScheduleWork(bdx_abort_work, 0);
 }
 
 /* ----------------------------------------------------- ota_stream hooks */
@@ -1534,19 +1528,19 @@ void thread_stream_accepted(void *ctx)
 {
     const auto *req = static_cast<const start_req_t *>(ctx);
     portENTER_CRITICAL(&s_mux);
-    s_expect       = req->expect;
-    s_has_target   = req->node_id != 0;
-    s_target_node  = req->node_id;
-    s_probe_err[0] = '\0';
-    s_wait_stalls  = 0;
-    s_xfer.phase   = XFER_NONE;
+    s_expect = req->expect;
+    if (req->hdr) {
+        s_hdr = *req->hdr;
+    }
+    s_target_node = req->node_id;
+    s_wait_stalls = 0;
+    s_xfer.phase  = XFER_NONE;
     portEXIT_CRITICAL(&s_mux);
 }
 
 const char *thread_stream_parse_header(const uint8_t *buf, size_t have, uint32_t remote_total,
-                                       uint32_t *base_offset_out, uint32_t *total_out, void *ctx)
+                                       uint32_t *base_offset_out, uint32_t *total_out)
 {
-    (void)ctx;
     zbc_mota_expect_t exp;
     portENTER_CRITICAL(&s_mux);
     exp = s_expect;
@@ -1570,15 +1564,13 @@ const char *thread_stream_parse_header(const uint8_t *buf, size_t have, uint32_t
     return nullptr;
 }
 
-void thread_stream_url_ready(void *ctx, uint32_t pieces_buffered)
+void thread_stream_url_ready(uint32_t pieces_buffered)
 {
-    (void)ctx;
     zbc_mota_hdr_t hdr;
     uint64_t       target = 0;
     portENTER_CRITICAL(&s_mux);
-    hdr            = s_hdr;
-    target         = s_has_target ? s_target_node : 0;
-    s_probe_err[0] = '\0';
+    hdr    = s_hdr;
+    target = s_target_node;
     portEXIT_CRITICAL(&s_mux);
 
     ESP_LOGI(TAG, "Streaming Matter image: vid 0x%04x, pid 0x%04x, v%s (%" PRIu32 "), %" PRIu32 " B (%" PRIu32 " KB buffered)",
@@ -1588,36 +1580,21 @@ void thread_stream_url_ready(void *ctx, uint32_t pieces_buffered)
     }
 }
 
-void thread_stream_data_ready()
-{
-    schedule_bdx_data_ready();
-}
-
-void thread_stream_probe_failed(const char *why)
-{
-    portENTER_CRITICAL(&s_mux);
-    strlcpy(s_probe_err, why ? why : "download failed", sizeof(s_probe_err));
-    portEXIT_CRITICAL(&s_mux);
-}
-
 void thread_stream_evicted()
 {
     portENTER_CRITICAL(&s_mux);
-    s_has_target   = false;
-    s_target_node  = 0;
-    s_xfer.phase   = XFER_NONE;
-    s_probe_err[0] = '\0';
+    s_target_node = 0;
+    s_xfer.phase  = XFER_NONE;
     portEXIT_CRITICAL(&s_mux);
-    schedule_bdx_abort(false, nullptr);
+    schedule_bdx_abort();
 }
 
 const ota_stream_ops_t s_stream_ops = {
-    .on_accepted     = thread_stream_accepted,
-    .parse_header    = thread_stream_parse_header,
-    .on_url_ready    = thread_stream_url_ready,
-    .on_data_ready   = thread_stream_data_ready,
-    .on_probe_failed = thread_stream_probe_failed,
-    .on_evicted      = thread_stream_evicted,
+    .on_accepted   = thread_stream_accepted,
+    .parse_header  = thread_stream_parse_header,
+    .on_url_ready  = thread_stream_url_ready,
+    .on_data_ready = schedule_bdx_data_ready,
+    .on_evicted    = thread_stream_evicted,
 };
 
 /* ------------------------------------------- CSA MainNet DCL JSON client */
@@ -1666,202 +1643,152 @@ int dcl_http_get_json(const char *url, char *buf, size_t cap, int *status_out)
             buf[total] = '\0';
         }
     }
-    esp_http_client_close(client);
     esp_http_client_cleanup(client);
     return total;
 }
 
-bool json_u32_field(const cJSON *obj, const char *key, uint32_t *out)
+/* A number, or one in a string, as the DCL writes some. */
+bool json_u32(const cJSON *j, uint32_t *out)
 {
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (!j) {
-        return false;
-    }
     if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 4294967295.0) {
         *out = (uint32_t)j->valuedouble;
         return true;
     }
-    if (cJSON_IsString(j) && j->valuestring) {
-        return zbc_mota_parse_u32_str(j->valuestring, out);
-    }
-    return false;
+    return cJSON_IsString(j) && zbc_mota_parse_u32_str(j->valuestring, out);
 }
 
+bool json_u32_field(const cJSON *obj, const char *key, uint32_t *out)
+{
+    return json_u32(cJSON_GetObjectItemCaseSensitive(obj, key), out);
+}
+
+void json_str_field(const cJSON *obj, const char *key, char *out, size_t cap)
+{
+    const cJSON *j = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsString(j)) {
+        strlcpy(out, j->valuestring, cap);
+    }
+}
+
+/* Ends the running check: `error`, or a newer version (whose memory is s_check's
+ * from here on), or neither when there is nothing newer. */
+void check_finish(const char *error, zbc_mota_dcl_ver_t *cand)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_check.state = error ? CHK_ERROR : CHK_DONE;
+    s_check.cand  = cand;
+    strlcpy(s_check.error, error ? error : "", sizeof(s_check.error));
+    s_check.at_us = esp_timer_get_time();
+    portEXIT_CRITICAL(&s_mux);
+    zbc_state_bump();
+}
+
+/* One version's details. False when they are not there or cannot be read. */
+bool dcl_parse_version(const char *buf, size_t len, zbc_mota_dcl_ver_t *cand)
+{
+    cJSON       *root = cJSON_ParseWithLength(buf, len);
+    const cJSON *mv   = cJSON_GetObjectItemCaseSensitive(root, "modelVersion");
+    const bool   ok   = cJSON_IsObject(mv);
+    if (ok) {
+        uint32_t u = 0;
+        if (json_u32_field(mv, "vid", &u)) cand->vendor_id = (uint16_t)u;
+        if (json_u32_field(mv, "pid", &u)) cand->product_id = (uint16_t)u;
+        (void)json_u32_field(mv, "softwareVersion", &cand->sw_version);
+        cand->valid              = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(mv, "softwareVersionValid"));
+        cand->has_min_applicable = json_u32_field(mv, "minApplicableSoftwareVersion", &cand->min_applicable);
+        cand->has_max_applicable = json_u32_field(mv, "maxApplicableSoftwareVersion", &cand->max_applicable);
+        (void)json_u32_field(mv, "otaFileSize", &cand->file_size);
+        json_str_field(mv, "softwareVersionString", cand->sw_version_str, sizeof(cand->sw_version_str));
+        json_str_field(mv, "otaUrl", cand->ota_url, sizeof(cand->ota_url));
+        json_str_field(mv, "releaseNotesUrl", cand->release_notes_url, sizeof(cand->release_notes_url));
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+/* On the fetch task. Nothing but check_finish touches s_check while it runs. */
 void dcl_check_job(void *ctx)
 {
     (void)ctx;
-    uint64_t node_id = 0;
-    uint16_t vid = 0, pid = 0;
-    uint32_t cur_ver = 0;
-
     portENTER_CRITICAL(&s_mux);
-    node_id = s_check.node_id;
-    vid     = s_check.vendor_id;
-    pid     = s_check.product_id;
-    cur_ver = s_check.current_ver;
+    const uint64_t node_id = s_check.node_id;
+    const uint16_t vid     = s_check.vendor_id;
+    const uint16_t pid     = s_check.product_id;
+    const uint32_t cur_ver = s_check.current_ver;
     portEXIT_CRITICAL(&s_mux);
 
-    char *buf = static_cast<char *>(malloc(kDclMaxJsonBytes));
-    if (!buf) {
-        portENTER_CRITICAL(&s_mux);
-        s_check.state = CHK_ERROR;
-        strlcpy(s_check.error, "out of memory querying DCL", sizeof(s_check.error));
-        s_check.at_us = esp_timer_get_time();
-        portEXIT_CRITICAL(&s_mux);
-        zbc_state_bump();
+    char *buf  = static_cast<char *>(malloc(kDclMaxJsonBytes));
+    auto *cand = static_cast<zbc_mota_dcl_ver_t *>(malloc(sizeof(zbc_mota_dcl_ver_t)));
+    if (!buf || !cand) {
+        free(buf);
+        free(cand);
+        check_finish("out of memory querying DCL", nullptr);
         return;
     }
 
     char url[160];
     snprintf(url, sizeof(url), "%s/%u/%u", kDclVersionsUrl, (unsigned)vid, (unsigned)pid);
-    int status = 0;
-    int len    = dcl_http_get_json(url, buf, kDclMaxJsonBytes, &status);
-
-    if (status == 404) {
-        free(buf);
-        portENTER_CRITICAL(&s_mux);
-        s_check.state     = CHK_DONE;
-        s_check.available = false;
-        s_check.error[0]  = '\0';
-        s_check.at_us     = esp_timer_get_time();
-        portEXIT_CRITICAL(&s_mux);
-        ESP_LOGI(TAG, "DCL has no firmware entries for vid 0x%04x pid 0x%04x", vid, pid);
-        zbc_state_bump();
-        return;
-    }
-    if (len <= 0 || status != 200) {
-        free(buf);
-        portENTER_CRITICAL(&s_mux);
-        s_check.state = CHK_ERROR;
-        if (status > 0) {
-            snprintf(s_check.error, sizeof(s_check.error), "CSA DCL answered HTTP %d", status);
-        } else {
-            strlcpy(s_check.error, "could not reach CSA DCL", sizeof(s_check.error));
-        }
-        s_check.at_us = esp_timer_get_time();
-        portEXIT_CRITICAL(&s_mux);
-        zbc_state_bump();
-        return;
-    }
-
-    uint32_t versions[32];
-    size_t   ver_count = 0;
-    cJSON   *root      = cJSON_ParseWithLength(buf, (size_t)len);
+    int    status = 0;
+    int    len    = dcl_http_get_json(url, buf, kDclMaxJsonBytes, &status);
+    cJSON *root   = len > 0 && status == 200 ? cJSON_ParseWithLength(buf, (size_t)len) : nullptr;
     if (!root) {
         free(buf);
-        portENTER_CRITICAL(&s_mux);
-        s_check.state = CHK_ERROR;
-        strlcpy(s_check.error, "could not parse CSA DCL version list", sizeof(s_check.error));
-        s_check.at_us = esp_timer_get_time();
-        portEXIT_CRITICAL(&s_mux);
-        zbc_state_bump();
+        free(cand);
+        if (status == 404) {
+            ESP_LOGI(TAG, "DCL has no firmware entries for vid 0x%04x pid 0x%04x", vid, pid);
+            check_finish(nullptr, nullptr);
+        } else if (len > 0 && status == 200) {
+            check_finish("could not parse CSA DCL version list", nullptr);
+        } else if (status > 0) {
+            snprintf(url, sizeof(url), "CSA DCL answered HTTP %d", status);
+            check_finish(url, nullptr);
+        } else {
+            check_finish("could not reach CSA DCL", nullptr);
+        }
         return;
     }
-    const cJSON *mvers = cJSON_GetObjectItemCaseSensitive(root, "modelVersions");
-    const cJSON *arr   = cJSON_GetObjectItemCaseSensitive(mvers, "softwareVersions");
-    if (cJSON_IsArray(arr)) {
-        const int n = cJSON_GetArraySize(arr);
-        for (int i = 0; i < n && ver_count < sizeof(versions) / sizeof(versions[0]); i++) {
-            const cJSON *item = cJSON_GetArrayItem(arr, i);
-            uint32_t v = 0;
-            if (cJSON_IsNumber(item) && item->valuedouble >= 0.0 && item->valuedouble <= 4294967295.0) {
-                v = (uint32_t)item->valuedouble;
-                versions[ver_count++] = v;
-            } else if (cJSON_IsString(item) && zbc_mota_parse_u32_str(item->valuestring, &v)) {
-                versions[ver_count++] = v;
-            }
+
+    uint32_t     versions[32];
+    size_t       ver_count = 0;
+    const cJSON *mvers     = cJSON_GetObjectItemCaseSensitive(root, "modelVersions");
+    const cJSON *item;
+    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(mvers, "softwareVersions")) {
+        if (ver_count < sizeof(versions) / sizeof(versions[0]) && json_u32(item, &versions[ver_count])) {
+            ver_count++;
         }
     }
     cJSON_Delete(root);
 
-    const size_t newer = zbc_mota_dcl_sort_candidates(versions, ver_count, cur_ver);
-    bool               found = false;
-    zbc_mota_dcl_ver_t best  = {};
-    bool               io_err = false;
-
+    const size_t newer  = zbc_mota_dcl_sort_candidates(versions, ver_count, cur_ver);
+    bool         found  = false;
+    bool         io_err = false;
     for (size_t i = 0; i < newer && i < kDclMaxProbeVers && !found; i++) {
         snprintf(url, sizeof(url), "%s/%u/%u/%" PRIu32,
                  kDclVersionsUrl, (unsigned)vid, (unsigned)pid, versions[i]);
         status = 0;
         len    = dcl_http_get_json(url, buf, kDclMaxJsonBytes, &status);
         if (len <= 0 || status != 200) {
-            if (status != 404) {
-                io_err = true;
-            }
+            io_err |= status != 404;
             continue;
         }
-        cJSON *vroot = cJSON_ParseWithLength(buf, (size_t)len);
-        if (!vroot) {
-            continue;
-        }
-        const cJSON *mv = cJSON_GetObjectItemCaseSensitive(vroot, "modelVersion");
-        if (cJSON_IsObject(mv)) {
-            zbc_mota_dcl_ver_t cand = {};
-            uint32_t u = 0;
-            cand.vendor_id  = json_u32_field(mv, "vid", &u) ? (uint16_t)u : vid;
-            cand.product_id = json_u32_field(mv, "pid", &u) ? (uint16_t)u : pid;
-            cand.sw_version = json_u32_field(mv, "softwareVersion", &u) ? u : versions[i];
-            const cJSON *sv_valid = cJSON_GetObjectItemCaseSensitive(mv, "softwareVersionValid");
-            cand.valid = cJSON_IsBool(sv_valid) && cJSON_IsTrue(sv_valid);
-            if (json_u32_field(mv, "minApplicableSoftwareVersion", &u)) {
-                cand.has_min_applicable = true;
-                cand.min_applicable     = u;
-            }
-            if (json_u32_field(mv, "maxApplicableSoftwareVersion", &u)) {
-                cand.has_max_applicable = true;
-                cand.max_applicable     = u;
-            }
-            (void)json_u32_field(mv, "otaFileSize", &cand.file_size);
-            const cJSON *s;
-            s = cJSON_GetObjectItemCaseSensitive(mv, "softwareVersionString");
-            if (cJSON_IsString(s) && s->valuestring) {
-                strlcpy(cand.sw_version_str, s->valuestring, sizeof(cand.sw_version_str));
-            }
-            s = cJSON_GetObjectItemCaseSensitive(mv, "otaUrl");
-            if (cJSON_IsString(s) && s->valuestring) {
-                strlcpy(cand.ota_url, s->valuestring, sizeof(cand.ota_url));
-            }
-            s = cJSON_GetObjectItemCaseSensitive(mv, "releaseNotesUrl");
-            if (cJSON_IsString(s) && s->valuestring) {
-                strlcpy(cand.release_notes_url, s->valuestring, sizeof(cand.release_notes_url));
-            }
-            if (zbc_mota_dcl_applies(&cand, vid, pid, cur_ver)) {
-                best  = cand;
-                found = true;
-            }
-        }
-        cJSON_Delete(vroot);
+        memset(cand, 0, sizeof(*cand));
+        cand->vendor_id  = vid;
+        cand->product_id = pid;
+        cand->sw_version = versions[i];
+        found = dcl_parse_version(buf, (size_t)len, cand) && zbc_mota_dcl_applies(cand, vid, pid, cur_ver);
     }
     free(buf);
 
-    portENTER_CRITICAL(&s_mux);
-    if (s_check.node_id == node_id) {
-        if (found) {
-            s_check.state     = CHK_DONE;
-            s_check.available = true;
-            s_check.cand      = best;
-            s_check.error[0]  = '\0';
-        } else if (io_err) {
-            s_check.state     = CHK_ERROR;
-            s_check.available = false;
-            strlcpy(s_check.error, "could not fetch firmware details from CSA DCL", sizeof(s_check.error));
-        } else {
-            s_check.state     = CHK_DONE;
-            s_check.available = false;
-            s_check.error[0]  = '\0';
-        }
-        s_check.at_us = esp_timer_get_time();
-    }
-    portEXIT_CRITICAL(&s_mux);
-
     if (found) {
         ESP_LOGI(TAG, "DCL update for 0x%016" PRIx64 ": v%s (%" PRIu32 "), %" PRIu32 " B",
-                 node_id, best.sw_version_str, best.sw_version, best.file_size);
-    } else {
-        ESP_LOGI(TAG, "DCL check for 0x%016" PRIx64 " (vid 0x%04x pid 0x%04x cur %" PRIu32 "): %s",
-                 node_id, vid, pid, cur_ver, io_err ? "error" : "up to date");
+                 node_id, cand->sw_version_str, cand->sw_version, cand->file_size);
+        check_finish(nullptr, cand);
+        return;
     }
-    zbc_state_bump();
+    free(cand);
+    ESP_LOGI(TAG, "DCL check for 0x%016" PRIx64 " (vid 0x%04x pid 0x%04x cur %" PRIu32 "): %s",
+             node_id, vid, pid, cur_ver, io_err ? "error" : "up to date");
+    check_finish(io_err ? "could not fetch firmware details from CSA DCL" : nullptr, nullptr);
 }
 
 const char *state_name(const ota_stream_stats_t *st, const xfer_t *xfer, int64_t now)
@@ -1955,12 +1882,7 @@ void thread_ota_on_node_awake(NodeId node, const SessionHandle *session, bool su
         return;
     }
     if (session && (*session)->IsActiveSession()) {
-        if (wake_flags & TOTA_WAKE_ASK) {
-            run_ep0_read_on_session(node, *session);
-        }
-        if (wake_flags & TOTA_WAKE_NOTIFY) {
-            write_default_provider_then_announce(node, *session);
-        }
+        run_node_ops(node, wake_flags, *session);
     } else {
         dispatch_node_op_chip(node, wake_flags);
     }
@@ -1976,8 +1898,7 @@ void thread_ota_note_node_removed(NodeId node)
         }
     }
     tota_wake_clear(s_wake, TOTA_WAKE_ROWS, node, TOTA_WAKE_ASK | TOTA_WAKE_NOTIFY);
-    if (s_has_target && s_target_node == node) {
-        s_has_target  = false;
+    if (s_target_node == node) {
         s_target_node = 0;
     }
     if (s_xfer.node_id == node && s_xfer.phase == XFER_SENDING) {
@@ -2002,97 +1923,50 @@ void *thread_ota_provider_delegate(void)
     return static_cast<OTAProviderDelegate *>(&s_provider);
 }
 
-const char *thread_ota_start_url(uint64_t node_id, const char *url, const zbc_mota_expect_t *expect)
+esp_err_t thread_ota_start_url(uint64_t node_id, const char *url, const zbc_mota_expect_t *expect,
+                               const char **why)
 {
-    uint16_t    vid = 0, pid = 0;
-    const char *why = validate_thread_node(node_id, &vid, &pid);
-    if (why) {
-        return why;
+    uint16_t  vid = 0, pid = 0;
+    esp_err_t err = validate_thread_node(node_id, why, &vid, &pid);
+    if (err != ESP_OK) {
+        return err;
     }
-
     start_req_t req = {};
     req.node_id     = node_id;
     if (expect) {
         req.expect = *expect;
     }
-    /* Always enforce the target Thread device's VID/PID (and current version when known). */
-    if (vid != 0) {
-        req.expect.has_vendor = true;
-        req.expect.vendor_id  = vid;
-    }
-    if (pid != 0) {
-        req.expect.has_product = true;
-        req.expect.product_id  = pid;
-    }
-    portENTER_CRITICAL(&s_mux);
-    const node_info_t *info = info_slot_locked(node_id, false);
-    if (info && info->sw_known && !req.expect.has_current_version) {
-        req.expect.has_current_version = true;
-        req.expect.current_version     = info->sw_version;
-    }
-    portEXIT_CRITICAL(&s_mux);
-
-    return ota_stream_start_url(OTA_OWNER_THREAD, &s_stream_ops, url, ZBC_MOTA_HDR_MAX, &req);
+    expect_node(&req.expect, node_id, vid, pid);
+    return ota_stream_start_url(OTA_OWNER_THREAD, &s_stream_ops, url, ZBC_MOTA_HDR_MAX, &req, why);
 }
 
-const char *thread_ota_start_push(uint64_t node_id, const uint8_t *hdr_bytes, size_t hdr_len,
-                                  zbc_mota_hdr_t *hdr_out)
+esp_err_t thread_ota_start_push(uint64_t node_id, const uint8_t *hdr_bytes, size_t hdr_len, const char **why)
 {
-    uint16_t    vid = 0, pid = 0;
-    const char *why = validate_thread_node(node_id, &vid, &pid);
-    if (why) {
-        return why;
+    uint16_t  vid = 0, pid = 0;
+    esp_err_t err = validate_thread_node(node_id, why, &vid, &pid);
+    if (err != ESP_OK) {
+        return err;
     }
 
     zbc_mota_hdr_t hdr = {};
-    why = zbc_mota_header_parse(hdr_bytes, hdr_len, 0, &hdr);
-    if (why) {
-        return why;
+    start_req_t    req = {};
+    req.node_id        = node_id;
+    req.hdr            = &hdr;
+    expect_node(&req.expect, node_id, vid, pid);
+    *why = zbc_mota_header_parse(hdr_bytes, hdr_len, 0, &hdr);
+    if (!*why) {
+        *why = zbc_mota_check_expected(&hdr, &req.expect);
+    }
+    if (*why) {
+        return ESP_ERR_INVALID_ARG;
     }
 
-    zbc_mota_expect_t exp = {};
-    if (vid != 0) {
-        exp.has_vendor = true;
-        exp.vendor_id  = vid;
+    err = ota_stream_start_push(OTA_OWNER_THREAD, &s_stream_ops, hdr.total_size, &req, why);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Local Matter image stream for 0x%016" PRIx64 ": vid 0x%04x, pid 0x%04x, v%s (%" PRIu32 "), %" PRIu32 " B",
+                 node_id, hdr.vendor_id, hdr.product_id, hdr.sw_version_str, hdr.sw_version, hdr.total_size);
     }
-    if (pid != 0) {
-        exp.has_product = true;
-        exp.product_id  = pid;
-    }
-    portENTER_CRITICAL(&s_mux);
-    const node_info_t *info = info_slot_locked(node_id, false);
-    if (info && info->sw_known) {
-        exp.has_current_version = true;
-        exp.current_version     = info->sw_version;
-    }
-    portEXIT_CRITICAL(&s_mux);
-
-    why = zbc_mota_check_expected(&hdr, &exp);
-    if (why) {
-        return why;
-    }
-
-    const char *no = ota_stream_start_push(OTA_OWNER_THREAD, &s_stream_ops, hdr.total_size);
-    if (no) {
-        return no;
-    }
-
-    portENTER_CRITICAL(&s_mux);
-    s_hdr          = hdr;
-    s_has_target   = true;
-    s_target_node  = node_id;
-    s_probe_err[0] = '\0';
-    s_wait_stalls  = 0;
-    s_xfer.phase   = XFER_NONE;
-    portEXIT_CRITICAL(&s_mux);
-
-    if (hdr_out) {
-        *hdr_out = hdr;
-    }
-    ESP_LOGI(TAG, "Local Matter image stream for 0x%016" PRIx64 ": vid 0x%04x, pid 0x%04x, v%s (%" PRIu32 "), %" PRIu32 " B",
-             node_id, hdr.vendor_id, hdr.product_id, hdr.sw_version_str, hdr.sw_version, hdr.total_size);
-    zbc_state_bump();
-    return nullptr;
+    return err;
 }
 
 esp_err_t thread_ota_handle_chunk(httpd_req_t *req, uint32_t offset)
@@ -2103,33 +1977,30 @@ esp_err_t thread_ota_handle_chunk(httpd_req_t *req, uint32_t offset)
 void thread_ota_forget(void)
 {
     portENTER_CRITICAL(&s_mux);
-    s_has_target   = false;
-    s_target_node  = 0;
-    s_xfer.phase   = XFER_NONE;
-    s_probe_err[0] = '\0';
+    s_target_node = 0;
+    s_xfer.phase  = XFER_NONE;
     memset(s_wake, 0, sizeof(s_wake));
     portEXIT_CRITICAL(&s_mux);
 
-    schedule_bdx_abort(false, nullptr);
+    schedule_bdx_abort();
     ota_stream_clear(OTA_OWNER_THREAD);
     ESP_LOGI(TAG, "Thread device firmware stream cleared");
     zbc_state_bump();
 }
 
-const char *thread_ota_set_target(uint64_t node_id)
+esp_err_t thread_ota_set_target(uint64_t node_id, const char **why)
 {
     if (node_id != 0) {
-        const char *why = validate_thread_node(node_id, nullptr, nullptr);
-        if (why) {
-            return why;
+        esp_err_t err = validate_thread_node(node_id, why);
+        if (err == ESP_OK) {
+            err = require_image(why);
         }
-        if (!ota_stream_has_image(OTA_OWNER_THREAD)) {
-            return "no Thread firmware image is ready";
+        if (err != ESP_OK) {
+            return err;
         }
     }
     bool stopped = false;
     portENTER_CRITICAL(&s_mux);
-    s_has_target  = node_id != 0;
     s_target_node = node_id;
     if (s_xfer.phase == XFER_SENDING && (node_id == 0 || s_xfer.node_id != node_id)) {
         stopped      = true;
@@ -2137,24 +2008,23 @@ const char *thread_ota_set_target(uint64_t node_id)
     }
     portEXIT_CRITICAL(&s_mux);
     if (stopped) {
-        schedule_bdx_abort(false, nullptr);
+        schedule_bdx_abort();
         ota_stream_xfer_abort(OTA_OWNER_THREAD);
     }
     zbc_state_bump();
-    return nullptr;
+    return ESP_OK;
 }
 
-const char *thread_ota_notify(uint64_t node_id)
+esp_err_t thread_ota_notify(uint64_t node_id, const char **why)
 {
-    const char *why = validate_thread_node(node_id, nullptr, nullptr);
-    if (why) {
-        return why;
+    esp_err_t err = validate_thread_node(node_id, why);
+    if (err == ESP_OK) {
+        err = require_image(why);
     }
-    if (!ota_stream_has_image(OTA_OWNER_THREAD)) {
-        return "no Thread firmware image is ready";
+    if (err != ESP_OK) {
+        return err;
     }
     portENTER_CRITICAL(&s_mux);
-    s_has_target  = true;
     s_target_node = node_id;
     if (s_xfer.phase != XFER_SENDING || s_xfer.node_id != node_id) {
         s_xfer.phase = XFER_NONE;
@@ -2162,67 +2032,62 @@ const char *thread_ota_notify(uint64_t node_id)
     portEXIT_CRITICAL(&s_mux);
     schedule_notify(node_id);
     zbc_state_bump();
-    return nullptr;
+    return ESP_OK;
 }
 
-const char *thread_ota_ask(uint64_t node_id)
+esp_err_t thread_ota_ask(uint64_t node_id, const char **why)
 {
-    const char *why = validate_thread_node(node_id, nullptr, nullptr);
-    if (why) {
-        return why;
+    const esp_err_t err = validate_thread_node(node_id, why);
+    if (err == ESP_OK) {
+        schedule_ask(node_id);
     }
-    schedule_ask(node_id);
-    return nullptr;
+    return err;
 }
 
-const char *thread_ota_check(uint64_t node_id)
+esp_err_t thread_ota_check(uint64_t node_id, const char **why)
 {
-    uint16_t    vid = 0, pid = 0;
-    const char *why = validate_thread_node(node_id, &vid, &pid);
-    if (why) {
-        return why;
+    uint16_t  vid = 0, pid = 0;
+    esp_err_t err = validate_thread_node(node_id, why, &vid, &pid);
+    if (err != ESP_OK) {
+        return err;
     }
     if (vid == 0 || pid == 0) {
-        return "device vendor or product id is unknown";
+        return refuse(ESP_ERR_INVALID_ARG, "device vendor or product id is unknown", why);
     }
 
-    bool     sw_known = false;
-    uint32_t cur_ver  = 0;
+    zbc_mota_dcl_ver_t *old = nullptr;
+    const char         *no  = nullptr;
     portENTER_CRITICAL(&s_mux);
     const node_info_t *info = info_slot_locked(node_id, false);
-    if (info && info->sw_known) {
-        sw_known = true;
-        cur_ver  = info->sw_version;
+    if (!info || !info->sw_known) {
+        no = "device software version is not known yet; read it first";
+    } else if (s_check.state == CHK_RUNNING) {
+        no = "an update check is running right now";
+    } else {
+        old = s_check.cand;
+        memset(&s_check, 0, sizeof(s_check));
+        s_check.state       = CHK_RUNNING;
+        s_check.node_id     = node_id;
+        s_check.vendor_id   = vid;
+        s_check.product_id  = pid;
+        s_check.current_ver = info->sw_version;
+        s_check.at_us       = esp_timer_get_time();
     }
     portEXIT_CRITICAL(&s_mux);
-
-    if (!sw_known) {
-        return "device software version is not known yet; read it first";
-    }
-
-    portENTER_CRITICAL(&s_mux);
-    if (s_check.state == CHK_RUNNING) {
-        portEXIT_CRITICAL(&s_mux);
-        return "an update check is running right now";
-    }
-    memset(&s_check, 0, sizeof(s_check));
-    s_check.state       = CHK_RUNNING;
-    s_check.node_id     = node_id;
-    s_check.vendor_id   = vid;
-    s_check.product_id  = pid;
-    s_check.current_ver = cur_ver;
-    s_check.at_us       = esp_timer_get_time();
-    portEXIT_CRITICAL(&s_mux);
-
-    const char *no = ota_stream_run_oneshot(OTA_OWNER_THREAD, dcl_check_job, nullptr);
+    free(old);
     if (no) {
+        return refuse(ESP_ERR_INVALID_STATE, no, why);
+    }
+
+    err = ota_stream_run_oneshot(OTA_OWNER_THREAD, dcl_check_job, nullptr, why);
+    if (err != ESP_OK) {
         portENTER_CRITICAL(&s_mux);
         s_check.state = CHK_IDLE;
         portEXIT_CRITICAL(&s_mux);
-        return no;
+        return err;
     }
     zbc_state_bump();
-    return nullptr;
+    return ESP_OK;
 }
 
 cJSON *thread_ota_status_json(void)
@@ -2231,7 +2096,6 @@ cJSON *thread_ota_status_json(void)
 
     portENTER_CRITICAL(&s_mux);
     const zbc_mota_hdr_t hdr        = s_hdr;
-    const bool           has_target = s_has_target;
     const uint64_t       target     = s_target_node;
     const xfer_t         xfer       = s_xfer;
     const last_query_t   last       = s_last;
@@ -2239,8 +2103,10 @@ cJSON *thread_ota_status_json(void)
     const uint32_t       refused    = s_refused;
     const uint32_t       stalls     = s_wait_stalls;
     const check_t        chk        = s_check;
-    char                 probe_err[sizeof(s_probe_err)];
-    memcpy(probe_err, s_probe_err, sizeof(probe_err));
+    zbc_mota_dcl_ver_t   cand;
+    if (chk.cand) {
+        cand = *chk.cand;
+    }
     bool     dev_ver_known = false;
     uint32_t dev_ver       = 0;
     char     dev_ver_str[ZBC_MOTA_VER_STR_MAX + 1] = {};
@@ -2258,20 +2124,9 @@ cJSON *thread_ota_status_json(void)
     const uint32_t     cursor = xfer.phase == XFER_SENDING ? xfer.offset : 0;
     ota_stream_get_stats(OTA_OWNER_THREAD, cursor, &st);
 
-    const char *state = state_name(&st, &xfer, now);
-    const char *err   = st.error[0] ? st.error : (probe_err[0] ? probe_err : xfer.fail_reason);
-
     cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "state", state);
-    cJSON_AddNumberToObject(o, "ring", st.ring_bytes);
-    cJSON_AddNumberToObject(o, "buffered", st.buffered);
-    if (st.src == OTA_SRC_URL) {
-        cJSON_AddStringToObject(o, "source", "url");
-    } else if (st.src == OTA_SRC_PUSH) {
-        cJSON_AddStringToObject(o, "source", "push");
-    } else {
-        cJSON_AddNullToObject(o, "source");
-    }
+    cJSON_AddStringToObject(o, "state", state_name(&st, &xfer, now));
+    ota_stream_add_json(o, &st, xfer.fail_reason);
 
     if (st.have) {
         cJSON *img = cJSON_AddObjectToObject(o, "image");
@@ -2289,29 +2144,14 @@ cJSON *thread_ota_status_json(void)
         cJSON_AddNullToObject(o, "image");
     }
 
-    if (err && err[0]) {
-        cJSON_AddStringToObject(o, "error", err);
-    } else {
-        cJSON_AddNullToObject(o, "error");
-    }
-
     char nid[17];
-    if (has_target && target != 0) {
+    if (target != 0) {
         fmt_node_id(target, nid);
         cJSON_AddStringToObject(o, "target", nid);
     } else {
         cJSON_AddNullToObject(o, "target");
     }
 
-    if (st.need) {
-        cJSON_AddNumberToObject(o, "need_offset", st.need_offset);
-        cJSON_AddNumberToObject(o, "need_len", st.need_len);
-    } else {
-        cJSON_AddNullToObject(o, "need_offset");
-        cJSON_AddNullToObject(o, "need_len");
-    }
-    cJSON_AddNumberToObject(o, "fetches", st.fetches);
-    cJSON_AddNumberToObject(o, "fetch_errors", st.fetch_errors);
     cJSON_AddNumberToObject(o, "wait_stalls", stalls);
 
     if (xfer.phase != XFER_NONE) {
@@ -2350,22 +2190,22 @@ cJSON *thread_ota_status_json(void)
         cJSON_AddStringToObject(c, "state", CHK_NAMES[chk.state]);
         fmt_node_id(chk.node_id, nid);
         cJSON_AddStringToObject(c, "node_id", nid);
-        cJSON_AddBoolToObject(c, "available", chk.available);
+        cJSON_AddBoolToObject(c, "available", chk.cand != nullptr);
         if (chk.error[0]) {
             cJSON_AddStringToObject(c, "error", chk.error);
         } else {
             cJSON_AddNullToObject(c, "error");
         }
-        if (chk.state == CHK_DONE && chk.available) {
+        if (chk.cand) {
             cJSON *cd = cJSON_AddObjectToObject(c, "candidate");
-            cJSON_AddNumberToObject(cd, "vendor_id", chk.cand.vendor_id);
-            cJSON_AddNumberToObject(cd, "product_id", chk.cand.product_id);
-            cJSON_AddNumberToObject(cd, "software_version", chk.cand.sw_version);
-            cJSON_AddStringToObject(cd, "software_version_string", chk.cand.sw_version_str);
-            cJSON_AddNumberToObject(cd, "file_size", chk.cand.file_size);
-            cJSON_AddStringToObject(cd, "ota_url", chk.cand.ota_url);
-            if (chk.cand.release_notes_url[0]) {
-                cJSON_AddStringToObject(cd, "release_notes_url", chk.cand.release_notes_url);
+            cJSON_AddNumberToObject(cd, "vendor_id", cand.vendor_id);
+            cJSON_AddNumberToObject(cd, "product_id", cand.product_id);
+            cJSON_AddNumberToObject(cd, "software_version", cand.sw_version);
+            cJSON_AddStringToObject(cd, "software_version_string", cand.sw_version_str);
+            cJSON_AddNumberToObject(cd, "file_size", cand.file_size);
+            cJSON_AddStringToObject(cd, "ota_url", cand.ota_url);
+            if (cand.release_notes_url[0]) {
+                cJSON_AddStringToObject(cd, "release_notes_url", cand.release_notes_url);
             } else {
                 cJSON_AddNullToObject(cd, "release_notes_url");
             }
@@ -2473,17 +2313,8 @@ void thread_ota_note_node_removed(chip::NodeId) {}
 
 extern "C" {
 void *thread_ota_provider_delegate(void) { return nullptr; }
-const char *thread_ota_start_url(uint64_t, const char *, const zbc_mota_expect_t *) { return "Thread is not enabled"; }
-const char *thread_ota_start_push(uint64_t, const uint8_t *, size_t, zbc_mota_hdr_t *) { return "Thread is not enabled"; }
-esp_err_t thread_ota_handle_chunk(httpd_req_t *req, uint32_t) { return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Thread is not enabled"); }
-void thread_ota_forget(void) {}
-const char *thread_ota_set_target(uint64_t) { return "Thread is not enabled"; }
-const char *thread_ota_notify(uint64_t) { return "Thread is not enabled"; }
-const char *thread_ota_ask(uint64_t) { return "Thread is not enabled"; }
-const char *thread_ota_check(uint64_t) { return "Thread is not enabled"; }
 cJSON *thread_ota_status_json(void) { return cJSON_CreateNull(); }
 void thread_ota_add_device_json(cJSON *device, uint64_t) { cJSON_AddNullToObject(device, "ota"); }
 } // extern "C"
 
 #endif /* CONFIG_ZBC_THREAD */
-#endif /* !ZBC_HOST_TEST */

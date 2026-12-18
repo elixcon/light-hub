@@ -54,13 +54,6 @@ zb_remote_ev_t matter_switch_decode(matter_switch_node_t *st, uint16_t ep, uint3
         bool *active = scroll_slot(st, ep, true);
         switch (event_id) {
         case MATTER_SW_EV_INITIAL_PRESS:
-            if (active) {
-                if (quiet_out) {
-                    *quiet_out = *active;
-                }
-                *active = true;
-            }
-            return ZB_REMOTE_HOLD_TICK;
         case MATTER_SW_EV_MULTI_PRESS_ONGOING:
             if (active) {
                 if (quiet_out) {

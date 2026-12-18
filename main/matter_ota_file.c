@@ -254,7 +254,6 @@ const char *zbc_mota_header_parse(const uint8_t *buf, size_t have, uint32_t remo
                 return "invalid ImageDigest in Matter OTA header";
             }
             out->digest_len = (uint8_t)slen;
-            memcpy(out->digest, sptr, slen);
             break;
         default:
             return "invalid Matter OTA TLV header";

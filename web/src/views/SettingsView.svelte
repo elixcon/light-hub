@@ -5,7 +5,7 @@
 	import { Button } from "$lib/components/ui/button";
 	import { Input } from "$lib/components/ui/input";
 	import { Label } from "$lib/components/ui/label";
-	import { Progress } from "$lib/components/ui/progress";
+	import TransferBar from "$lib/components/TransferBar.svelte";
 	import { Switch } from "$lib/components/ui/switch";
 	import Upload from "@lucide/svelte/icons/upload";
 	import Download from "@lucide/svelte/icons/download";
@@ -402,11 +402,7 @@
 				<p class="text-muted-foreground">No active firmware stream.{zo.error ? ` Last error: ${zo.error}.` : ""}</p>
 			{/if}
 			{#if targetProgress}
-				{#if targetProgress.fraction === null}
-					<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
-				{:else if !targetProgress.done}
-					<Progress value={targetProgress.fraction * 100} class="h-2" />
-				{/if}
+				{#if !targetProgress.done}<TransferBar fraction={targetProgress.fraction} />{/if}
 				<p class="text-muted-foreground text-xs">{nameOf(zo.transfer?.ieee ?? zo.target)}: {targetProgress.text}</p>
 			{/if}
 			{#if zo.last_query}
@@ -441,11 +437,7 @@
 			<p class="text-muted-foreground">No active Thread firmware stream.{to.error ? ` Last error: ${to.error}.` : ""}</p>
 		{/if}
 		{#if threadTargetProgress}
-			{#if threadTargetProgress.fraction === null}
-				<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
-			{:else if !threadTargetProgress.done}
-				<Progress value={threadTargetProgress.fraction * 100} class="h-2" />
-			{/if}
+			{#if !threadTargetProgress.done}<TransferBar fraction={threadTargetProgress.fraction} />{/if}
 			<p class="text-muted-foreground text-xs">{nameOfNode(to.transfer?.node_id ?? to.target)}: {threadTargetProgress.text}</p>
 		{/if}
 		{#if to.last_query}

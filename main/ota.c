@@ -747,15 +747,12 @@ static bool        s_updater_checked;
 static const char *s_updater_problem;
 static const uint8_t *s_own_table;
 static size_t         s_own_table_len;
-static bool           s_reclaim_checked;
-static uint32_t       s_reclaim_kb;
 
 void ota_set_own_table(const uint8_t *table, size_t len)
 {
     s_own_table       = table;
     s_own_table_len   = len;
     s_updater_checked = false;
-    s_reclaim_checked = false;
 }
 
 static uint32_t own_table_app_size(void)
@@ -778,14 +775,10 @@ static uint32_t own_table_app_size(void)
 
 uint32_t ota_layout_reclaim_kb(void)
 {
-    if (!s_reclaim_checked) {
-        const esp_partition_t *app =
-            esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-        const uint32_t own = own_table_app_size();
-        s_reclaim_kb       = (app && own > app->size) ? (own - app->size) / 1024u : 0;
-        s_reclaim_checked  = true;
-    }
-    return s_reclaim_kb;
+    const esp_partition_t *app =
+        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    const uint32_t own = own_table_app_size();
+    return (app && own > app->size) ? (own - app->size) / 1024u : 0;
 }
 
 /* Whether `needle` occurs in the first `limit` bytes of a partition. Read in
@@ -851,7 +844,7 @@ const char *ota_updater_version(void)
  * was built with, and one that finds any other at 0x8000 takes it for a foreign
  * firmware's: it starts nothing and takes no upload - a box that needs a cable.
  * So its embedded table must be the one on flash, or the one this coordinator
- * was built with (which it will write - see cv_is_older_table). An updater from
+ * was built with (which it will write - see cv_relayout_plan). An updater from
  * an older build on a box that already has the newer table is refused here. */
 const char *ota_updater_problem(void)
 {

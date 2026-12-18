@@ -15,6 +15,7 @@
 	import { app } from "$lib/state.svelte.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { namedNetworks } from "$lib/wifi.ts";
+	import { sleep } from "$lib/utils.ts";
 
 	type Check = { state: string; ssid: string; reason: number; ip: string | null };
 	type Outcome = { text: string; bad: boolean; anyway: boolean };
@@ -45,7 +46,6 @@
 		finally { saving = false; }
 	}
 
-	const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 	function describe(r: Check | null, name: string): Outcome {
 		const host = app.status?.wifi.hostname || "zigbee";

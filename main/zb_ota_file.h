@@ -82,7 +82,6 @@ typedef struct {
 
 /* Image Block Request (client to server, command 0x03). */
 typedef struct {
-    uint8_t  fc;
     uint16_t manuf_code;
     uint16_t image_type;
     uint32_t file_version;

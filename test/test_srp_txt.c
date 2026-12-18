@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ZBC_HOST_TEST 1
 #include "srp-txt.inc"
 
 static int s_checks = 0;

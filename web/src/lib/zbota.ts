@@ -52,6 +52,10 @@ export const OTA_HEADER_MIN = 56;
 export const versionText = (v: number | null | undefined) =>
   v == null ? "unknown" : `0x${(v >>> 0).toString(16).padStart(8, "0")}`;
 
+/* How long a remote is given to be woken. The coordinator holds the question
+ * for ten minutes, but somebody looking at a spinner is not. */
+export const WAKE_WAIT_MS = 90_000;
+
 /* Whether a device has asked for firmware since it was asked to, going by its
  * `queried_s_ago` - which the poll ages between answers, so a query made after
  * the ask is at most that many seconds old. Two seconds of slack for the whole
@@ -143,15 +147,6 @@ export function findOtaFile(buf: Uint8Array): OtaHeader {
 export function trimOta(buf: Uint8Array): { file: Uint8Array; header: OtaHeader } {
   const header = findOtaFile(buf);
   return { file: buf.subarray(header.offset, header.offset + header.totalSize), header };
-}
-
-/* A downloaded image against the entry it was picked from, so a changed or
- * mislabelled file is caught before it reaches a lamp. */
-export function checkAgainstEntry(h: OtaHeader, e: IndexEntry): string | null {
-  if (h.manufacturerCode !== e.manufacturerCode) return "the file is for another manufacturer than the index says";
-  if (h.imageType !== e.imageType) return "the file is for another image type than the index says";
-  if (h.fileVersion >>> 0 !== e.fileVersion >>> 0) return "the file is another version than the index says";
-  return null;
 }
 
 export const kb = (bytes: number) => `${Math.ceil(bytes / 1024)} KB`;

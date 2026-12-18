@@ -11,6 +11,7 @@
  * lose the bar. */
 import { toast } from "./toast.svelte.ts";
 import { refresh, setPaused } from "./state.svelte.ts";
+import { sleep } from "./utils.ts";
 
 export const ota = $state({
   busy: false,
@@ -19,7 +20,6 @@ export const ota = $state({
   shown: false,
 });
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function inUpdater(): Promise<boolean> {
   try {

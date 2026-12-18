@@ -2,7 +2,7 @@
 	/* A local Thread Matter device's firmware: what it runs, whether the CSA
 	 * MainNet DCL has something newer, and the update on its way. */
 	import { Button } from "$lib/components/ui/button";
-	import { Progress } from "$lib/components/ui/progress";
+	import TransferBar from "./TransferBar.svelte";
 	import { app } from "$lib/state.svelte.ts";
 	import { kb } from "$lib/zbota.ts";
 	import { hex4 } from "$lib/format.ts";
@@ -42,7 +42,7 @@
 </script>
 
 {#snippet wake()}
-	<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
+	<TransferBar fraction={null} />
 	<p class="text-xs">Press one of its buttons now to wake it — it does whatever that button is set up to do.</p>
 {/snippet}
 
@@ -74,11 +74,7 @@
 			<div><Button variant="outline" size="sm" disabled={checking} onclick={runCheck}>{checking ? "Asking…" : sleepy ? "Ask it" : "Check for updates"}</Button></div>
 		{:else}
 			{#if remote && !(local && threadota.busy)}
-				{#if remote.fraction === null}
-					<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
-				{:else if !remote.done}
-					<Progress value={remote.fraction * 100} class="h-2" />
-				{/if}
+				{#if !remote.done}<TransferBar fraction={remote.fraction} />{/if}
 				<p class="text-muted-foreground text-xs">{remote.text}</p>
 				{#if !remote.done}
 					<div class="flex flex-wrap gap-2">
@@ -91,11 +87,7 @@
 					</div>
 				{/if}
 			{:else if local}
-				{#if local.fraction === null}
-					<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
-				{:else if local.fraction > 0}
-					<Progress value={local.fraction * 100} class="h-2" />
-				{/if}
+				{#if local.fraction !== 0}<TransferBar fraction={local.fraction} />{/if}
 				<p class="text-muted-foreground text-xs">{local.message}</p>
 			{/if}
 

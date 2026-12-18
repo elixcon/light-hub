@@ -15,6 +15,7 @@
 #include "esp_timer.h"
 
 #include "heap_watch.h"
+#include "http_util.h"
 #include "state_rev.h"
 #include "zb_ota_file.h"
 
@@ -198,7 +199,6 @@ static esp_timer_handle_t s_idle_timer;
 
 static ota_owner_t             s_owner;
 static const ota_stream_ops_t *s_ops;
-static void                   *s_hdr_ctx;
 static size_t                  s_head_cap;
 
 static uint32_t    s_gen;
@@ -306,26 +306,18 @@ static bool plan_refill_locked(uint32_t cursor_offset, bool force, uint32_t *sta
     return true;
 }
 
-static bool update_push_need_locked(uint32_t cursor_offset, bool force)
+/* What the page is to push next. No zbc_state_bump: the page reads it from
+ * /api/state's status, which is sent even when nothing else has changed. */
+static void update_push_need_locked(uint32_t cursor_offset, bool force)
 {
-    const bool     was_need = s_need;
-    const uint32_t was_off  = s_need_offset;
-    uint32_t       s0 = 0, s1 = 0;
-    if (s_have && s_src == OTA_SRC_PUSH && zota_ring_plan(&s_ring, cursor_offset, force, &s0, &s1)) {
+    uint32_t s0 = 0, s1 = 0;
+    s_need = s_have && s_src == OTA_SRC_PUSH && zota_ring_plan(&s_ring, cursor_offset, force, &s0, &s1);
+    if (s_need) {
         const uint32_t off = s0 * ZOTA_PIECE_SIZE;
-        uint32_t       end = s1 * ZOTA_PIECE_SIZE;
-        if (end > s_total_size) {
-            end = s_total_size;
-        }
-        s_need        = true;
+        const uint32_t end = s1 * ZOTA_PIECE_SIZE;
         s_need_offset = off;
-        s_need_len    = end - off;
-    } else {
-        s_need        = false;
-        s_need_offset = 0;
-        s_need_len    = 0;
+        s_need_len    = (end < s_total_size ? end : s_total_size) - off;
     }
-    return s_need != was_need || (s_need && s_need_offset != was_off);
 }
 
 /* >>> host-test region: zota-buf <<< */
@@ -524,6 +516,27 @@ typedef struct {
     char     location[URL_MAX_LEN];
 } http_hdr_ctx_t;
 
+/* One download. fetch_task keeps it open between refills only when the server
+ * ignores Range requests (HTTP 200, e.g. ota.matter.ikea.com): gen, pos and
+ * total are for that. Closed on EOF, generation change, transfer end, hold, or
+ * 30 s idle. */
+typedef struct {
+    esp_http_client_handle_t client;
+    http_hdr_ctx_t          *hctx;
+    uint32_t                 gen;
+    uint32_t                 pos;
+    uint32_t                 total;
+} stream_conn_t;
+
+static void stream_conn_close(stream_conn_t *sc)
+{
+    if (sc->client) {
+        esp_http_client_cleanup(sc->client);   /* closes it first */
+    }
+    free(sc->hctx);
+    memset(sc, 0, sizeof(*sc));
+}
+
 static esp_err_t http_event_cb(esp_http_client_event_t *evt)
 {
     http_hdr_ctx_t *ctx = (http_hdr_ctx_t *)evt->user_data;
@@ -653,11 +666,50 @@ static const char *fetch_memory(bool check_gen, uint32_t gen)
     }
 }
 
+/* Asks for bytes [start, end] of the stream's URL. NULL with `sc` open and the
+ * answer's status and length, or why not with `sc` closed; `failed` opens the
+ * sentence when the server could not be asked at all. */
+static const char *stream_conn_open(stream_conn_t *sc, uint32_t gen, uint32_t start, uint32_t end,
+                                    const char *failed, int *status, int64_t *clen,
+                                    char *err_buf, size_t err_cap)
+{
+    const char *no = fetch_memory(true, gen);
+    if (no) {
+        return no;
+    }
+    char *url        = malloc(URL_MAX_LEN);
+    bool  orig_https = false;
+    sc->hctx         = calloc(1, sizeof(*sc->hctx));
+    if (url && sc->hctx) {
+        portENTER_CRITICAL(&s_mux);
+        memcpy(url, s_url, URL_MAX_LEN);
+        portEXIT_CRITICAL(&s_mux);
+        orig_https = strncmp(url, "https://", 8) == 0;
+        sc->client = make_http_client(url, sc->hctx);
+    }
+    free(url);
+    if (!sc->client) {
+        stream_conn_close(sc);
+        return "out of memory starting HTTP client";
+    }
+
+    bool            downgraded = false;
+    const esp_err_t err        = open_range_request(sc->client, orig_https, start, end,
+                                                    sc->hctx, status, clen, &downgraded);
+    if (err != ESP_OK) {
+        stream_conn_close(sc);
+        if (downgraded) {
+            return "firmware server redirected from HTTPS to HTTP";
+        }
+        snprintf(err_buf, err_cap, "%s (%s)", failed, esp_err_to_name(err));
+        return err_buf;
+    }
+    return NULL;
+}
+
 static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
 {
-    static char             url[URL_MAX_LEN];
     const ota_stream_ops_t *ops      = NULL;
-    void                   *hdr_ctx  = NULL;
     size_t                  head_cap = 0;
 
     portENTER_CRITICAL(&s_mux);
@@ -665,9 +717,7 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
         portEXIT_CRITICAL(&s_mux);
         return "cancelled";
     }
-    memcpy(url, s_url, sizeof(url));
     ops      = s_ops;
-    hdr_ctx  = s_hdr_ctx;
     head_cap = s_head_cap;
     portEXIT_CRITICAL(&s_mux);
 
@@ -675,58 +725,33 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
         head_cap = ZOTA_RING_BYTES;
     }
 
-    const char *no = fetch_memory(true, gen);
+    stream_conn_t sc     = { 0 };
+    int           status = 0;
+    int64_t       clen   = 0;
+    const char   *no     = stream_conn_open(&sc, gen, 0, ZOTA_RING_BYTES - 1u,
+                                            "could not reach firmware server", &status, &clen,
+                                            err_buf, err_cap);
     if (no) {
         return no;
-    }
-
-    const bool               orig_https = strncmp(url, "https://", 8) == 0;
-    http_hdr_ctx_t          *hctx       = calloc(1, sizeof(http_hdr_ctx_t));
-    if (!hctx) {
-        return "out of memory starting HTTP client";
-    }
-    esp_http_client_handle_t client = make_http_client(url, hctx);
-    if (!client) {
-        free(hctx);
-        return "out of memory starting HTTP client";
-    }
-
-    int     status     = 0;
-    int64_t clen       = 0;
-    bool    downgraded = false;
-    esp_err_t err      = open_range_request(client, orig_https, 0, ZOTA_RING_BYTES - 1u,
-                                            hctx, &status, &clen, &downgraded);
-    if (err != ESP_OK) {
-        esp_http_client_cleanup(client);
-        free(hctx);
-        if (downgraded) {
-            return "firmware server redirected from HTTPS to HTTP";
-        }
-        snprintf(err_buf, err_cap, "could not reach firmware server (%s)", esp_err_to_name(err));
-        return err_buf;
     }
 
     uint32_t remote_total = 0;
     uint32_t body_len     = 0;
     bool     is_seq200    = false;
     if (status == 206) {
-        if (!hctx->has_cr || hctx->cr_start != 0) {
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
-            free(hctx);
+        if (!sc.hctx->has_cr || sc.hctx->cr_start != 0) {
+            stream_conn_close(&sc);
             return "invalid Content-Range header from firmware server";
         }
-        remote_total = hctx->cr_total;
-        body_len     = hctx->cr_end - hctx->cr_start + 1u;
+        remote_total = sc.hctx->cr_total;
+        body_len     = sc.hctx->cr_end - sc.hctx->cr_start + 1u;
     } else if (status == 200) {
         /* Some Matter OTA CDNs (including IKEA's Cloudflare edge on
          * ota.matter.ikea.com) ignore Range and answer 200 OK with the full
          * Content-Length. Read only the first 4 KiB during probe and stream
          * sequentially in small 4 KiB windows during transfer. */
         if (clen <= 0 || clen > (int64_t)UINT32_MAX) {
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
-            free(hctx);
+            stream_conn_close(&sc);
             return "firmware server returned HTTP 200 without a valid Content-Length";
         }
         is_seq200    = true;
@@ -734,41 +759,37 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
         const uint32_t probe_cap = 4u * ZOTA_PIECE_SIZE;
         body_len                 = remote_total < probe_cap ? remote_total : probe_cap;
     } else {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        free(hctx);
+        stream_conn_close(&sc);
         snprintf(err_buf, err_cap, "firmware server answered HTTP %d", status);
         return err_buf;
     }
 
     char etag[ETAG_MAX_LEN];
-    strlcpy(etag, hctx->etag, sizeof(etag));
-    free(hctx);
+    strlcpy(etag, sc.hctx->etag, sizeof(etag));
+    free(sc.hctx);
+    sc.hctx = NULL;
 
     const size_t head_want = body_len < head_cap ? body_len : head_cap;
     uint8_t     *head_buf  = malloc(head_want > 0 ? head_want : 1u);
     if (!head_buf) {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
+        stream_conn_close(&sc);
         return "out of memory buffering firmware header";
     }
 
-    const int head_got = read_chunk(client, gen, head_buf, head_want);
+    const int head_got = read_chunk(sc.client, gen, head_buf, head_want);
     if (head_got <= 0) {
         free(head_buf);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
+        stream_conn_close(&sc);
         return head_got == -2 ? "cancelled" : "connection dropped while reading firmware header";
     }
 
     uint32_t    base_offset = 0;
     uint32_t    total_size  = 0;
     const char *why         = ops->parse_header(head_buf, (size_t)head_got, remote_total,
-                                                &base_offset, &total_size, hdr_ctx);
+                                                &base_offset, &total_size);
     if (why || total_size == 0) {
         free(head_buf);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
+        stream_conn_close(&sc);
         return why ? why : "invalid firmware header";
     }
 
@@ -776,8 +797,7 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
     if (s_gen != gen) {
         portEXIT_CRITICAL(&s_mux);
         free(head_buf);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
+        stream_conn_close(&sc);
         return "cancelled";
     }
     strlcpy(s_etag, etag, sizeof(s_etag));
@@ -804,7 +824,7 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
             break;
         }
         memcpy(pc, head_buf + pos, have);
-        if (have < len && read_chunk(client, gen, pc + have, len - have) != (int)(len - have)) {
+        if (have < len && read_chunk(sc.client, gen, pc + have, len - have) != (int)(len - have)) {
             fail = "connection dropped while reading the start of the image";
         } else if (!commit_piece(gen, pieces, pc, len)) {
             fail = "cancelled";
@@ -816,8 +836,7 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
         free(pc);
     }
     free(head_buf);
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
+    stream_conn_close(&sc);
 
     if (fail) {
         return fail;
@@ -839,30 +858,9 @@ static const char *probe_url(uint32_t gen, char *err_buf, size_t err_cap)
 
     zbc_state_bump();
     if (ready_ok && ops->on_url_ready) {
-        ops->on_url_ready(hdr_ctx, pieces);
+        ops->on_url_ready(pieces);
     }
     return NULL;
-}
-
-/* Kept-open HTTP 200 stream state (used only when the server ignores Range
- * requests, e.g. ota.matter.ikea.com). Lives on fetch_task's stack and is
- * closed on EOF, generation change, transfer end, hold, or 30 s idle. */
-typedef struct {
-    esp_http_client_handle_t client;
-    http_hdr_ctx_t          *hctx;
-    uint32_t                 gen;
-    uint32_t                 pos;
-    uint32_t                 total;
-} stream_conn_t;
-
-static void stream_conn_close(stream_conn_t *sc)
-{
-    if (sc->client) {
-        esp_http_client_close(sc->client);
-        esp_http_client_cleanup(sc->client);
-    }
-    free(sc->hctx);
-    memset(sc, 0, sizeof(*sc));
 }
 
 static int skip_bytes(esp_http_client_handle_t client, uint32_t gen, uint32_t count, uint32_t *skipped_out)
@@ -892,15 +890,13 @@ static int skip_bytes(esp_http_client_handle_t client, uint32_t gen, uint32_t co
 static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
                                stream_conn_t *sc, char *err_buf, size_t err_cap)
 {
-    static char url[URL_MAX_LEN];
-    char        want_etag[ETAG_MAX_LEN];
-    uint32_t    base_offset, total_size, remote_total;
+    char     want_etag[ETAG_MAX_LEN];
+    uint32_t base_offset, total_size, remote_total;
     portENTER_CRITICAL(&s_mux);
     if (s_gen != gen || !s_have || s_src != OTA_SRC_URL) {
         portEXIT_CRITICAL(&s_mux);
         return "cancelled";
     }
-    memcpy(url, s_url, sizeof(url));
     memcpy(want_etag, s_etag, sizeof(want_etag));
     base_offset  = s_base_offset;
     total_size   = s_total_size;
@@ -919,118 +915,75 @@ static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
     const uint32_t http_end   = base_offset + log_end - 1u;
 
     /* Fast path: reuse an open HTTP 200 sequential stream already at <= http_start. */
-    bool reused = false;
-    if (sc->client && sc->gen == gen && sc->pos <= http_start) {
-        reused = true;
-    } else if (sc->client) {
+    bool reused = sc->client && sc->gen == gen && sc->pos <= http_start;
+    if (!reused) {
         stream_conn_close(sc);
     }
 
-    for (int attempt = 0; attempt < 2; attempt++) {
-        esp_http_client_handle_t client = NULL;
-        http_hdr_ctx_t          *hctx   = NULL;
-        bool                     keep   = false;
-
-        if (reused && attempt == 0) {
-            client = sc->client;
-            keep   = true;
-            if (http_start > sc->pos) {
-                const int sr = skip_bytes(client, gen, http_start - sc->pos, NULL);
-                if (sr == -2) {
-                    stream_conn_close(sc);
-                    return "cancelled";
-                }
-                if (sr < 0) {
-                    /* Idle 200 stream closed by server: reopen cleanly on next attempt. */
-                    stream_conn_close(sc);
-                    reused = false;
-                    continue;
-                }
-                sc->pos = http_start;
-            }
-        } else {
-            const char *no = fetch_memory(true, gen);
+    /* Round again once at most, when a reused stream turns out to be closed. */
+    for (;;) {
+        bool keep = reused;
+        if (!reused) {
+            int         status = 0;
+            int64_t     clen   = 0;
+            const char *no     = stream_conn_open(sc, gen, http_start, http_end,
+                                                  "HTTP Range request failed", &status, &clen,
+                                                  err_buf, err_cap);
             if (no) {
                 return no;
             }
-            const bool orig_https = strncmp(url, "https://", 8) == 0;
-            hctx                  = calloc(1, sizeof(http_hdr_ctx_t));
-            if (!hctx) {
-                return "out of memory starting HTTP client";
-            }
-            client = make_http_client(url, hctx);
-            if (!client) {
-                free(hctx);
-                return "out of memory starting HTTP client";
-            }
-
-            int       status     = 0;
-            int64_t   clen       = 0;
-            bool      downgraded = false;
-            esp_err_t err        = open_range_request(client, orig_https, http_start, http_end,
-                                                      hctx, &status, &clen, &downgraded);
-            if (err != ESP_OK) {
-                esp_http_client_cleanup(client);
-                free(hctx);
-                if (downgraded) {
-                    return "firmware server redirected from HTTPS to HTTP";
-                }
-                snprintf(err_buf, err_cap, "HTTP Range request failed (%s)", esp_err_to_name(err));
-                return err_buf;
-            }
-            const bool ok_etag = !want_etag[0] || !hctx->etag[0] || strcmp(want_etag, hctx->etag) == 0;
-            if (!ok_etag) {
-                esp_http_client_close(client);
-                esp_http_client_cleanup(client);
-                free(hctx);
+            const http_hdr_ctx_t *h = sc->hctx;
+            if (want_etag[0] && h->etag[0] && strcmp(want_etag, h->etag) != 0) {
+                stream_conn_close(sc);
                 return "remote firmware file changed during transfer (ETag mismatch)";
             }
 
             if (status == 206) {
-                const bool ok_cr = hctx->has_cr && hctx->cr_start == http_start &&
-                                   hctx->cr_end == http_end &&
-                                   (remote_total == 0 || hctx->cr_total == remote_total);
-                free(hctx);
-                hctx = NULL;
+                const bool ok_cr = h->has_cr && h->cr_start == http_start && h->cr_end == http_end &&
+                                   (remote_total == 0 || h->cr_total == remote_total);
+                free(sc->hctx);
+                sc->hctx = NULL;
                 if (!ok_cr) {
-                    esp_http_client_close(client);
-                    esp_http_client_cleanup(client);
+                    stream_conn_close(sc);
                     snprintf(err_buf, err_cap, "unexpected HTTP 206 Content-Range for offset %" PRIu32, log_start);
                     return err_buf;
                 }
             } else if (status == 200 && clen > 0 && clen <= (int64_t)UINT32_MAX &&
                        (remote_total == 0 || (uint32_t)clen == remote_total) &&
                        http_end < (uint32_t)clen) {
-                sc->client = client;
-                sc->hctx   = hctx;
-                sc->gen    = gen;
-                sc->pos    = 0;
-                sc->total  = (uint32_t)clen;
-                keep       = true;
-                if (http_start > 0) {
-                    uint32_t  skipped = 0;
-                    const int sr      = skip_bytes(client, gen, http_start, &skipped);
-                    if (sr != 0) {
-                        stream_conn_close(sc);
-                        if (sr == -2) {
-                            return "cancelled";
-                        }
-                        snprintf(err_buf, err_cap, "connection dropped skipping at %" PRIu32 "/%" PRIu32 " (free %u)",
-                                 skipped, http_start, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-                        return err_buf;
-                    }
-                    sc->pos = http_start;
-                }
+                sc->gen   = gen;
+                sc->pos   = 0;
+                sc->total = (uint32_t)clen;
+                keep      = true;
             } else {
-                esp_http_client_close(client);
-                esp_http_client_cleanup(client);
-                free(hctx);
+                stream_conn_close(sc);
                 snprintf(err_buf, err_cap, "unexpected HTTP %d / Content-Range for offset %" PRIu32, status, log_start);
                 return err_buf;
             }
         }
 
+        if (keep && sc->pos < http_start) {
+            uint32_t  skipped = 0;
+            const int sr      = skip_bytes(sc->client, gen, http_start - sc->pos, &skipped);
+            if (sr != 0) {
+                stream_conn_close(sc);
+                if (sr == -2) {
+                    return "cancelled";
+                }
+                if (reused) {
+                    /* Idle 200 stream closed by server: reopen cleanly. */
+                    reused = false;
+                    continue;
+                }
+                snprintf(err_buf, err_cap, "connection dropped skipping at %" PRIu32 "/%" PRIu32 " (free %u)",
+                         skipped, http_start, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+                return err_buf;
+            }
+            sc->pos = http_start;
+        }
+
         const char *fail_why = NULL;
+        bool        dropped  = false;
         uint32_t    pc       = start_pc;
         for (; pc < end_pc; pc++) {
             const uint16_t exp = zota_ring_expected_len(total_size, pc);
@@ -1042,13 +995,12 @@ static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
                 fail_why = "out of memory buffering firmware";
                 break;
             }
-            const int r = read_chunk(client, gen, data, exp);
+            const int r = read_chunk(sc->client, gen, data, exp);
             if (r != (int)exp) {
-                fail_why = r == -2 ? "cancelled" : "connection dropped during firmware fetch";
+                dropped  = r != -2;
+                fail_why = dropped ? "connection dropped during firmware fetch" : "cancelled";
             } else {
-                if (keep) {
-                    sc->pos += (uint32_t)exp;
-                }
+                sc->pos += (uint32_t)exp;
                 if (!commit_piece(gen, pc, data, exp)) {
                     fail_why = "cancelled";
                 }
@@ -1059,22 +1011,12 @@ static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
             }
         }
 
-        if (keep) {
-            if (fail_why) {
-                const bool retry_reopen = reused && attempt == 0 && pc == start_pc &&
-                                          strcmp(fail_why, "cancelled") != 0 &&
-                                          strcmp(fail_why, "out of memory buffering firmware") != 0;
-                stream_conn_close(sc);
-                if (retry_reopen) {
-                    reused = false;
-                    continue;
-                }
-            } else if (sc->pos >= sc->total) {
-                stream_conn_close(sc);
-            }
-        } else {
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
+        if (fail_why || !keep || sc->pos >= sc->total) {
+            stream_conn_close(sc);
+        }
+        if (dropped && reused && pc == start_pc) {
+            reused = false;
+            continue;
         }
 
         if (!fail_why) {
@@ -1087,7 +1029,6 @@ static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
         }
         return fail_why;
     }
-    return "connection dropped during firmware fetch";
 }
 
 static void fetch_task(void *arg)
@@ -1125,11 +1066,8 @@ static void fetch_task(void *arg)
 
         heap_watch_mark("ota_fetch", gen);
 
-        bool                    need_probe = false;
-        const ota_stream_ops_t *ops        = NULL;
         portENTER_CRITICAL(&s_mux);
-        need_probe = (s_gen == gen && s_probing && s_src == OTA_SRC_URL);
-        ops        = s_ops;
+        const bool need_probe = s_gen == gen && s_probing && s_src == OTA_SRC_URL;
         portEXIT_CRITICAL(&s_mux);
 
         if (need_probe) {
@@ -1149,9 +1087,6 @@ static void fetch_task(void *arg)
                 }
                 portEXIT_CRITICAL(&s_mux);
                 buf_free(old);
-                if (ops && ops->on_probe_failed) {
-                    ops->on_probe_failed(why);
-                }
                 zbc_state_bump();
                 goto check_next;
             }
@@ -1205,26 +1140,14 @@ static void fetch_task(void *arg)
 
     check_next:
         if (sc.client) {
-            bool park = false;
             portENTER_CRITICAL(&s_mux);
-            park = (sc.gen == s_gen && s_have && s_src == OTA_SRC_URL && !s_hold &&
-                    s_xfer.phase == XFER_SENDING && !s_oneshot_running &&
-                    !s_probing && !s_refill_pending);
+            const bool in_use = sc.gen == s_gen && s_have && s_src == OTA_SRC_URL && !s_hold &&
+                                s_xfer.phase == XFER_SENDING && !s_oneshot_running && !s_probing;
+            const bool park   = in_use && !s_refill_pending;
             portEXIT_CRITICAL(&s_mux);
-            if (park) {
-                if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30000)) == 0) {
-                    /* Idle 30 s without a refill request: release the socket & TLS RAM. */
-                    stream_conn_close(&sc);
-                }
-            } else {
-                bool still_same = false;
-                portENTER_CRITICAL(&s_mux);
-                still_same = (sc.gen == s_gen && s_have && s_src == OTA_SRC_URL && !s_hold &&
-                              !s_oneshot_running && !s_probing && s_xfer.phase == XFER_SENDING);
-                portEXIT_CRITICAL(&s_mux);
-                if (!still_same) {
-                    stream_conn_close(&sc);
-                }
+            /* Idle 30 s without a refill request: release the socket & TLS RAM. */
+            if (!in_use || (park && ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30000)) == 0)) {
+                stream_conn_close(&sc);
             }
         }
 
@@ -1335,136 +1258,125 @@ static const char *busy_reason_locked(ota_owner_t owner, int64_t now)
     return NULL;
 }
 
-const char *ota_stream_start_url(ota_owner_t owner, const ota_stream_ops_t *ops,
-                                 const char *url, size_t head_cap, void *hdr_ctx)
+static esp_err_t refuse(esp_err_t err, const char *text, const char **why)
 {
-    if (owner == OTA_OWNER_NONE || !ops || !ops->parse_header) {
-        return "internal OTA stream error";
-    }
-    if (!url_is_valid(url)) {
-        return "url must be a valid http:// or https:// address";
-    }
-    const int64_t now            = esp_timer_get_time();
-    uint32_t      gen            = 0;
-    const char   *no             = NULL;
+    *why = text;
+    return err;
+}
+
+/* Back to the state of a stream that has just begun, or of none at all. What
+ * the ring held goes to `old`, for buf_free outside s_mux. */
+static void reset_locked(ota_owner_t owner, const ota_stream_ops_t *ops, ota_src_t src,
+                         uint32_t total_size, uint8_t *old[ZOTA_SLOTS])
+{
+    s_gen++;
+    s_owner          = owner;
+    s_ops            = ops;
+    s_src            = src;
+    s_head_cap       = 0;
+    s_have           = false;
+    s_probing        = false;
+    s_seq200         = false;
+    s_total_size     = total_size;
+    s_base_offset    = 0;
+    s_remote_total   = 0;
+    s_url[0]         = '\0';
+    s_etag[0]        = '\0';
+    s_error[0]       = '\0';
+    s_refill_pending = false;
+    s_refill_force   = false;
+    s_fetches        = 0;
+    s_fetch_errors   = 0;
+    s_xfer.phase     = XFER_NONE;
+    buf_take_locked(old);
+    zota_ring_reset(&s_ring, total_size);
+}
+
+/* Takes the stream for `owner`: a download of `url`, or without one a file of
+ * `total_size` bytes that the browser is to push. */
+static esp_err_t stream_begin(ota_owner_t owner, const ota_stream_ops_t *ops, const char *url,
+                              size_t head_cap, uint32_t total_size, void *ctx,
+                              uint32_t *gen, const char **why)
+{
+    const int64_t now             = esp_timer_get_time();
     uint8_t      *old[ZOTA_SLOTS] = { 0 };
     void        (*evict_cb)(void) = NULL;
 
     portENTER_CRITICAL(&s_mux);
-    no = busy_reason_locked(owner, now);
+    const char *no = busy_reason_locked(owner, now);
     if (!no) {
         if (s_owner != OTA_OWNER_NONE && s_owner != owner && s_ops) {
             evict_cb = s_ops->on_evicted;
         }
-        s_owner          = owner;
-        s_ops            = ops;
-        s_hdr_ctx        = hdr_ctx;
-        s_head_cap       = head_cap;
-        s_gen++;
-        gen              = s_gen;
-        s_have           = false;
-        s_probing        = true;
-        s_seq200         = false;
-        s_src            = OTA_SRC_URL;
-        s_total_size     = 0;
-        s_base_offset    = 0;
-        s_remote_total   = 0;
-        s_etag[0]        = '\0';
-        s_error[0]       = '\0';
-        s_refill_pending = false;
-        s_refill_force   = false;
-        s_fetches        = 0;
-        s_fetch_errors   = 0;
-        buf_take_locked(old);
-        zota_ring_reset(&s_ring, 0);
-        strlcpy(s_url, url, sizeof(s_url));
-        s_xfer.phase = XFER_NONE;
+        reset_locked(owner, ops, url ? OTA_SRC_URL : OTA_SRC_PUSH, total_size, old);
+        if (url) {
+            s_probing  = true;
+            s_head_cap = head_cap;
+            strlcpy(s_url, url, sizeof(s_url));
+        } else {
+            s_have = true;
+            update_push_need_locked(0, true);
+        }
+        *gen = s_gen;
     }
     portEXIT_CRITICAL(&s_mux);
     buf_free(old);
 
     if (no) {
-        return no;
+        return refuse(ESP_ERR_INVALID_STATE, no, why);
     }
     if (evict_cb) {
         evict_cb();
     }
     if (ops->on_accepted) {
-        ops->on_accepted(hdr_ctx);
+        ops->on_accepted(ctx);
     }
     zbc_state_bump();
+    return ESP_OK;
+}
+
+esp_err_t ota_stream_start_url(ota_owner_t owner, const ota_stream_ops_t *ops, const char *url,
+                               size_t head_cap, void *ctx, const char **why)
+{
+    if (owner == OTA_OWNER_NONE || !ops || !ops->parse_header) {
+        return refuse(ESP_ERR_INVALID_ARG, "internal OTA stream error", why);
+    }
+    if (!url_is_valid(url)) {
+        return refuse(ESP_ERR_INVALID_ARG, "url must be a valid http:// or https:// address", why);
+    }
+    uint32_t  gen = 0;
+    esp_err_t err = stream_begin(owner, ops, url, head_cap, 0, ctx, &gen, why);
+    if (err != ESP_OK) {
+        return err;
+    }
     if (!start_fetch_task(gen)) {
         ota_stream_clear(owner);
-        return "not enough memory to start the download";
+        return refuse(ESP_ERR_NO_MEM, "not enough memory to start the download", why);
     }
     wake_fetch_task();
-    return NULL;
+    return ESP_OK;
 }
 
-const char *ota_stream_start_push(ota_owner_t owner, const ota_stream_ops_t *ops, uint32_t total_size)
+esp_err_t ota_stream_start_push(ota_owner_t owner, const ota_stream_ops_t *ops,
+                                uint32_t total_size, void *ctx, const char **why)
 {
     if (owner == OTA_OWNER_NONE || !ops || total_size == 0) {
-        return "invalid local firmware stream";
+        return refuse(ESP_ERR_INVALID_ARG, "invalid local firmware stream", why);
     }
-    const int64_t now             = esp_timer_get_time();
-    const char   *no              = NULL;
-    uint8_t      *old[ZOTA_SLOTS] = { 0 };
-    void        (*evict_cb)(void) = NULL;
-
-    portENTER_CRITICAL(&s_mux);
-    no = busy_reason_locked(owner, now);
-    if (!no) {
-        if (s_owner != OTA_OWNER_NONE && s_owner != owner && s_ops) {
-            evict_cb = s_ops->on_evicted;
-        }
-        s_owner          = owner;
-        s_ops            = ops;
-        s_hdr_ctx        = NULL;
-        s_head_cap       = 0;
-        s_gen++;
-        s_have           = true;
-        s_probing        = false;
-        s_seq200         = false;
-        s_src            = OTA_SRC_PUSH;
-        s_total_size     = total_size;
-        s_url[0]         = '\0';
-        s_base_offset    = 0;
-        s_remote_total   = total_size;
-        s_etag[0]        = '\0';
-        s_error[0]       = '\0';
-        s_refill_pending = false;
-        s_refill_force   = false;
-        s_fetches        = 0;
-        s_fetch_errors   = 0;
-        buf_take_locked(old);
-        zota_ring_reset(&s_ring, total_size);
-        update_push_need_locked(0, true);
-        s_xfer.phase = XFER_NONE;
-    }
-    portEXIT_CRITICAL(&s_mux);
-    buf_free(old);
-
-    if (no) {
-        return no;
-    }
-    if (evict_cb) {
-        evict_cb();
-    }
-    zbc_state_bump();
-    return NULL;
+    uint32_t gen = 0;
+    return stream_begin(owner, ops, NULL, 0, total_size, ctx, &gen, why);
 }
 
-const char *ota_stream_run_oneshot(ota_owner_t owner, ota_oneshot_fn_t fn, void *ctx)
+esp_err_t ota_stream_run_oneshot(ota_owner_t owner, ota_oneshot_fn_t fn, void *ctx, const char **why)
 {
     if (!fn) {
-        return "invalid job";
+        return refuse(ESP_ERR_INVALID_ARG, "invalid job", why);
     }
     const int64_t now = esp_timer_get_time();
-    const char   *no  = NULL;
     uint32_t      gen = 0;
 
     portENTER_CRITICAL(&s_mux);
-    no = busy_reason_locked(owner, now);
+    const char *no = busy_reason_locked(owner, now);
     if (!no && s_fetch_running) {
         no = "a firmware fetch is running right now; try again in a moment";
     }
@@ -1478,7 +1390,7 @@ const char *ota_stream_run_oneshot(ota_owner_t owner, ota_oneshot_fn_t fn, void 
     portEXIT_CRITICAL(&s_mux);
 
     if (no) {
-        return no;
+        return refuse(ESP_ERR_INVALID_STATE, no, why);
     }
     if (xTaskCreate(fetch_task, "ota_fetch", FETCH_STACK_SIZE, (void *)(uintptr_t)gen,
                     FETCH_TASK_PRIO, NULL) != pdPASS) {
@@ -1488,31 +1400,9 @@ const char *ota_stream_run_oneshot(ota_owner_t owner, ota_oneshot_fn_t fn, void 
         s_oneshot_fn      = NULL;
         s_oneshot_ctx     = NULL;
         portEXIT_CRITICAL(&s_mux);
-        return "not enough memory to check for updates";
+        return refuse(ESP_ERR_NO_MEM, "not enough memory to check for updates", why);
     }
-    return NULL;
-}
-
-static esp_err_t reply_json(httpd_req_t *req, const char *status, cJSON *root)
-{
-    char *body = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!body) {
-        return httpd_resp_send_500(req);
-    }
-    httpd_resp_set_status(req, status);
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    esp_err_t err = httpd_resp_sendstr(req, body);
-    free(body);
-    return err;
-}
-
-static esp_err_t reply_err(httpd_req_t *req, const char *status, const char *why)
-{
-    cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "error", why);
-    return reply_json(req, status, root);
+    return ESP_OK;
 }
 
 esp_err_t ota_stream_handle_chunk(ota_owner_t owner, httpd_req_t *req, uint32_t offset,
@@ -1530,20 +1420,20 @@ esp_err_t ota_stream_handle_chunk(ota_owner_t owner, httpd_req_t *req, uint32_t 
     portEXIT_CRITICAL(&s_mux);
 
     if (!ok) {
-        return reply_err(req, "409 Conflict", "no local file stream is active");
+        return send_error(req, "409 Conflict", "no local file stream is active");
     }
     if (held) {
-        return reply_err(req, "409 Conflict", PAIRING_NOW);
+        return send_error(req, "409 Conflict", PAIRING_NOW);
     }
     if (offset % ZOTA_PIECE_SIZE != 0 || offset >= total) {
-        return reply_err(req, "400 Bad Request", "chunk offset must be 1024-byte aligned within the image");
+        return send_error(req, "400 Bad Request", "chunk offset must be 1024-byte aligned within the image");
     }
     const size_t body_len = req->content_len;
     if (body_len == 0 || body_len > ZOTA_RING_BYTES || body_len > total - offset) {
-        return reply_err(req, "400 Bad Request", "invalid chunk length");
+        return send_error(req, "400 Bad Request", "invalid chunk length");
     }
     if ((offset + body_len < total) && (body_len % ZOTA_PIECE_SIZE != 0)) {
-        return reply_err(req, "400 Bad Request", "non-final chunk length must be a multiple of 1024 bytes");
+        return send_error(req, "400 Bad Request", "non-final chunk length must be a multiple of 1024 bytes");
     }
 
     uint32_t      piece    = offset / ZOTA_PIECE_SIZE;
@@ -1556,7 +1446,7 @@ esp_err_t ota_stream_handle_chunk(ota_owner_t owner, httpd_req_t *req, uint32_t 
         size_t       got  = 0;
         uint8_t     *data = malloc(want);
         if (!data) {
-            return reply_err(req, "500 Internal Server Error", "out of memory");
+            return send_error(req, "500 Internal Server Error", "out of memory");
         }
         while (got < want) {
             int r = httpd_req_recv(req, (char *)(data + got), want - got);
@@ -1586,7 +1476,7 @@ esp_err_t ota_stream_handle_chunk(ota_owner_t owner, httpd_req_t *req, uint32_t 
     }
 
     if (fail) {
-        return reply_err(req, "400 Bad Request", fail);
+        return send_error(req, "400 Bad Request", fail);
     }
 
     portENTER_CRITICAL(&s_mux);
@@ -1596,29 +1486,26 @@ esp_err_t ota_stream_handle_chunk(ota_owner_t owner, httpd_req_t *req, uint32_t 
         update_push_need_locked(cursor, false);
     }
     portEXIT_CRITICAL(&s_mux);
-    zbc_state_bump();
-    return reply_json(req, "200 OK", status_json ? status_json() : cJSON_CreateObject());
+    return send_json(req, status_json(), "200 OK");
 }
 
-void ota_stream_kick_refill(ota_owner_t owner, uint32_t cursor_offset, bool force)
+void ota_stream_kick_refill(ota_owner_t owner, uint32_t cursor_offset)
 {
     uint32_t gen   = 0;
     bool     spawn = false;
-    bool     bump  = false;
     portENTER_CRITICAL(&s_mux);
     if (s_hold || s_owner != owner) {
         /* Nothing now. */
     } else if (s_have && s_src == OTA_SRC_URL) {
         uint32_t s0, s1;
-        if (plan_refill_locked(cursor_offset, force, &s0, &s1)) {
+        if (plan_refill_locked(cursor_offset, false, &s0, &s1)) {
             s_refill_pending = true;
             s_refill_cursor  = cursor_offset;
-            s_refill_force   = s_refill_force || force;
             gen              = s_gen;
             spawn            = !s_fetch_running;
         }
     } else if (s_have && s_src == OTA_SRC_PUSH) {
-        bump = update_push_need_locked(cursor_offset, force);
+        update_push_need_locked(cursor_offset, false);
     }
     portEXIT_CRITICAL(&s_mux);
 
@@ -1626,9 +1513,6 @@ void ota_stream_kick_refill(ota_owner_t owner, uint32_t cursor_offset, bool forc
         start_fetch_task(gen);
     } else if (gen != 0) {
         wake_fetch_task();
-    }
-    if (bump) {
-        zbc_state_bump();
     }
 }
 
@@ -1659,9 +1543,9 @@ ota_read_res_t ota_stream_read(ota_owner_t owner, uint32_t offset, uint8_t *out,
     free(old);
 
     if (res == OTA_READ_OK) {
-        ota_stream_kick_refill(owner, offset + len, false);
+        ota_stream_kick_refill(owner, offset + len);
     } else if (res == OTA_READ_WAIT) {
-        ota_stream_kick_refill(owner, offset, true);
+        ota_stream_kick_refill(owner, offset);
     }
     return res;
 }
@@ -1678,90 +1562,45 @@ void ota_stream_xfer_begin(ota_owner_t owner)
     portEXIT_CRITICAL(&s_mux);
 }
 
-void ota_stream_xfer_end(ota_owner_t owner)
+static void xfer_stop(ota_owner_t owner, xfer_phase_t phase)
 {
-    const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_mux);
     if (s_owner == owner) {
-        s_xfer.phase       = XFER_DONE;
-        s_xfer.progress_us = now;
-        s_refill_pending   = false;
-        s_need             = false;
-        s_need_offset      = 0;
-        s_need_len         = 0;
+        s_xfer.phase     = phase;
+        s_refill_pending = false;
+        s_need           = false;
     }
     portEXIT_CRITICAL(&s_mux);
     wake_fetch_task();
     buf_release();
+}
+
+void ota_stream_xfer_end(ota_owner_t owner)
+{
+    xfer_stop(owner, XFER_DONE);
 }
 
 void ota_stream_xfer_abort(ota_owner_t owner)
 {
-    portENTER_CRITICAL(&s_mux);
-    if (s_owner == owner) {
-        s_xfer.phase     = XFER_NONE;
-        s_refill_pending = false;
-        s_need           = false;
-        s_need_offset    = 0;
-        s_need_len       = 0;
-    }
-    portEXIT_CRITICAL(&s_mux);
-    wake_fetch_task();
-    buf_release();
-}
-
-bool ota_stream_xfer_busy(ota_owner_t owner, int64_t now)
-{
-    portENTER_CRITICAL(&s_mux);
-    const bool busy = s_owner == owner && xfer_busy_locked(now);
-    portEXIT_CRITICAL(&s_mux);
-    return busy;
-}
-
-void ota_stream_release_buf(ota_owner_t owner)
-{
-    uint8_t *old[ZOTA_SLOTS] = { 0 };
-    portENTER_CRITICAL(&s_mux);
-    if (s_owner == owner && !s_fetch_running && buf_held_locked() > 0) {
-        buf_take_locked(old);
-    }
-    portEXIT_CRITICAL(&s_mux);
-    buf_free(old);
+    xfer_stop(owner, XFER_NONE);
 }
 
 void ota_stream_clear(ota_owner_t owner)
 {
     uint8_t *old[ZOTA_SLOTS] = { 0 };
     void (*ready_cb)(void)   = NULL;
-    bool cleared             = false;
 
     portENTER_CRITICAL(&s_mux);
-    if (s_owner == owner) {
+    const bool mine = s_owner == owner;
+    if (mine) {
         if (s_ops) {
             ready_cb = s_ops->on_data_ready;
         }
-        buf_take_locked(old);
-        s_gen++;
-        s_owner          = OTA_OWNER_NONE;
-        s_ops            = NULL;
-        s_hdr_ctx        = NULL;
-        s_have           = false;
-        s_probing        = false;
-        s_seq200         = false;
-        s_src            = OTA_SRC_NONE;
-        s_total_size     = 0;
-        s_url[0]         = '\0';
-        s_etag[0]        = '\0';
-        s_error[0]       = '\0';
-        s_refill_pending = false;
-        s_refill_force   = false;
-        zota_ring_reset(&s_ring, 0);
-        s_xfer.phase     = XFER_NONE;
-        cleared          = true;
+        reset_locked(OTA_OWNER_NONE, NULL, OTA_SRC_NONE, 0, old);
     }
     portEXIT_CRITICAL(&s_mux);
     buf_free(old);
-    if (cleared) {
+    if (mine) {
         wake_fetch_task();
         zbc_state_bump();
         if (ready_cb) {
@@ -1806,4 +1645,18 @@ void ota_stream_get_stats(ota_owner_t owner, uint32_t cursor_offset, ota_stream_
         strlcpy(out->error, s_error, sizeof(out->error));
     }
     portEXIT_CRITICAL(&s_mux);
+}
+
+void ota_stream_add_json(cJSON *o, const ota_stream_stats_t *st, const char *fail)
+{
+    const char *const src = st->src == OTA_SRC_URL ? "url" : st->src == OTA_SRC_PUSH ? "push" : NULL;
+    const char *const err = st->error[0] ? st->error : fail && fail[0] ? fail : NULL;
+    cJSON_AddNumberToObject(o, "ring", st->ring_bytes);
+    cJSON_AddNumberToObject(o, "buffered", st->buffered);
+    cJSON_AddItemToObject(o, "source", src ? cJSON_CreateString(src) : cJSON_CreateNull());
+    cJSON_AddItemToObject(o, "error", err ? cJSON_CreateString(err) : cJSON_CreateNull());
+    cJSON_AddItemToObject(o, "need_offset", st->need ? cJSON_CreateNumber(st->need_offset) : cJSON_CreateNull());
+    cJSON_AddItemToObject(o, "need_len", st->need ? cJSON_CreateNumber(st->need_len) : cJSON_CreateNull());
+    cJSON_AddNumberToObject(o, "fetches", st->fetches);
+    cJSON_AddNumberToObject(o, "fetch_errors", st->fetch_errors);
 }

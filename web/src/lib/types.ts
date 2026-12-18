@@ -140,7 +140,7 @@ export interface DeviceOta {
 }
 
 /* The coordinator's one Zigbee device firmware stream and what is happening to it. */
-export type ZbOtaState = "fetching" | "writing" | "idle" | "stored" | "ready" | "serving" | "stalled"
+export type ZbOtaState = "fetching" | "idle" | "ready" | "serving" | "stalled"
   | "finished" | "failed";
 
 export interface ZbOtaStatus {
@@ -150,7 +150,7 @@ export interface ZbOtaStatus {
   buffered?: number;
   source?: "url" | "push" | null;
   image: { manufacturer_code: number; image_type: number; file_version: number; stack_version: number;
-    size: number; header: string; crc?: string } | null;
+    size: number; header: string } | null;
   error: string | null;
   target: string | null;
   need_offset?: number | null;
@@ -381,8 +381,13 @@ export interface ThreadOtaStatus {
   } | null;
 }
 
-export interface ThreadStatus {
+/* What a poll says of the Thread network; the rest comes with /api/matter. */
+export interface ThreadPoll {
   running: boolean;
+  ota?: ThreadOtaStatus | null;
+}
+
+export interface ThreadStatus extends ThreadPoll {
   role: string;
   channel: number;
   pan_id: string;
@@ -390,7 +395,6 @@ export interface ThreadStatus {
   child_count: number;
   srp_hosts: number;
   radio_mux?: Record<string, number | boolean>;
-  ota?: ThreadOtaStatus | null;
 }
 
 export interface Status {
@@ -410,7 +414,7 @@ export interface Status {
     /* On a Light Node: who it hangs off. */
     parent?: { short_addr: number; coordinator: boolean; lqi: number; rssi: number };
   };
-  thread?: ThreadStatus;
+  thread?: ThreadPoll;
   device_count: number;
   uptime_s: number;
   version: string;

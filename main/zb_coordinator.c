@@ -40,15 +40,6 @@
 
 static const char *TAG = "zigbee";
 
-static inline void mux_lock_channel(uint8_t ch)
-{
-#if CONFIG_IEEE802154_RADIO_MUX
-    esp_ieee802154_mux_lock_channel(ch);
-#else
-    (void)ch;
-#endif
-}
-
 static inline void mux_set_survey_mode(bool active, uint8_t home_ch)
 {
 #if CONFIG_IEEE802154_RADIO_MUX
@@ -1630,6 +1621,37 @@ size_t zb_recent_remote_events(zb_remote_log_t *out, size_t max)
     return n;
 }
 
+/* Adds one event to the ring the editor learns keys from and is watching. `h`
+ * and `raw` are the frame it came in, NULL for one that did not come over Zigbee. */
+static void remote_log_push(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t key, zb_remote_ev_t ev,
+                            uint16_t cluster, const ezb_zcl_cmd_hdr_t *h, const ezb_zcl_raw_frame_t *raw)
+{
+    portENTER_CRITICAL(&s_remote_mux);
+    zb_remote_log_t *e = &s_remote_log[s_remote_next];
+    e->seq = ++s_remote_seq;
+    memcpy(e->ieee, ieee, ZBC_IEEE_LEN);
+    e->ep      = ep;
+    e->key     = key;
+    e->ev      = (uint8_t)ev;
+    e->at_us   = esp_timer_get_time();
+    e->cluster = cluster;
+    e->cmd     = h ? h->cmd_id : 0;
+    e->tsn     = h ? h->tsn : 0;
+    e->group   = (h && h->dst_addr.addr_mode == EZB_ADDR_MODE_GROUP)
+                     ? h->dst_addr.u.group_addr.group : 0xFFFF;
+    e->payload_len = 0;
+    memset(e->payload, 0, sizeof(e->payload));
+    if (raw && raw->payload) {
+        e->payload_len = raw->payload_length > 255 ? 255 : (uint8_t)raw->payload_length;
+        memcpy(e->payload, raw->payload,
+               raw->payload_length < sizeof(e->payload) ? raw->payload_length
+                                                        : sizeof(e->payload));
+    }
+    s_remote_next = (uint8_t)((s_remote_next + 1) % ZBC_REMOTE_LOG_LEN);
+    portEXIT_CRITICAL(&s_remote_mux);
+    zbc_state_bump();
+}
+
 /* Runs in the Zigbee task with the stack lock held; everything it calls is
  * spinlock-only for that reason.
  *
@@ -1655,30 +1677,7 @@ static void note_remote_event(uint16_t short_addr, uint8_t ep, uint8_t key, zb_r
     /* A release names no key (see ZB_REMOTE_KEY_ANY), so it stays out of the
      * capture log, where it would overwrite the hold being captured. */
     if (ev != ZB_REMOTE_RELEASE) {
-        portENTER_CRITICAL(&s_remote_mux);
-        zb_remote_log_t *e = &s_remote_log[s_remote_next];
-        e->seq = ++s_remote_seq;
-        memcpy(e->ieee, ieee, ZBC_IEEE_LEN);
-        e->ep    = ep;
-        e->key   = key;
-        e->ev    = (uint8_t)ev;
-        e->at_us = esp_timer_get_time();
-        e->cluster = h ? h->cluster_id : 0xFFFF;
-        e->cmd     = h ? h->cmd_id : 0;
-        e->tsn     = h ? h->tsn : 0;
-        e->group   = (h && h->dst_addr.addr_mode == EZB_ADDR_MODE_GROUP)
-                         ? h->dst_addr.u.group_addr.group : 0xFFFF;
-        e->payload_len = 0;
-        memset(e->payload, 0, sizeof(e->payload));
-        if (raw && raw->payload) {
-            e->payload_len = raw->payload_length > 255 ? 255 : (uint8_t)raw->payload_length;
-            memcpy(e->payload, raw->payload,
-                   raw->payload_length < sizeof(e->payload) ? raw->payload_length
-                                                            : sizeof(e->payload));
-        }
-        s_remote_next = (uint8_t)((s_remote_next + 1) % ZBC_REMOTE_LOG_LEN);
-        portEXIT_CRITICAL(&s_remote_mux);
-        zbc_state_bump();             /* the editor is watching this ring */
+        remote_log_push(ieee, ep, key, ev, h ? h->cluster_id : 0xFFFF, h, raw);
     }
 
     ESP_LOGI(TAG, "Remote 0x%04x ep %d key %d: %s", short_addr, ep, key,
@@ -1696,23 +1695,7 @@ void zb_inject_remote_event(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_
         return;
     }
     if (!quiet && ev != ZB_REMOTE_RELEASE) {
-        portENTER_CRITICAL(&s_remote_mux);
-        zb_remote_log_t *e = &s_remote_log[s_remote_next];
-        e->seq = ++s_remote_seq;
-        memcpy(e->ieee, ieee, ZBC_IEEE_LEN);
-        e->ep          = ep;
-        e->key         = key;
-        e->ev          = (uint8_t)ev;
-        e->at_us       = esp_timer_get_time();
-        e->cluster     = 0x003B; /* Matter Switch cluster */
-        e->cmd         = 0;
-        e->tsn         = 0;
-        e->group       = 0xFFFF;
-        e->payload_len = 0;
-        memset(e->payload, 0, sizeof(e->payload));
-        s_remote_next = (uint8_t)((s_remote_next + 1) % ZBC_REMOTE_LOG_LEN);
-        portEXIT_CRITICAL(&s_remote_mux);
-        zbc_state_bump();
+        remote_log_push(ieee, ep, key, ev, 0x003B /* Switch */, NULL, NULL);
     }
     if (s_remote_cb) {
         s_remote_cb(ieee, ep, key, ev);
@@ -3561,16 +3544,21 @@ static uint8_t       s_ota_q_head;
 static uint8_t       s_ota_q_count;
 static portMUX_TYPE  s_ota_q_mux = portMUX_INITIALIZER_UNLOCKED;
 
-/* At most one ImageBlockRequest held briefly on a ring cache miss while the
- * HTTP Range fetcher or browser push fills the needed sector. Touched only by
- * zb_work_task (and cleared in zb_coordinator_stop). */
-static struct {
-    bool          active;
+/* An ImageBlockRequest and whom to answer. */
+typedef struct {
     uint16_t      src_short;
     uint8_t       src_ep;
     uint16_t      profile_id;
     uint8_t       tsn;
     zbc_ota_ibr_t req;
+} ota_block_t;
+
+/* At most one ImageBlockRequest held briefly on a ring cache miss while the
+ * HTTP Range fetcher or browser push fills the needed sector. Touched only by
+ * zb_work_task (and cleared in zb_coordinator_stop). */
+static struct {
+    bool        active;
+    ota_block_t b;
 } s_ota_wait;
 
 /* ------------------------------------------------------- stack signals */
@@ -4138,14 +4126,14 @@ static void ota_clear_wait(void)
  * false, a ring miss holds the request for ZBC_OTA_WAIT_HOLD_US so a fast
  * Range fetch or browser chunk answers directly; on timeout (or still missing),
  * answers WAIT_FOR_DATA (request_time = 2 s, min_block_period = 0 so we do not
- * throttle subsequent blocks). */
-static void ota_serve_block(uint16_t src_short, uint8_t src_ep, uint16_t profile_id, uint8_t tsn,
-                            const zbc_ota_ibr_t *req, bool from_timeout)
+ * throttle subsequent blocks). `b` is the caller's own copy: this rewrites
+ * s_ota_wait. */
+static void ota_serve_block(const ota_block_t *b, bool from_timeout)
 {
     uint8_t                data[ZBC_OTA_MAX_BLOCK_DATA];
     uint8_t                data_len = 0;
     zbc_ota_hdr_t          hdr      = { 0 };
-    const zb_ota_blk_res_t res      = zb_ota_read_block(src_short, req, data, &data_len, &hdr);
+    const zb_ota_blk_res_t res      = zb_ota_read_block(b->src_short, &b->req, data, &data_len, &hdr);
 
     uint8_t asdu[ZBC_OTA_MAX_ASDU];
     size_t  n = 0;
@@ -4153,24 +4141,20 @@ static void ota_serve_block(uint16_t src_short, uint8_t src_ep, uint16_t profile
     switch (res) {
     case ZB_OTA_BLK_OK:
         ota_clear_wait();
-        n = zbc_ota_build_block_rsp_data(tsn, &hdr, req->file_offset, data, data_len, asdu, sizeof(asdu));
+        n = zbc_ota_build_block_rsp_data(b->tsn, &hdr, b->req.file_offset, data, data_len, asdu, sizeof(asdu));
         break;
     case ZB_OTA_BLK_WAIT:
         if (from_timeout) {
             s_ota_wait.active = false;
-            n = zbc_ota_build_block_rsp_wait(tsn, 0, 2, 0, asdu, sizeof(asdu));
+            n = zbc_ota_build_block_rsp_wait(b->tsn, 0, 2, 0, asdu, sizeof(asdu));
             if (n > 0) {
                 zb_ota_note_wait_sent();
             }
         } else {
-            const bool same = s_ota_wait.active && s_ota_wait.src_short == src_short &&
-                              s_ota_wait.req.file_offset == req->file_offset;
-            s_ota_wait.active     = true;
-            s_ota_wait.src_short  = src_short;
-            s_ota_wait.src_ep     = src_ep;
-            s_ota_wait.profile_id = profile_id;
-            s_ota_wait.tsn        = tsn;
-            s_ota_wait.req        = *req;
+            const bool same = s_ota_wait.active && s_ota_wait.b.src_short == b->src_short &&
+                              s_ota_wait.b.req.file_offset == b->req.file_offset;
+            s_ota_wait.active = true;
+            s_ota_wait.b      = *b;
             if (!same) {
                 esp_timer_stop(s_ota_wait_timer);
                 esp_timer_start_once(s_ota_wait_timer, ZBC_OTA_WAIT_HOLD_US);
@@ -4180,17 +4164,17 @@ static void ota_serve_block(uint16_t src_short, uint8_t src_ep, uint16_t profile
         break;
     case ZB_OTA_BLK_NO_IMAGE:
         ota_clear_wait();
-        n = zbc_ota_build_block_rsp_status(tsn, ZBC_OTA_STATUS_NO_IMAGE, asdu, sizeof(asdu));
+        n = zbc_ota_build_block_rsp_status(b->tsn, ZBC_OTA_STATUS_NO_IMAGE, asdu, sizeof(asdu));
         break;
     case ZB_OTA_BLK_ABORT:
     default:
         ota_clear_wait();
-        n = zbc_ota_build_block_rsp_status(tsn, ZBC_OTA_STATUS_ABORT, asdu, sizeof(asdu));
+        n = zbc_ota_build_block_rsp_status(b->tsn, ZBC_OTA_STATUS_ABORT, asdu, sizeof(asdu));
         break;
     }
 
     if (n > 0) {
-        ota_send_asdu(src_short, src_ep, profile_id, asdu, n);
+        ota_send_asdu(b->src_short, b->src_ep, b->profile_id, asdu, n);
     }
 }
 
@@ -4207,7 +4191,7 @@ static void ota_rsp_work(void)
         switch (req.cmd_id) {
         case ZBC_OTA_CMD_QNI_REQ: {
             heap_watch_mark("ota_query", req.src_short);
-            if (s_ota_wait.active && s_ota_wait.src_short == req.src_short) {
+            if (s_ota_wait.active && s_ota_wait.b.src_short == req.src_short) {
                 ota_clear_wait();
             }
             zbc_ota_qni_t q;
@@ -4215,7 +4199,7 @@ static void ota_rsp_work(void)
                 zb_ota_note_query(req.src_short, req.src_ep, &q);
                 device_db_touch_by_short(req.src_short);
                 zbc_ota_hdr_t hdr;
-                if (zb_ota_admit(req.src_short, req.src_ep, &q, &hdr)) {
+                if (zb_ota_admit(req.src_short, &q, &hdr)) {
                     n = zbc_ota_build_qni_rsp(req.tsn, ZBC_OTA_STATUS_SUCCESS, &hdr, asdu, sizeof(asdu));
                 } else {
                     n = zbc_ota_build_qni_rsp(req.tsn, ZBC_OTA_STATUS_NO_IMAGE, NULL, asdu, sizeof(asdu));
@@ -4226,13 +4210,18 @@ static void ota_rsp_work(void)
             break;
         }
         case ZBC_OTA_CMD_BLOCK_REQ: {
-            zbc_ota_ibr_t ibr;
-            if (complete && zbc_ota_ibr_parse(req.payload, req.payload_len, &ibr)) {
+            ota_block_t b = {
+                .src_short  = req.src_short,
+                .src_ep     = req.src_ep,
+                .profile_id = req.profile_id,
+                .tsn        = req.tsn,
+            };
+            if (complete && zbc_ota_ibr_parse(req.payload, req.payload_len, &b.req)) {
                 device_db_touch_by_short(req.src_short);
-                if (s_ota_wait.active && s_ota_wait.src_short == req.src_short) {
+                if (s_ota_wait.active && s_ota_wait.b.src_short == req.src_short) {
                     touched_wait = true;
                 }
-                ota_serve_block(req.src_short, req.src_ep, req.profile_id, req.tsn, &ibr, false);
+                ota_serve_block(&b, false);
                 continue;
             }
             n = zbc_ota_build_default_rsp(req.tsn, req.cmd_id, ZBC_OTA_STATUS_MALFORMED, asdu, sizeof(asdu));
@@ -4240,7 +4229,7 @@ static void ota_rsp_work(void)
         }
         case ZBC_OTA_CMD_UPGRADE_END: {
             heap_watch_mark("ota_upgrade_end", req.src_short);
-            if (s_ota_wait.active && s_ota_wait.src_short == req.src_short) {
+            if (s_ota_wait.active && s_ota_wait.b.src_short == req.src_short) {
                 ota_clear_wait();
             }
             zbc_ota_uer_t uer;
@@ -4277,26 +4266,17 @@ static void ota_rsp_work(void)
     }
 
     if (s_ota_wait.active && !touched_wait) {
-        const uint16_t      src_short  = s_ota_wait.src_short;
-        const uint8_t       src_ep     = s_ota_wait.src_ep;
-        const uint16_t      profile_id = s_ota_wait.profile_id;
-        const uint8_t       tsn        = s_ota_wait.tsn;
-        const zbc_ota_ibr_t ibr        = s_ota_wait.req;
-        ota_serve_block(src_short, src_ep, profile_id, tsn, &ibr, false);
+        const ota_block_t b = s_ota_wait.b;
+        ota_serve_block(&b, false);
     }
 }
 
 static void ota_wait_timeout_work(void)
 {
-    if (!s_ota_wait.active) {
-        return;
+    if (s_ota_wait.active) {
+        const ota_block_t b = s_ota_wait.b;
+        ota_serve_block(&b, true);
     }
-    const uint16_t      src_short  = s_ota_wait.src_short;
-    const uint8_t       src_ep     = s_ota_wait.src_ep;
-    const uint16_t      profile_id = s_ota_wait.profile_id;
-    const uint8_t       tsn        = s_ota_wait.tsn;
-    const zbc_ota_ibr_t ibr        = s_ota_wait.req;
-    ota_serve_block(src_short, src_ep, profile_id, tsn, &ibr, true);
 }
 
 static void ota_auto_notify_work(void)
@@ -5826,11 +5806,9 @@ esp_err_t zb_move_channel(uint8_t channel)
     s_move_update_id = update_id;
     s_move_tries     = 1;
     s_move_asked_us  = esp_timer_get_time();
-    if (thread_mgr_is_started()) {
-        /* Keep Thread locked to Zigbee: schedule a Pending Dataset switch with
-         * a matching ~8.5 s delay and open the radio mux transition window. */
-        thread_mgr_migrate_channel(channel, 8500);
-    }
+    /* Keep Thread locked to Zigbee: schedule a Pending Dataset switch with a
+     * matching ~8.5 s delay and open the radio mux transition window. */
+    thread_mgr_migrate_channel(channel, 8500);
     move_set(ZB_MOVE_ANNOUNCED, from, channel, false);
     esp_timer_stop(s_channel_timer);
     esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
@@ -5856,14 +5834,7 @@ static void channel_work(void)
         s_net.channel  = m.to;
         s_collide_said = false;
         reach_forget_all();
-        if (thread_mgr_is_started()) {
-            /* Keep the radio mux transition window open until Thread also
-             * lands on m.to (then thread_mgr locks the channel immediately). */
-            thread_mgr_confirm_channel(m.to);
-        } else {
-            mux_lock_channel(m.to);
-            thread_mgr_start(m.to, s_net.pan_id);
-        }
+        thread_mgr_follow(m.to, s_net.pan_id);
         move_set(ZB_MOVE_MOVED, m.from, m.to, m.boot);
         ESP_LOGW(TAG, "Now on channel %u", m.to);
         /* Link quality and states as the lamps see them from here. */
@@ -5873,13 +5844,8 @@ static void channel_work(void)
     }
     if (esp_timer_get_time() - s_move_asked_us >= ZBC_CHANNEL_SELF_WAIT_US) {
         if (s_move_tries >= ZBC_CHANNEL_SELF_TRIES) {
-            if (thread_mgr_is_started()) {
-                thread_mgr_migrate_channel(now, 1000);
-                thread_mgr_confirm_channel(now);
-            } else {
-                mux_lock_channel(now);
-                thread_mgr_start(now, s_net.pan_id);
-            }
+            thread_mgr_migrate_channel(now, 1000);
+            thread_mgr_follow(now, s_net.pan_id);
             move_set(ZB_MOVE_FAILED, m.from, m.to, m.boot);
             ESP_LOGE(TAG, "Still on channel %u after asking %u times to move to %u", now,
                      s_move_tries, m.to);

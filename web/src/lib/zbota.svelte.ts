@@ -5,14 +5,15 @@
  * work, and sleepy remotes download unattended whenever they wake.
  *
  * Local files picked from the user's computer are unwrapped here (trimOta) and
- * pushed in slices into the same buffer whenever the coordinator's status asks
- * for `need_offset` / `need_len`.
+ * pushed into the same buffer (pushstream.ts).
  *
  * Module state, so leaving the page and coming back keeps the status bar. */
 import { toast } from "./toast.svelte.ts";
 import { app, data, refresh, setStatusHook } from "./state.svelte.ts";
-import { api, post, del } from "./api.ts";
-import { INDEX_URL, askedSince, bytesToBase64, newestFor, trimOta, versionText, type IndexEntry } from "./zbota.ts";
+import { post, del } from "./api.ts";
+import { createPushStream } from "./pushstream.ts";
+import { sleep } from "./utils.ts";
+import { INDEX_URL, WAKE_WAIT_MS, askedSince, bytesToBase64, newestFor, trimOta, versionText, type IndexEntry } from "./zbota.ts";
 import type { Device, ZbOtaStatus } from "./types.ts";
 
 export const zbota = $state({
@@ -26,68 +27,11 @@ export const zbota = $state({
 let index: IndexEntry[] | null = null;
 let indexLoading: Promise<IndexEntry[]> | null = null;
 
-/* Local-file browser push session (kept in memory until finished or cancelled). */
-let localStream: { file: Uint8Array; ieee: string; pushing: boolean } | null = null;
+const setOta = (next: ZbOtaStatus) => { if (app.status) app.status.zigbee.ota = next; };
 
-function onBeforeUnload(ev: BeforeUnloadEvent) {
-  ev.preventDefault();
-  ev.returnValue = "";
-}
+const push = createPushStream<ZbOtaStatus>("/api/zigbee/ota/chunk", () => app.status?.zigbee.ota, setOta);
 
-function clearLocalStream() {
-  if (!localStream) return;
-  localStream = null;
-  if (typeof window !== "undefined") window.removeEventListener("beforeunload", onBeforeUnload);
-}
-
-async function pumpLocalStream(offset: number, length: number) {
-  const s = localStream;
-  if (!s || s.pushing) return;
-  s.pushing = true;
-  let off = offset;
-  let len = length;
-  try {
-    while (localStream === s && len > 0 && off < s.file.byteLength) {
-      const end = Math.min(off + len, s.file.byteLength);
-      const chunk = s.file.subarray(off, end);
-      const next = await api<ZbOtaStatus>(`/api/zigbee/ota/chunk?offset=${off}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: chunk as BodyInit,
-      });
-      if (app.status) app.status.zigbee.ota = next;
-      if (next.source !== "push" || next.need_offset == null || !next.need_len || next.need_offset === off) {
-        if (next.source !== "push" || next.state === "finished" || next.state === "failed" || next.state === "idle") {
-          clearLocalStream();
-        }
-        break;
-      }
-      off = next.need_offset;
-      len = next.need_len;
-    }
-  } catch (err: any) {
-    /* Transient network hiccup: the next state poll will see need_offset and retry. */
-    if (localStream === s && app.status?.zigbee.ota?.source !== "push") clearLocalStream();
-    if (err?.message && !localStream) toast(err.message);
-  } finally {
-    s.pushing = false;
-  }
-}
-
-/* Called by state.svelte.ts on every poll so a browser-pushed local file keeps
- * the coordinator's buffer fed while the device downloads. */
-export function syncZbOta(ota: ZbOtaStatus | undefined) {
-  if (!localStream) return;
-  if (!ota || ota.source !== "push" || ota.state === "idle" || ota.state === "finished" || ota.state === "failed") {
-    clearLocalStream();
-    return;
-  }
-  if (ota.need_offset != null && ota.need_len != null && ota.need_len > 0) {
-    pumpLocalStream(ota.need_offset, ota.need_len);
-  }
-}
-
-setStatusHook((s) => syncZbOta(s.zigbee?.ota));
+setStatusHook((s) => push.sync(s.zigbee?.ota));
 
 /* 567 KB, fetched once per page load and only when somebody asks. */
 export function loadIndex(): Promise<IndexEntry[]> {
@@ -110,12 +54,6 @@ export type UpdateCheck =
   | { kind: "no_answer" }                     /* a remote was asked and did not wake up to answer */
   | { kind: "current" }
   | { kind: "available"; entry: IndexEntry };
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/* How long a remote is given to be woken. The coordinator holds the question
- * for ten minutes, but somebody looking at a spinner is not. */
-const WAKE_WAIT_MS = 90_000;
 
 /* Makes a device say what it runs now, and waits for the answer: what is on
  * record can be missing, or stale - a device that has just updated need not
@@ -183,23 +121,21 @@ export const isSleepy = (d: Device) =>
 export async function installEntry(d: Device, entry: IndexEntry) {
   if (zbota.busy) { toast("Another firmware update is starting already"); return; }
   zbota.busy = true;
-  clearLocalStream();
+  push.clear();
   try {
     if (alreadyStreamingUrl(entry)) {
       show(d.ieee, null, `Asking ${d.name} to fetch it…`);
-      const st = await post<ZbOtaStatus>("/api/zigbee/ota/notify", { ieee: d.ieee });
-      if (app.status) app.status.zigbee.ota = st;
+      setOta(await post<ZbOtaStatus>("/api/zigbee/ota/notify", { ieee: d.ieee }));
     } else {
       show(d.ieee, null, `Starting stream of ${entry.fileName}…`);
-      const st = await post<ZbOtaStatus>("/api/zigbee/ota/url", {
+      setOta(await post<ZbOtaStatus>("/api/zigbee/ota/url", {
         url: entry.url,
         ieee: d.ieee,
         manufacturer_code: entry.manufacturerCode,
         image_type: entry.imageType,
         file_version: entry.fileVersion,
         file_size: entry.fileSize,
-      });
-      if (app.status) app.status.zigbee.ota = st;
+      }));
     }
     zbota.ieee = null;
     zbota.message = "";
@@ -218,7 +154,7 @@ export async function installEntry(d: Device, entry: IndexEntry) {
 export async function installFile(d: Device, picked: File) {
   if (zbota.busy) { toast("Another firmware update is starting already"); return; }
   zbota.busy = true;
-  clearLocalStream();
+  push.clear();
   try {
     show(d.ieee, null, `Reading ${picked.name}…`);
     const { file, header } = trimOta(new Uint8Array(await picked.arrayBuffer()));
@@ -232,24 +168,21 @@ export async function installFile(d: Device, picked: File) {
     show(d.ieee, null, "Starting local firmware stream…");
     const header_b64 = bytesToBase64(file.subarray(0, header.headerLength));
     const st = await post<ZbOtaStatus>("/api/zigbee/ota/stream", { ieee: d.ieee, header_b64 });
-    if (app.status) app.status.zigbee.ota = st;
+    setOta(st);
+    push.start(file);
 
-    localStream = { file, ieee: d.ieee, pushing: false };
-    if (typeof window !== "undefined") window.addEventListener("beforeunload", onBeforeUnload);
-
-    if (st.need_offset != null && st.need_len != null && st.need_len > 0) {
+    if (st.need_offset != null && st.need_len) {
       show(d.ieee, 0.5, "Sending the start of the file…");
-      await pumpLocalStream(st.need_offset, st.need_len);
+      await push.pump(st.need_offset, st.need_len);
     }
 
     show(d.ieee, 1, `Asking ${d.name} to fetch it…`);
-    const notified = await post<ZbOtaStatus>("/api/zigbee/ota/notify", { ieee: d.ieee });
-    if (app.status) app.status.zigbee.ota = notified;
+    setOta(await post<ZbOtaStatus>("/api/zigbee/ota/notify", { ieee: d.ieee }));
     zbota.ieee = null;
     zbota.message = "";
     toast(`Streaming ${picked.name} to ${d.name} — keep this tab open`);
   } catch (err: any) {
-    clearLocalStream();
+    push.clear();
     show(d.ieee, 0, `Not installed: ${err.message}`);
     toast(`Not installed: ${err.message}`);
   } finally {
@@ -286,7 +219,7 @@ export async function askEveryone() {
 }
 
 export async function removeImage() {
-  clearLocalStream();
+  push.clear();
   try { await del("/api/zigbee/ota/image"); toast("Firmware stream cleared"); }
   catch (err: any) { toast(err.message); }
   zbota.ieee = null;

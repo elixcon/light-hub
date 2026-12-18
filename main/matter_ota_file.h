@@ -45,7 +45,6 @@ typedef struct {
     char     release_notes_url[ZBC_MOTA_NOTES_URL_MAX + 1u];
     uint8_t  digest_type;       /* OTAImageDigestType (1..12) */
     uint8_t  digest_len;
-    uint8_t  digest[ZBC_MOTA_DIGEST_MAX];
 } zbc_mota_hdr_t;
 
 /* Parses and validates a Matter .ota file header from the first `have` bytes.

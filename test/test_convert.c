@@ -202,21 +202,21 @@ static void older_table(void)
     for (int i = 0; i < n5; i++) {
         t[i] = OURS_512K[n5 - 1 - i];
     }
-    CHECK(cv_is_older_table(OURS, nn, t, n5), "the same rows in another order\n");
+    CHECK(cv_relayout_plan(OURS, nn, t, n5).ok, "the same rows in another order\n");
     for (int i = 0; i < n1m; i++) {
         t[i] = OURS_1M[n1m - 1 - i];
     }
-    CHECK(cv_is_older_table(OURS, nn, t, n1m), "1 MiB table in another order\n");
+    CHECK(cv_relayout_plan(OURS, nn, t, n1m).ok, "1 MiB table in another order\n");
 
-    CHECK(!cv_is_older_table(OURS, nn, OURS, nn), "the same table is not an older one\n");
-    CHECK(!cv_is_older_table(OURS_1M, n1m, OURS, nn), "cannot grow updater / shrink app\n");
-    CHECK(!cv_is_older_table(OURS_32K, n32, OURS, nn), "nothing to add to a newer table\n");
-    CHECK(!cv_is_older_table(OURS_32K, n32, OURS_512K, n5), "a table that keeps a zb_ota\n");
-    CHECK(!cv_is_older_table(OURS, nn, ESPHOME_IDF, N(ESPHOME_IDF)), "ESPHome IDF\n");
-    CHECK(!cv_is_older_table(OURS, nn, ESPHOME_ARDUINO, N(ESPHOME_ARDUINO)), "ESPHome Arduino\n");
-    CHECK(!cv_is_older_table(OURS, nn, SHELLY_GEN4, N(SHELLY_GEN4)), "Shelly Gen4\n");
-    CHECK(!cv_is_older_table(OURS, -1, OURS_512K, n5), "no embedded table\n");
-    CHECK(!cv_is_older_table(OURS, nn, OURS_512K, -1), "no flash table\n");
+    CHECK(!cv_relayout_plan(OURS, nn, OURS, nn).ok, "the same table is not an older one\n");
+    CHECK(!cv_relayout_plan(OURS_1M, n1m, OURS, nn).ok, "cannot grow updater / shrink app\n");
+    CHECK(!cv_relayout_plan(OURS_32K, n32, OURS, nn).ok, "nothing to add to a newer table\n");
+    CHECK(!cv_relayout_plan(OURS_32K, n32, OURS_512K, n5).ok, "a table that keeps a zb_ota\n");
+    CHECK(!cv_relayout_plan(OURS, nn, ESPHOME_IDF, N(ESPHOME_IDF)).ok, "ESPHome IDF\n");
+    CHECK(!cv_relayout_plan(OURS, nn, ESPHOME_ARDUINO, N(ESPHOME_ARDUINO)).ok, "ESPHome Arduino\n");
+    CHECK(!cv_relayout_plan(OURS, nn, SHELLY_GEN4, N(SHELLY_GEN4)).ok, "Shelly Gen4\n");
+    CHECK(!cv_relayout_plan(OURS, -1, OURS_512K, n5).ok, "no embedded table\n");
+    CHECK(!cv_relayout_plan(OURS, nn, OURS_512K, -1).ok, "no flash table\n");
 
     /* Every invalid change to a kept row makes it someone else's table. */
     static const struct {
@@ -242,19 +242,19 @@ static void older_table(void)
     };
     for (int i = 0; i < N(other); i++) {
         n = with_row(t, OURS_512K, n5, other[i].label, other[i].row);
-        CHECK(!cv_is_older_table(OURS, nn, t, n), "%s\n", other[i].what);
+        CHECK(!cv_relayout_plan(OURS, nn, t, n).ok, "%s\n", other[i].what);
     }
 
     /* Non-sector-aligned shift (e.g. updater size not a 4 KiB multiple) is refused. */
     n = with_row(t, OURS_1M, n1m, "updater", (cv_part_t){ "updater", 0, 0x00, 0x20000, 0x100800 });
     n = with_row(t, t, n, "app", (cv_part_t){ "app", 0, 0x10, 0x120800, 0x2DF800 });
-    CHECK(!cv_is_older_table(OURS, nn, t, n), "non-sector-aligned app shift\n");
+    CHECK(!cv_relayout_plan(OURS, nn, t, n).ok, "non-sector-aligned app shift\n");
 
     /* A row twice, in the place of another one. */
     n = with_row(t, OURS_512K, n5, "phy_init", OURS_512K[0]);
-    CHECK(!cv_is_older_table(OURS, nn, t, n), "nvs twice and no phy_init\n");
+    CHECK(!cv_relayout_plan(OURS, nn, t, n).ok, "nvs twice and no phy_init\n");
     n = with_row(t, OURS_512K, n5, "phy_init", OURS_512K[n5 - 1]);
-    CHECK(!cv_is_older_table(OURS, nn, t, n), "zb_ota twice\n");
+    CHECK(!cv_relayout_plan(OURS, nn, t, n).ok, "zb_ota twice\n");
 }
 
 /* A Shelly Gen4 package: its installer writes our table where our bootloader

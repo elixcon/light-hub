@@ -37,15 +37,17 @@ extern "C" {
 /* Returns the chip::app::Clusters::OTAProviderDelegate* singleton for Endpoint 0. */
 void *thread_ota_provider_delegate(void);
 
+/* The functions with a `why` can refuse: see ota_stream.h. */
+
 /* Starts streaming a Matter .ota image from an HTTP/HTTPS URL for local Thread
- * node `node_id` (required, non-zero). Returns NULL on acceptance, or an error
- * message (reason for 400/404/409/500). */
-const char *thread_ota_start_url(uint64_t node_id, const char *url, const zbc_mota_expect_t *expect);
+ * node `node_id` (required, non-zero). */
+esp_err_t thread_ota_start_url(uint64_t node_id, const char *url, const zbc_mota_expect_t *expect,
+                               const char **why);
 
 /* Starts a browser-pushed local Matter .ota stream from its decoded header
- * (16 + HeaderSize bytes, <= ZBC_MOTA_HDR_MAX). Returns NULL on acceptance. */
-const char *thread_ota_start_push(uint64_t node_id, const uint8_t *hdr_bytes, size_t hdr_len,
-                                  zbc_mota_hdr_t *hdr_out);
+ * (16 + HeaderSize bytes, <= ZBC_MOTA_HDR_MAX). */
+esp_err_t thread_ota_start_push(uint64_t node_id, const uint8_t *hdr_bytes, size_t hdr_len,
+                                const char **why);
 
 /* Receives 1 KiB-aligned raw bytes for an active Thread OTA push stream. */
 esp_err_t thread_ota_handle_chunk(httpd_req_t *req, uint32_t offset);
@@ -53,23 +55,21 @@ esp_err_t thread_ota_handle_chunk(httpd_req_t *req, uint32_t offset);
 /* Cancels any active Thread OTA stream, aborts BDX if in flight, clears target. */
 void thread_ota_forget(void);
 
-/* Sets the single admitted local Thread target node (0 clears target). Returns
- * NULL on success or an error string. */
-const char *thread_ota_set_target(uint64_t node_id);
+/* Sets the single admitted local Thread target node (0 clears target). */
+esp_err_t thread_ota_set_target(uint64_t node_id, const char **why);
 
 /* Sends DefaultOTAProviders (best-effort) + AnnounceOTAProvider to `node_id`
- * (or arms sleepy ICD wake-announce if it is asleep). Returns NULL on acceptance. */
-const char *thread_ota_notify(uint64_t node_id);
+ * (or arms sleepy ICD wake-announce if it is asleep). */
+esp_err_t thread_ota_notify(uint64_t node_id, const char **why);
 
 /* Reads Endpoint 0 BasicInformation (SoftwareVersion, SoftwareVersionString,
  * HardwareVersion) and OtaSoftwareUpdateRequestor attributes from `node_id`
- * (or arms sleepy ICD wake-read). Returns NULL on acceptance. */
-const char *thread_ota_ask(uint64_t node_id);
+ * (or arms sleepy ICD wake-read). */
+esp_err_t thread_ota_ask(uint64_t node_id, const char **why);
 
 /* Starts an asynchronous CSA MainNet DCL update lookup for `node_id` on the
- * shared fetch task slot. Progress and candidate appear in thread_ota_status_json().
- * Returns NULL on acceptance, or an error string. */
-const char *thread_ota_check(uint64_t node_id);
+ * shared fetch task slot. Progress and candidate appear in thread_ota_status_json(). */
+esp_err_t thread_ota_check(uint64_t node_id, const char **why);
 
 /* `thread.ota` in /api/status (and GET /api/thread/ota), and a local Thread
  * device's `ota` object in /api/devices. */

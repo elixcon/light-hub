@@ -36,7 +36,6 @@
 #include "wifi_manager.h"
 #include "wled.h"
 #include "zb_coordinator.h"
-#include "zb_ota.h"
 
 /* partitions.csv as it is flashed, updater row included; main/CMakeLists.txt. */
 extern const uint8_t own_table_start[] asm("_binary_partition_table_full_bin_start");
@@ -93,7 +92,6 @@ void app_main(void)
     /* Shared firmware streaming ring + Zigbee device firmware, before the stacks
      * that serve it and the web server that reports it. */
     ESP_ERROR_CHECK(ota_stream_init());
-    ESP_ERROR_CHECK(zb_ota_init());
     /* The table this build was made for, so the updater it ships with is
      * trusted before that table is on flash - see ota_updater_problem. */
     ota_set_own_table(own_table_start, (size_t)(own_table_end - own_table_start));

@@ -24,7 +24,7 @@
 # updater fits in 704 KiB, so `app` gets all of that room back. A box on one of
 # those older layouts moves to this table without a cable: its updater
 # recognises them, relocates a valid `app` downward in-place when `app` moves
-# earlier, and rewrites 0x8000 once (updater/main/convert.c, cv_is_older_table).
+# earlier, and rewrites 0x8000 once (updater/main/convert.c, cv_relayout_plan).
 nvs,        data, nvs,      0x9000,   0x9000,
 phy_init,   data, phy,      0x12000,  0x1000,
 otadata,    data, ota,      0x13000,  0x2000,

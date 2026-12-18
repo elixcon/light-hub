@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { askedSince, bytesToBase64, entryApplies, newestFor, findOtaFile, trimOta, checkAgainstEntry, versionText,
+import { askedSince, bytesToBase64, entryApplies, newestFor, findOtaFile, trimOta, versionText,
   type IndexEntry, type MatchInput } from "../src/lib/zbota.ts";
 
 const entry = (over: Partial<IndexEntry> = {}): IndexEntry => ({
@@ -117,14 +117,6 @@ test("a truncated download and a file without a header are refused", () => {
   assert.throws(() => findOtaFile(f), /shorter than its OTA header/);
   assert.throws(() => findOtaFile(new Uint8Array(1000)), /no Zigbee OTA file/);
   assert.throws(() => findOtaFile(new Uint8Array(10)), /no Zigbee OTA file/);
-});
-
-test("the downloaded header must agree with the index entry", () => {
-  const h = findOtaFile(otaFile(100));
-  assert.equal(checkAgainstEntry(h, entry()), null);
-  assert.match(checkAgainstEntry(h, entry({ fileVersion: 1 })) ?? "", /version/);
-  assert.match(checkAgainstEntry(h, entry({ imageType: 1 })) ?? "", /image type/);
-  assert.match(checkAgainstEntry(h, entry({ manufacturerCode: 1 })) ?? "", /manufacturer/);
 });
 
 test("an answer counts only when it came after the ask", () => {

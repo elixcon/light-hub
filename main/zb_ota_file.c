@@ -257,7 +257,6 @@ bool zbc_ota_ibr_parse(const uint8_t *p, size_t n, zbc_ota_ibr_t *out)
         return false;
     }
     memset(out, 0, sizeof(*out));
-    out->fc              = fc;
     out->manuf_code      = rd16(p + 1);
     out->image_type      = rd16(p + 3);
     out->file_version    = rd32(p + 5);

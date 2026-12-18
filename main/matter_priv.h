@@ -61,6 +61,8 @@ bool      commission_busy();
 typedef void (*discover_done_fn)(chip::NodeId node, CHIP_ERROR err, int lamps, int remotes);
 CHIP_ERROR discover_start(chip::NodeId node, uint8_t lamp_fabric, const chip::SessionHandle & session,
                           discover_done_fn done);
+/* A device's string as a C one, cut between UTF-8 characters to fit `cap` (not 0). */
+void copy_span(char *out, size_t cap, const chip::CharSpan & in);
 
 /* --------------------------------------------------------- matter_ctl.cpp */
 
@@ -68,6 +70,8 @@ CHIP_ERROR discover_start(chip::NodeId node, uint8_t lamp_fabric, const chip::Se
 void ctl_reload_now();
 /* Marks a Matter node as reachable over the local Thread SRP network (CHIP task). */
 void note_thread_node(chip::NodeId node);
+/* True when `node` has registered with the hub's own Thread SRP server. */
+bool node_on_local_srp(chip::NodeId node);
 /* Copies an active CASE session handle for `node` if matter_ctl already holds one. */
 bool node_active_session(chip::NodeId node, chip::SessionHolder & out);
 

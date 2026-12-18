@@ -58,10 +58,10 @@
 #include "matter_priv.h"
 #include "mlight_db.h"
 #include "mremote_db.h"
+#include "ota_stream.h"
 #include "sdkconfig.h"
 #include "settings.h"
 #include "thread_mgr.h"
-#include "zb_ota.h"
 
 #if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
 #include <ble/Ble.h>
@@ -651,16 +651,7 @@ void srp_poll_cb(System::Layer *, void *arg)
     node = s_p.node;
     portEXIT_CRITICAL(&s_mux);
 
-    const FabricInfo *fi = Server::GetInstance().GetFabricTable().FindFabricWithIndex(mctl::fabric_index());
-    bool srp_ready = false;
-    if (fi) {
-        char inst[40];
-        snprintf(inst, sizeof(inst), "%016" PRIX64 "-%016" PRIX64,
-                 fi->GetCompressedFabricId(), static_cast<uint64_t>(node));
-        srp_ready = (thread_mgr_srp_resolve(inst, nullptr, nullptr, nullptr, nullptr,
-                                            nullptr, 0, nullptr, nullptr) == ESP_OK);
-    }
-
+    const bool srp_ready = mctl::node_on_local_srp(node);
     if (srp_ready || esp_timer_get_time() >= s_srp_deadline_us) {
         ESP_LOGI(TAG, "Thread SRP %s for node 0x%016" PRIx64 "; starting CASE",
                  srp_ready ? "registered" : "wait elapsed", static_cast<uint64_t>(node));
@@ -1203,9 +1194,7 @@ void ble_connect_work(intptr_t arg)
         fail("could not start Bluetooth scan", err);
     }
 }
-#endif
 
-#if CONFIG_ENABLE_CHIPOBLE && CONFIG_ENABLE_ESP32_BLE_CONTROLLER
 /* In a task of its own: waits for the NimBLE host to come up. */
 void bring_up_ble(uint32_t gen)
 {
@@ -1336,40 +1325,37 @@ void find_task(void *arg)
     portEXIT_CRITICAL(&s_mux);
 
     bool found = false;
-    {
-        const int      attempts = (try_ble && qr_ble_hint) ? kFindQrBleAttempts : kFindAttempts;
-        const uint32_t window   = (try_ble && qr_ble_hint) ? kFindQrBleWindowMs : kFindWindowMs;
-        for (int attempt = 0; attempt < attempts && !found && pairing_live(gen); attempt++) {
-            mdns_result_t *results = nullptr;
-            if (mdns_query_ptr("_matterc", "_udp", window, 16, &results) != ESP_OK) {
-                vTaskDelay(pdMS_TO_TICKS(500));
+    const int      attempts = qr_ble_hint ? kFindQrBleAttempts : kFindAttempts;
+    const uint32_t window   = qr_ble_hint ? kFindQrBleWindowMs : kFindWindowMs;
+    for (int attempt = 0; attempt < attempts && !found && pairing_live(gen); attempt++) {
+        mdns_result_t *results = nullptr;
+        if (mdns_query_ptr("_matterc", "_udp", window, 16, &results) != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        for (const mdns_result_t *r = results; r && !found; r = r->next) {
+            if (!disc_matches(r, short_disc, disc) || r->port == 0) {
                 continue;
             }
-            for (const mdns_result_t *r = results; r && !found; r = r->next) {
-                if (!disc_matches(r, short_disc, disc) || r->port == 0) {
-                    continue;
-                }
-                uint8_t addr[16];
-                void   *netif = nullptr;
-                if (!pick_address(r, addr, &netif)) {
-                    continue;
-                }
-                portENTER_CRITICAL(&s_mux);
-                if (s_p.gen == gen) {
-                    memcpy(s_p.addr, addr, sizeof(addr));
-                    s_p.port    = r->port;
-                    s_p.netif   = netif;
-                    s_p.via_ble = false;
-                    s_p.found   = true;
-                    found       = true;
-                }
-                portEXIT_CRITICAL(&s_mux);
-                if (found) {
-                    ESP_LOGI(TAG, "Pairing: \"%s\" is in pairing mode", r->instance_name ? r->instance_name : "?");
-                }
+            uint8_t addr[16];
+            void   *netif = nullptr;
+            if (!pick_address(r, addr, &netif)) {
+                continue;
             }
-            mdns_query_results_free(results);
+            portENTER_CRITICAL(&s_mux);
+            if (s_p.gen == gen) {
+                memcpy(s_p.addr, addr, sizeof(addr));
+                s_p.port    = r->port;
+                s_p.netif   = netif;
+                s_p.found   = true;
+                found       = true;
+            }
+            portEXIT_CRITICAL(&s_mux);
+            if (found) {
+                ESP_LOGI(TAG, "Pairing: \"%s\" is in pairing mode", r->instance_name ? r->instance_name : "?");
+            }
         }
+        mdns_query_results_free(results);
     }
     if (found) {
         if (DeviceLayer::PlatformMgr().ScheduleWork(pase_work, (intptr_t)gen) != CHIP_NO_ERROR) {
@@ -1392,21 +1378,6 @@ void find_task(void *arg)
 constexpr int kMaxEps      = 64;
 constexpr int kMaxLamps    = CONFIG_ZBC_MAX_MATTER_LIGHTS;
 constexpr int kMaxSwitches = ZBC_MREMOTE_MAX_EPS;
-
-void copy_span(char *out, size_t cap, const CharSpan & in)
-{
-    size_t n = in.size() < cap - 1 ? in.size() : cap - 1;
-    /* A cut inside a UTF-8 character would leave half of it behind, so a cut
-     * backs off to the start of the character it falls in - as mctl_disc_copy
-     * does. A name that fits is copied whole: "Café" keeps its é. */
-    if (n < in.size()) {
-        while (n > 0 && ((unsigned char)in.data()[n] & 0xC0) == 0x80) {
-            n--;
-        }
-    }
-    memcpy(out, in.data(), n);
-    out[n] = '\0';
-}
 
 void drop_discoverer_soon();
 
@@ -1499,7 +1470,6 @@ private:
         size_t n = 0;
         if (phase == 1) {
             paths[n++] = AttributePathParams(Descriptor::Id, Descriptor::Attributes::DeviceTypeList::Id);
-            paths[n++] = AttributePathParams(kRootEndpointId, Descriptor::Id, Descriptor::Attributes::ServerList::Id);
         } else {
             paths[n++] = AttributePathParams(Descriptor::Id, Descriptor::Attributes::ServerList::Id);
             paths[n++] = AttributePathParams(kRootEndpointId, BasicInformation::Id);
@@ -1552,27 +1522,6 @@ private:
 
     void NoteTypes(const ConcreteDataAttributePath & path, TLV::TLVReader & data)
     {
-        if (path.mEndpointId == kRootEndpointId &&
-            path.mClusterId == Descriptor::Id &&
-            path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
-            if (path.IsListItemOperation()) {
-                ClusterId c;
-                if (Decode(data, c)) {
-                    if (c == IcdManagement::Id) basic.is_icd = true;
-                    if (c == OtaSoftwareUpdateRequestor::Id) basic.has_ota_req = true;
-                }
-                return;
-            }
-            Descriptor::Attributes::ServerList::TypeInfo::DecodableType list;
-            if (Decode(data, list)) {
-                auto it = list.begin();
-                while (it.Next()) {
-                    if (it.GetValue() == IcdManagement::Id) basic.is_icd = true;
-                    if (it.GetValue() == OtaSoftwareUpdateRequestor::Id) basic.has_ota_req = true;
-                }
-            }
-            return;
-        }
         if (path.mClusterId != Descriptor::Id || path.mAttributeId != Descriptor::Attributes::DeviceTypeList::Id) {
             return;
         }
@@ -1645,8 +1594,23 @@ private:
         return nullptr;
     }
 
-    void NoteCluster(mctl_disc_ep_t *e, ClusterId c)
+    /* Endpoint 0 says what the device is, the others what they are for. */
+    void NoteCluster(EndpointId ep, ClusterId c)
     {
+        if (ep == kRootEndpointId) {
+            basic.is_icd      |= c == IcdManagement::Id;
+            basic.has_ota_req |= c == OtaSoftwareUpdateRequestor::Id;
+            return;
+        }
+        NoteCluster(Lamp(ep), c);
+        NoteCluster(SwitchEp(ep), c);
+    }
+
+    static void NoteCluster(mctl_disc_ep_t *e, ClusterId c)
+    {
+        if (!e) {
+            return;
+        }
         e->onoff      |= c == OnOff::Id;
         e->level      |= c == LevelControl::Id;
         e->color      |= c == ColorControl::Id;
@@ -1661,23 +1625,15 @@ private:
 
     void NoteDetail(const ConcreteDataAttributePath & path, TLV::TLVReader & data)
     {
-        if (path.mEndpointId == kRootEndpointId && path.mClusterId == Descriptor::Id &&
-            path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
+        if (path.mClusterId == Descriptor::Id && path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
+            /* As with the types, a long list can arrive in pieces. */
+            ClusterId c;
+            Descriptor::Attributes::ServerList::TypeInfo::DecodableType list;
             if (path.IsListItemOperation()) {
-                ClusterId c;
-                if (Decode(data, c)) {
-                    if (c == IcdManagement::Id) basic.is_icd = true;
-                    if (c == OtaSoftwareUpdateRequestor::Id) basic.has_ota_req = true;
-                }
-            } else {
-                Descriptor::Attributes::ServerList::TypeInfo::DecodableType list;
-                if (Decode(data, list)) {
-                    auto it = list.begin();
-                    while (it.Next()) {
-                        if (it.GetValue() == IcdManagement::Id) basic.is_icd = true;
-                        if (it.GetValue() == OtaSoftwareUpdateRequestor::Id) basic.has_ota_req = true;
-                    }
-                }
+                if (Decode(data, c)) NoteCluster(path.mEndpointId, c);
+            } else if (Decode(data, list)) {
+                auto it = list.begin();
+                while (it.Next()) NoteCluster(path.mEndpointId, it.GetValue());
             }
             return;
         }
@@ -1685,13 +1641,13 @@ private:
             CharSpan s;
             switch (path.mAttributeId) {
             case BasicInformation::Attributes::VendorName::Id:
-                if (Decode(data, s)) copy_span(basic.vendor, sizeof(basic.vendor), s);
+                if (Decode(data, s)) mctl::copy_span(basic.vendor, sizeof(basic.vendor), s);
                 break;
             case BasicInformation::Attributes::ProductName::Id:
-                if (Decode(data, s)) copy_span(basic.product, sizeof(basic.product), s);
+                if (Decode(data, s)) mctl::copy_span(basic.product, sizeof(basic.product), s);
                 break;
             case BasicInformation::Attributes::NodeLabel::Id:
-                if (Decode(data, s)) copy_span(basic.label, sizeof(basic.label), s);
+                if (Decode(data, s)) mctl::copy_span(basic.label, sizeof(basic.label), s);
                 break;
             case BasicInformation::Attributes::VendorID::Id: {
                 VendorId v;
@@ -1705,7 +1661,7 @@ private:
                 if (Decode(data, basic.sw_version)) basic.sw_ver_known = true;
                 break;
             case BasicInformation::Attributes::SoftwareVersionString::Id:
-                if (Decode(data, s)) copy_span(basic.sw_version_str, sizeof(basic.sw_version_str), s);
+                if (Decode(data, s)) mctl::copy_span(basic.sw_version_str, sizeof(basic.sw_version_str), s);
                 break;
             case BasicInformation::Attributes::HardwareVersion::Id:
                 if (Decode(data, basic.hw_version)) basic.hw_ver_known = true;
@@ -1718,26 +1674,6 @@ private:
         mctl_disc_ep_t *e  = Lamp(path.mEndpointId);
         mctl_disc_ep_t *sw = SwitchEp(path.mEndpointId);
         if (!e && !sw) {
-            return;
-        }
-        if (path.mClusterId == Descriptor::Id && path.mAttributeId == Descriptor::Attributes::ServerList::Id) {
-            if (path.IsListItemOperation()) {
-                ClusterId c;
-                if (Decode(data, c)) {
-                    if (e)  NoteCluster(e, c);
-                    if (sw) NoteCluster(sw, c);
-                }
-                return;
-            }
-            Descriptor::Attributes::ServerList::TypeInfo::DecodableType list;
-            if (Decode(data, list)) {
-                auto it = list.begin();
-                while (it.Next()) {
-                    const ClusterId c = it.GetValue();
-                    if (e)  NoteCluster(e, c);
-                    if (sw) NoteCluster(sw, c);
-                }
-            }
             return;
         }
         if (sw && path.mClusterId == Switch::Id) {
@@ -1760,7 +1696,7 @@ private:
             path.mAttributeId == FixedLabel::Attributes::LabelList::Id) {
             auto apply_lbl = [sw](const FixedLabel::Structs::LabelStruct::DecodableType & item) {
                 if (!sw->sw_label[0] && !item.value.empty()) {
-                    copy_span(sw->sw_label, sizeof(sw->sw_label), item.value);
+                    mctl::copy_span(sw->sw_label, sizeof(sw->sw_label), item.value);
                 }
             };
             if (path.IsListItemOperation()) {
@@ -1802,13 +1738,13 @@ private:
             CharSpan s;
             switch (path.mAttributeId) {
             case BridgedDeviceBasicInformation::Attributes::NodeLabel::Id:
-                if (Decode(data, s)) copy_span(e->label, sizeof(e->label), s);
+                if (Decode(data, s)) mctl::copy_span(e->label, sizeof(e->label), s);
                 break;
             case BridgedDeviceBasicInformation::Attributes::VendorName::Id:
-                if (Decode(data, s)) copy_span(e->vendor, sizeof(e->vendor), s);
+                if (Decode(data, s)) mctl::copy_span(e->vendor, sizeof(e->vendor), s);
                 break;
             case BridgedDeviceBasicInformation::Attributes::ProductName::Id:
-                if (Decode(data, s)) copy_span(e->product, sizeof(e->product), s);
+                if (Decode(data, s)) mctl::copy_span(e->product, sizeof(e->product), s);
                 break;
             case BridgedDeviceBasicInformation::Attributes::VendorID::Id: {
                 VendorId v;
@@ -1976,6 +1912,21 @@ void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
 
 namespace mctl {
 
+void copy_span(char *out, size_t cap, const CharSpan & in)
+{
+    size_t n = in.size() < cap - 1 ? in.size() : cap - 1;
+    /* A cut inside a UTF-8 character would leave half of it behind, so a cut
+     * backs off to the start of the character it falls in - as mctl_disc_copy
+     * does. A name that fits is copied whole: "Café" keeps its é. */
+    if (n < in.size()) {
+        while (n > 0 && ((unsigned char)in.data()[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    memcpy(out, in.data(), n);
+    out[n] = '\0';
+}
+
 CHIP_ERROR discover_start(NodeId node, uint8_t lamp_fabric, const SessionHandle & session, discover_done_fn done)
 {
     if (!s_disc) {
@@ -2010,7 +1961,7 @@ esp_err_t commission_start(uint32_t pin, bool short_disc, uint16_t disc, bool tr
     portEXIT_CRITICAL(&s_mux);
 
     /* Running first, or mctl_pair_service could let go of it again at once. */
-    const bool held = zb_ota_hold();
+    const bool held = ota_stream_hold();
 
     portENTER_CRITICAL(&s_mux);
     if (!held) {
@@ -2099,7 +2050,7 @@ extern "C" void mctl_pair_service(void)
 {
     portENTER_CRITICAL(&s_mux);
     if (s_p.state != MCTL_PAIR_RUNNING && !matter_ble_is_active()) {
-        zb_ota_unhold();
+        ota_stream_unhold();
     }
     portEXIT_CRITICAL(&s_mux);
 }

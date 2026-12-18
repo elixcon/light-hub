@@ -73,6 +73,7 @@ bool      mremote_db_get(uint16_t id, zbc_mremote_t *out);
 uint16_t  mremote_db_find_by_node(uint64_t node_id);
 bool      mremote_db_get_by_node(uint64_t node_id, zbc_mremote_t *out);
 size_t    mremote_db_snapshot(zbc_mremote_t *buf, size_t max);
+size_t    mremote_db_list_ids(uint16_t *out, size_t max);
 size_t    mremote_db_count(void);
 
 esp_err_t mremote_db_erase(void);

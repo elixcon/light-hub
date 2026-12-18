@@ -22,7 +22,9 @@ typedef struct {
     uint16_t reserved;
 } mremote_blob_header_t;
 
-static zbc_mremote_t     s_rows[CONFIG_ZBC_MAX_MATTER_REMOTES];
+/* On the heap, NULL where there is none: a row is over 500 bytes, and most hubs
+ * have no remote at all or one. */
+static zbc_mremote_t    *s_rows[CONFIG_ZBC_MAX_MATTER_REMOTES];
 static SemaphoreHandle_t s_lock;
 
 #define MRDB_LOCK()   xSemaphoreTakeRecursive(s_lock, portMAX_DELAY)
@@ -31,8 +33,8 @@ static SemaphoreHandle_t s_lock;
 static zbc_mremote_t *find_by_id(uint16_t id)
 {
     for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
-        if (s_rows[i].in_use && s_rows[i].id == id) {
-            return &s_rows[i];
+        if (s_rows[i] && s_rows[i]->id == id) {
+            return s_rows[i];
         }
     }
     return NULL;
@@ -41,8 +43,8 @@ static zbc_mremote_t *find_by_id(uint16_t id)
 static zbc_mremote_t *find_by_node(uint64_t node_id)
 {
     for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
-        if (s_rows[i].in_use && s_rows[i].node_id == node_id) {
-            return &s_rows[i];
+        if (s_rows[i] && s_rows[i]->node_id == node_id) {
+            return s_rows[i];
         }
     }
     return NULL;
@@ -59,7 +61,7 @@ static esp_err_t save_locked(void)
 
     size_t used = 0;
     for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
-        used += s_rows[i].in_use;
+        used += s_rows[i] != NULL;
     }
     size_t   blob_size = sizeof(mremote_blob_header_t) + used * sizeof(zbc_mremote_t);
     uint8_t *blob      = calloc(1, blob_size);
@@ -71,8 +73,8 @@ static esp_err_t save_locked(void)
     memcpy(blob, &hdr, sizeof(hdr));
     zbc_mremote_t *out = (zbc_mremote_t *)(blob + sizeof(hdr));
     for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
-        if (s_rows[i].in_use) {
-            *out++ = s_rows[i];
+        if (s_rows[i]) {
+            *out++ = *s_rows[i];
         }
     }
 
@@ -129,18 +131,23 @@ static void load(void)
     const zbc_mremote_t *in = (const zbc_mremote_t *)(blob + sizeof(hdr));
     int loaded = 0;
     for (int i = 0; i < hdr.count && loaded < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
-        s_rows[loaded]        = in[i];
-        s_rows[loaded].in_use = true;
-        if (s_rows[loaded].ep_count > ZBC_MREMOTE_MAX_EPS) {
-            s_rows[loaded].ep_count = ZBC_MREMOTE_MAX_EPS;
+        zbc_mremote_t *row = malloc(sizeof(*row));
+        if (!row) {
+            ESP_LOGE(TAG, "No memory for a Matter remote");
+            break;
         }
-        s_rows[loaded].name[sizeof(s_rows[loaded].name) - 1]       = '\0';
-        s_rows[loaded].vendor[sizeof(s_rows[loaded].vendor) - 1]   = '\0';
-        s_rows[loaded].product[sizeof(s_rows[loaded].product) - 1] = '\0';
-        for (int e = 0; e < s_rows[loaded].ep_count; e++) {
-            s_rows[loaded].eps[e].label[ZBC_MREMOTE_LABEL_LEN - 1] = '\0';
+        *row        = in[i];
+        row->in_use = true;
+        if (row->ep_count > ZBC_MREMOTE_MAX_EPS) {
+            row->ep_count = ZBC_MREMOTE_MAX_EPS;
         }
-        loaded++;
+        row->name[sizeof(row->name) - 1]       = '\0';
+        row->vendor[sizeof(row->vendor) - 1]   = '\0';
+        row->product[sizeof(row->product) - 1] = '\0';
+        for (int e = 0; e < row->ep_count; e++) {
+            row->eps[e].label[ZBC_MREMOTE_LABEL_LEN - 1] = '\0';
+        }
+        s_rows[loaded++] = row;
     }
     free(blob);
     ESP_LOGI(TAG, "Restored %d Matter remote(s) from NVS", loaded);
@@ -155,7 +162,6 @@ esp_err_t mremote_db_init(void)
     if (!s_lock) {
         return ESP_ERR_NO_MEM;
     }
-    memset(s_rows, 0, sizeof(s_rows));
     MRDB_LOCK();
     load();
     MRDB_UNLOCK();
@@ -179,14 +185,15 @@ esp_err_t mremote_db_put(const zbc_mremote_t *in, uint16_t *out_id)
         row->flags |= keep;
         memcpy(row->name, name, sizeof(name));
     } else {
-        uint16_t next = 1;
+        uint16_t        next = 1;
+        zbc_mremote_t **slot = NULL;
         for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
-            if (!s_rows[i].in_use) {
-                if (!row) {
-                    row = &s_rows[i];
+            if (!s_rows[i]) {
+                if (!slot) {
+                    slot = &s_rows[i];
                 }
-            } else if (s_rows[i].id >= next) {
-                next = (uint16_t)(s_rows[i].id + 1);
+            } else if (s_rows[i]->id >= next) {
+                next = (uint16_t)(s_rows[i]->id + 1);
             }
         }
         if (next == 0) {
@@ -195,11 +202,14 @@ esp_err_t mremote_db_put(const zbc_mremote_t *in, uint16_t *out_id)
                 next++;
             }
         }
+        row = slot ? malloc(sizeof(*row)) : NULL;
         if (!row) {
             MRDB_UNLOCK();
-            ESP_LOGE(TAG, "Matter remote table full (%d)", CONFIG_ZBC_MAX_MATTER_REMOTES);
+            ESP_LOGE(TAG, "%s (%d)", slot ? "No memory for a Matter remote" : "Matter remote table full",
+                     CONFIG_ZBC_MAX_MATTER_REMOTES);
             return ESP_ERR_NO_MEM;
         }
+        *slot   = row;
         *row    = *in;
         row->id = next;
     }
@@ -237,13 +247,15 @@ esp_err_t mremote_db_rename(uint16_t id, const char *name)
 esp_err_t mremote_db_remove(uint16_t id)
 {
     MRDB_LOCK();
-    zbc_mremote_t *row = find_by_id(id);
-    if (!row) {
-        MRDB_UNLOCK();
-        return ESP_ERR_NOT_FOUND;
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
+        if (s_rows[i] && s_rows[i]->id == id) {
+            free(s_rows[i]);
+            s_rows[i] = NULL;
+            err       = save_locked();
+            break;
+        }
     }
-    memset(row, 0, sizeof(*row));
-    esp_err_t err = save_locked();
     MRDB_UNLOCK();
     return err;
 }
@@ -298,8 +310,24 @@ size_t mremote_db_snapshot(zbc_mremote_t *buf, size_t max)
     MRDB_LOCK();
     size_t n = 0;
     for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES && n < max; i++) {
-        if (s_rows[i].in_use) {
-            buf[n++] = s_rows[i];
+        if (s_rows[i]) {
+            buf[n++] = *s_rows[i];
+        }
+    }
+    MRDB_UNLOCK();
+    return n;
+}
+
+size_t mremote_db_list_ids(uint16_t *out, size_t max)
+{
+    if (!s_lock) {
+        return 0;
+    }
+    MRDB_LOCK();
+    size_t n = 0;
+    for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES && n < max; i++) {
+        if (s_rows[i]) {
+            out[n++] = s_rows[i]->id;
         }
     }
     MRDB_UNLOCK();
@@ -314,7 +342,7 @@ size_t mremote_db_count(void)
     MRDB_LOCK();
     size_t n = 0;
     for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
-        n += s_rows[i].in_use;
+        n += s_rows[i] != NULL;
     }
     MRDB_UNLOCK();
     return n;
@@ -326,7 +354,10 @@ esp_err_t mremote_db_erase(void)
         return ESP_OK;
     }
     MRDB_LOCK();
-    memset(s_rows, 0, sizeof(s_rows));
+    for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_REMOTES; i++) {
+        free(s_rows[i]);
+        s_rows[i] = NULL;
+    }
     esp_err_t err = save_locked();
     MRDB_UNLOCK();
     return err;

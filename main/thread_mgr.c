@@ -90,7 +90,6 @@ static thread_dnssd_match_t thread_dnssd_classify(const char *full_name, const c
 #include "esp_openthread_netif_glue.h"
 #include "esp_openthread_types.h"
 #include "esp_random.h"
-#include "esp_vfs_eventfd.h"
 #include "openthread/border_router.h"
 #include "openthread/dataset.h"
 #include "openthread/dataset_ftd.h"
@@ -338,16 +337,6 @@ static void ot_task_main(void *arg)
         },
     };
 
-    esp_vfs_eventfd_config_t eventfd_cfg = { .max_fds = 4 };
-    esp_err_t ev_err = esp_vfs_eventfd_register(&eventfd_cfg);
-    if (ev_err != ESP_OK && ev_err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "eventfd register failed: %s", esp_err_to_name(ev_err));
-        esp_ieee802154_mux_unlock_channel();
-        s_task_created = false;
-        vTaskDelete(NULL);
-        return;
-    }
-
     /* Note: in ESP-IDF v6, esp_openthread_init() -> esp_openthread_platform_init()
      * initializes the OpenThread lock itself; calling esp_openthread_lock_init()
      * beforehand would make esp_openthread_init() fail with ESP_ERR_INVALID_STATE. */
@@ -452,11 +441,6 @@ bool thread_mgr_is_started(void)
 bool thread_mgr_is_attached(void)
 {
     return s_active && s_cached_role >= (uint8_t)OT_DEVICE_ROLE_CHILD;
-}
-
-void *thread_mgr_get_lwip_netif(void)
-{
-    return s_ot_netif ? esp_netif_get_netif_impl(s_ot_netif) : NULL;
 }
 
 void thread_mgr_get_status(thread_status_t *out)
@@ -570,7 +554,7 @@ esp_err_t thread_mgr_migrate_channel(uint8_t new_ch, uint32_t delay_ms)
     return err == OT_ERROR_NONE ? ESP_OK : ESP_FAIL;
 }
 
-void thread_mgr_confirm_channel(uint8_t zb_ch)
+static void confirm_channel(uint8_t zb_ch)
 {
     if (zb_ch < 11 || zb_ch > 26) {
         return;
@@ -592,6 +576,12 @@ void thread_mgr_confirm_channel(uint8_t zb_ch)
         }
         esp_openthread_lock_release();
     }
+}
+
+void thread_mgr_follow(uint8_t channel, uint16_t zb_pan_id)
+{
+    confirm_channel(channel);
+    (void)thread_mgr_start(channel, zb_pan_id);   /* nothing to do once it runs */
 }
 
 static int ot_addr_rank(const otIp6Address *a)
@@ -719,6 +709,10 @@ void thread_mgr_set_matter_service(uint64_t compressed_fabric_id, uint64_t own_n
 
 #else
 
+#if CONFIG_IEEE802154_RADIO_MUX
+#include "esp_ieee802154_mux.h"
+#endif
+
 esp_err_t thread_mgr_start(uint8_t channel, uint16_t zb_pan_id)
 {
     (void)channel;
@@ -738,11 +732,6 @@ bool thread_mgr_is_started(void)
 bool thread_mgr_is_attached(void)
 {
     return false;
-}
-
-void *thread_mgr_get_lwip_netif(void)
-{
-    return NULL;
 }
 
 void thread_mgr_get_status(thread_status_t *out)
@@ -766,9 +755,14 @@ esp_err_t thread_mgr_migrate_channel(uint8_t new_ch, uint32_t delay_ms)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-void thread_mgr_confirm_channel(uint8_t zb_ch)
+void thread_mgr_follow(uint8_t channel, uint16_t zb_pan_id)
 {
-    (void)zb_ch;
+    (void)zb_pan_id;
+#if CONFIG_IEEE802154_RADIO_MUX
+    esp_ieee802154_mux_lock_channel(channel);
+#else
+    (void)channel;
+#endif
 }
 
 esp_err_t thread_mgr_srp_resolve(const char *instance_name,

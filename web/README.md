@@ -73,8 +73,9 @@ then edited. Re-running `add` over them would undo this:
 - `src/lib/zbota.ts`, `zbota.svelte.ts` - Zigbee device firmware: matching the
   Zigbee2MQTT index, downloading, unwrapping and uploading.
 - `src/lib/threadota.ts`, `threadota.svelte.ts` - Thread device firmware: parsing
-  Matter `.ota` headers (mirrors `main/matter_ota_file.c`), CSA DCL checks, and
-  pushing local `.ota` file chunks.
+  Matter `.ota` headers (mirrors `main/matter_ota_file.c`) and CSA DCL checks.
+- `src/lib/pushstream.ts` - pushes a firmware file from this computer in the pieces
+  the coordinator asks for, for both of the above.
 - `src/lib/qr.ts` - the Matter pairing QR code; `test/qr.test.ts` checks it
   against vectors generated with Python `segno`.
 - `src/lib/router.svelte.ts` - hash routes (`#/groups`, `#/lights/{ieee}/{ep}`, ...).

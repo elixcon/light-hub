@@ -339,6 +339,17 @@ struct node_t {
 lamp_t s_lamps[kLamps];
 node_t s_nodes[kNodes];
 
+/* The device with that id, or null. CHIP thread, or under s_mux. */
+node_t *find_node(uint64_t node_id)
+{
+    for (auto & n : s_nodes) {
+        if (n.used && n.node_id == node_id) {
+            return &n;
+        }
+    }
+    return nullptr;
+}
+
 struct {
     uint32_t sent, failed, resent, dropped, timeouts;
 } s_stats;
@@ -415,6 +426,15 @@ bool decode(TLV::TLVReader & data, T & out)
 
 bool wifi_ready(int64_t now);
 
+/* A local Thread device was heard from: what waits for it to wake can go out. */
+void note_awake(node_t & n, bool sub_established)
+{
+    if (n.on_thread) {
+        auto sess = n.session.Get();
+        mctl::thread_ota_on_node_awake(n.node_id, sess.HasValue() ? &sess.Value() : nullptr, sub_established);
+    }
+}
+
 class NodeSub : public ReadClient::Callback
 {
 public:
@@ -434,10 +454,7 @@ public:
             changed_ = false;
             zbc_state_bump();
         }
-        if (n.on_thread) {
-            auto sess = n.session.Get();
-            mctl::thread_ota_on_node_awake(n.node_id, sess.HasValue() ? &sess.Value() : nullptr, false);
-        }
+        note_awake(n, false);
     }
 
     void NotifySubscriptionStillActive(const ReadClient &) override
@@ -446,9 +463,8 @@ public:
         portENTER_CRITICAL(&s_mux);
         n.last_seen_us = now_us();
         portEXIT_CRITICAL(&s_mux);
-        if (n.on_thread && n.is_icd) {
-            auto sess = n.session.Get();
-            mctl::thread_ota_on_node_awake(n.node_id, sess.HasValue() ? &sess.Value() : nullptr, false);
+        if (n.is_icd) {
+            note_awake(n, false);
         }
     }
 
@@ -459,10 +475,7 @@ public:
         n.sub_priming = false;
         n.retries     = 0;
         set_up(n, true);
-        if (n.on_thread) {
-            auto sess = n.session.Get();
-            mctl::thread_ota_on_node_awake(n.node_id, sess.HasValue() ? &sess.Value() : nullptr, true);
-        }
+        note_awake(n, true);
         kick();                  /* commands held for the session go now */
     }
 
@@ -997,15 +1010,9 @@ bool node_network_ready(node_t & n, int64_t now, bool wifi_ok, bool thread_ok)
     constexpr int64_t kSrpProbeIntervalUs = 10 * 1000000LL;
     if (now - n.srp_probe_us >= kSrpProbeIntervalUs) {
         n.srp_probe_us = now;
-        const FabricInfo *fi = Server::GetInstance().GetFabricTable().FindFabricWithIndex(mctl::fabric_index());
-        if (fi) {
-            char inst[40];
-            snprintf(inst, sizeof(inst), "%016" PRIX64 "-%016" PRIX64,
-                     fi->GetCompressedFabricId(), n.node_id);
-            if (thread_mgr_srp_resolve(inst, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL) == ESP_OK) {
-                mctl::note_thread_node(n.node_id);
-                return true;
-            }
+        if (mctl::node_on_local_srp(n.node_id)) {
+            mctl::note_thread_node(n.node_id);
+            return true;
         }
     }
     return false;
@@ -1275,14 +1282,10 @@ void note_thread_node(NodeId node)
 {
     bool newly = false;
     portENTER_CRITICAL(&s_mux);
-    for (auto & n : s_nodes) {
-        if (n.used && n.node_id == node) {
-            if (!n.on_thread) {
-                n.on_thread = true;
-                newly       = true;
-            }
-            break;
-        }
+    node_t *n = find_node(node);
+    if (n && !n->on_thread) {
+        n->on_thread = true;
+        newly        = true;
     }
     portEXIT_CRITICAL(&s_mux);
     if (newly) {
@@ -1292,18 +1295,26 @@ void note_thread_node(NodeId node)
     }
 }
 
+bool node_on_local_srp(NodeId node)
+{
+    const uint64_t fabric = fabric_compressed_id();
+    if (fabric == 0) {
+        return false;
+    }
+    char inst[40];
+    snprintf(inst, sizeof(inst), "%016" PRIX64 "-%016" PRIX64, fabric, static_cast<uint64_t>(node));
+    return thread_mgr_srp_resolve(inst, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, 0, nullptr, nullptr) == ESP_OK;
+}
+
 bool node_active_session(NodeId node, SessionHolder & out)
 {
-    for (auto & n : s_nodes) {
-        if (n.used && n.node_id == node && session_ready(n)) {
-            auto sess = n.session.Get();
-            if (sess.HasValue()) {
-                out.Grab(sess.Value());
-                return true;
-            }
-        }
+    node_t *n = find_node(node);
+    if (!n || !session_ready(*n)) {
+        return false;
     }
-    return false;
+    auto sess = n->session.Get();
+    return sess.HasValue() && out.Grab(sess.Value());
 }
 
 void ctl_reload_now()
@@ -1545,16 +1556,13 @@ struct rescan_req_t {
 void rescan_work(intptr_t arg)
 {
     rescan_req_t *req = reinterpret_cast<rescan_req_t *>(arg);
-    for (auto & n : s_nodes) {
-        if (n.used && n.node_id == req->node_id) {
-            if (session_ready(n)) {
-                rescan_now(n);
-            } else {
-                n.rescan          = true;
-                n.next_connect_us = 0;
-                connect(n);
-            }
-        }
+    node_t *n = find_node(req->node_id);
+    if (n && session_ready(*n)) {
+        rescan_now(*n);
+    } else if (n) {
+        n->rescan          = true;
+        n->next_connect_us = 0;
+        connect(*n);
     }
     Platform::Delete(req);
 }
@@ -1801,36 +1809,20 @@ bool mctl_remote_online(uint16_t id, int64_t *last_seen_us)
 
 bool mctl_node_is_thread(uint64_t node_id)
 {
-    if (node_id == 0) {
-        return false;
-    }
-    bool on_thread = false;
     portENTER_CRITICAL(&s_mux);
-    for (const auto & n : s_nodes) {
-        if (n.used && n.node_id == node_id) {
-            on_thread = n.on_thread;
-            break;
-        }
-    }
+    const node_t *n  = find_node(node_id);
+    const bool    is = n && n->on_thread;
     portEXIT_CRITICAL(&s_mux);
-    return on_thread;
+    return is;
 }
 
 bool mctl_node_is_icd(uint64_t node_id)
 {
-    if (node_id == 0) {
-        return false;
-    }
-    bool icd = false;
     portENTER_CRITICAL(&s_mux);
-    for (const auto & n : s_nodes) {
-        if (n.used && n.node_id == node_id) {
-            icd = n.is_icd;
-            break;
-        }
-    }
+    const node_t *n  = find_node(node_id);
+    const bool    is = n && n->is_icd;
     portEXIT_CRITICAL(&s_mux);
-    return icd;
+    return is;
 }
 
 bool mctl_has_fabric(void)
@@ -1861,6 +1853,14 @@ esp_err_t mctl_rescan_node(uint64_t node_id)
         return ESP_FAIL;
     }
     return ESP_OK;
+}
+
+void mctl_release_node(uint64_t node_id, uint8_t lamp_fabric)
+{
+    if (mlight_db_node_rows(node_id) == 0 && mremote_db_find_by_node(node_id) == 0) {
+        mctl_remove_node(node_id, lamp_fabric);
+    }
+    mctl_reload();
 }
 
 esp_err_t mctl_remove_node(uint64_t node_id, uint8_t lamp_fabric)
