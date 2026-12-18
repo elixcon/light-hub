@@ -19,16 +19,58 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 #
-# Zigbee: coordinator / router role, native 802.15.4 radio
+# Zigbee + Thread: native 802.15.4 radio with hardware Multi-PAN multiplexer
+# (components/ieee802154: MULTIPAN_0 = OpenThread, MULTIPAN_1 = Zigbee)
 #
 CONFIG_ZB_ENABLED=y
 CONFIG_ZB_ZCZR=y
+CONFIG_IEEE802154_MULTI_PAN_ENABLE=y
+CONFIG_IEEE802154_INTERFACE_NUM=2
+CONFIG_IEEE802154_RX_BUFFER_SIZE=24
+CONFIG_IEEE802154_PENDING_TABLE_SIZE=16
+
+#
+# OpenThread FTD (own local Thread network synced to Zigbee's channel, trimmed
+# via main/esp_ot_custom_config.h to fit the 4 MB flash / 512 KB SRAM budget)
+#
+CONFIG_OPENTHREAD_ENABLED=y
+CONFIG_OPENTHREAD_FTD=y
+CONFIG_OPENTHREAD_RADIO_NATIVE=y
+CONFIG_OPENTHREAD_PLATFORM_NETIF=y
+CONFIG_OPENTHREAD_BORDER_ROUTER=n
+CONFIG_OPENTHREAD_BORDER_AGENT_ENABLE=n
+CONFIG_OPENTHREAD_CLI=n
+CONFIG_OPENTHREAD_CONSOLE_ENABLE=n
+CONFIG_OPENTHREAD_DIAG=n
+CONFIG_OPENTHREAD_SRP_CLIENT=n
+CONFIG_OPENTHREAD_DNS_CLIENT=n
+CONFIG_OPENTHREAD_COMMISSIONER=n
+CONFIG_OPENTHREAD_JOINER=n
+CONFIG_OPENTHREAD_LINK_METRICS=n
+CONFIG_OPENTHREAD_CSL_ENABLE=n
+CONFIG_OPENTHREAD_RX_ON_WHEN_IDLE=n
+# Not OpenThread's default 8 KiB: measured 3.3 KB with the SRP server verifying
+# P-256 ECDSA update signatures on this stack via mbedTLS, the deepest thing it
+# does (CONFIG_ZBC_STACK_WATCH).
+CONFIG_OPENTHREAD_TASK_SIZE=6144
+CONFIG_OPENTHREAD_NUM_MESSAGE_BUFFERS=24
+CONFIG_OPENTHREAD_MLE_MAX_CHILDREN=16
+CONFIG_OPENTHREAD_TMF_ADDR_CACHE_ENTRIES=16
+CONFIG_OPENTHREAD_LOG_LEVEL_DYNAMIC=n
+CONFIG_OPENTHREAD_LOG_LEVEL_WARN=y
+CONFIG_OPENTHREAD_HEADER_CUSTOM=y
+CONFIG_OPENTHREAD_CUSTOM_HEADER_PATH="main"
+CONFIG_OPENTHREAD_CUSTOM_HEADER_FILE_NAME="esp_ot_custom_config.h"
+CONFIG_ZBC_THREAD=y
 
 #
 # Wi-Fi <-> 802.15.4 software coexistence (single-chip gateway)
 #
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
+CONFIG_ESP_WIFI_WPA3_COMPATIBLE_SUPPORT=n
+CONFIG_ESP_WIFI_GMAC_SUPPORT=n
+CONFIG_ESP_WIFI_ENABLE_SAE_PK=n
 
 #
 # Wi-Fi receive buffers
@@ -40,9 +82,14 @@ CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
 # most of the default allowance of 32, which left 4.4 KB of heap free
 # (heap_watch tasks, 2026-10-03). At 16, UDP floods of 1,000 and 3,000
 # full-size frames both stopped at +30 KB on the dev board (~1.9 KB a buffer);
-# frames past it are dropped, and TCP and Matter's MRP send them again. Must
-# stay at least CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM (10).
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+# frames past it are dropped, and TCP and Matter's MRP send them again.
+# Since Matter devices are paired over BLE it is 8, about 15 KB: BLE takes some
+# 39 KB, which left 13 KB on the dev board with Zigbee, Thread and Matter up
+# (2026-12-15), less than a burst of 16. Must stay at least the static buffers,
+# 6 instead of 10: 1.7 KB each, always held, and no fewer than the block-ack
+# window (CONFIG_ESP_WIFI_RX_BA_WIN, 6).
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
 
 #
 # Wi-Fi code in IRAM
@@ -67,10 +114,48 @@ CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_ESP_WIFI_SLP_IRAM_OPT=n
 
 #
+# Flash driver from the chip's ROM
+#
+# IDF's own copy has to be in IRAM, 10.5 KB that is heap with the ROM's. The ROM
+# cannot suspend an erase for a read (SPI_FLASH_AUTO_SUSPEND), which is not used
+# here. The updater, which writes the images, keeps IDF's driver.
+CONFIG_SPI_FLASH_ROM_IMPL=y
+
+#
 # HTTP server
 #
 CONFIG_HTTPD_MAX_URI_LEN=256
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+
+#
+# TLS (Zigbee & Thread OTA fetches, CSA DCL)
+#
+# mbedTLS and the CA bundle are already linked via wpa_supplicant. Matter OTA
+# servers (such as IKEA's ota.matter.ikea.com on Cloudflare) require TLS 1.3
+# and reject TLS 1.2 with protocol_version alert 70; the hub never hosts an
+# HTTPS server, so client-only mode saves the server state machine's flash.
+# No TLS connection stays open when idle, so keeping DYNAMIC_BUFFER off
+# allocates the 16 KiB RX + 2 KiB TX buffers once per connection and frees both
+# when the fetch finishes. Turning DYNAMIC_BUFFER on freed and re-allocated
+# 16.4 KiB on every 16 KiB TLS 1.3 record, fragmenting the heap below 16.4 KiB
+# mid-stream and failing with SSL_ALLOC_FAILED.
+CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y
+CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y
+CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN=y
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
+CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=n
+CONFIG_MBEDTLS_SELF_TEST=n
+CONFIG_MBEDTLS_X509_REMOVE_INFO=y
+CONFIG_MBEDTLS_AES_FEWER_TABLES=y
+CONFIG_MBEDTLS_CIPHER_MODE_CFB=n
+CONFIG_MBEDTLS_CIPHER_MODE_OFB=n
+CONFIG_MBEDTLS_CIPHER_MODE_XTS=n
+CONFIG_MBEDTLS_ECP_DP_SECP521R1_ENABLED=n
+CONFIG_MBEDTLS_ECP_DP_SECP256K1_ENABLED=n
+CONFIG_MBEDTLS_ECP_DP_BP256R1_ENABLED=n
+CONFIG_MBEDTLS_ECP_DP_BP384R1_ENABLED=n
+CONFIG_MBEDTLS_ECP_DP_BP512R1_ENABLED=n
 
 #
 # Hardware stack guard
@@ -94,13 +179,87 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
 
 #
-# Matter over Wi-Fi (main/matter_bridge.cpp)
+# Matter over Wi-Fi (main/matter_bridge.cpp) + on-demand BLE commissioning for
+# local Thread devices (Kajplats lights & Bilresa remotes).
 #
-# Commissioned on the network only - the board is already on Wi-Fi - so BLE
-# stays off the antenna Wi-Fi and 802.15.4 already share, and so does Thread:
-# 802.15.4 belongs to Zigbee here.
-CONFIG_BT_ENABLED=n
+# The bridge itself is commissioned over Wi-Fi (never BLE); BLE is only brought
+# up on demand in central mode during Thread device pairing and torn down right
+# after ConnectNetwork so BLE takes zero steady-state heap and stays off the
+# antenna during normal operation.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_MAX_BONDS=1
+CONFIG_BT_NIMBLE_MAX_CCCDS=4
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+CONFIG_BT_NIMBLE_SM_LEGACY=n
+CONFIG_BT_NIMBLE_SM_SC=n
+CONFIG_BT_NIMBLE_LL_CFG_FEAT_LE_ENCRYPTION=n
+CONFIG_BT_NIMBLE_HS_PVCY=n
+CONFIG_BT_NIMBLE_PROX_SERVICE=n
+CONFIG_BT_NIMBLE_ANS_SERVICE=n
+CONFIG_BT_NIMBLE_CTS_SERVICE=n
+CONFIG_BT_NIMBLE_HTP_SERVICE=n
+CONFIG_BT_NIMBLE_IPSS_SERVICE=n
+CONFIG_BT_NIMBLE_TPS_SERVICE=n
+CONFIG_BT_NIMBLE_IAS_SERVICE=n
+CONFIG_BT_NIMBLE_LLS_SERVICE=n
+CONFIG_BT_NIMBLE_SPS_SERVICE=n
+CONFIG_BT_NIMBLE_HR_SERVICE=n
+CONFIG_BT_NIMBLE_BAS_SERVICE=n
+CONFIG_BT_NIMBLE_DIS_SERVICE=n
+CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT=y
+CONFIG_BT_NIMBLE_GATTC_PROC_PREEMPTION_PROTECT=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=n
+CONFIG_BT_NIMBLE_DTM_MODE_TEST=n
+CONFIG_BT_NIMBLE_PRINT_ERR_NAME=n
+CONFIG_BT_NIMBLE_SM_SIGN_CNT=n
+CONFIG_BT_NIMBLE_CPFD_CAFD=n
+CONFIG_BT_NIMBLE_RECONFIG_MTU=n
+CONFIG_BT_NIMBLE_GATT_CACHING=n
+CONFIG_BT_NIMBLE_EXTRA_ADV_FIELDS=n
+CONFIG_BT_NIMBLE_LOW_SPEED_MODE=y
+CONFIG_BT_NIMBLE_STATIC_TO_DYNAMIC=y
+# Keep MP_RUNTIME_ALLOC off: ESP32-C6 BLE LL deinit asserts in os_mempool_mem_free
+# when tearing down NimBLE on demand with runtime mempools enabled.
+CONFIG_BT_NIMBLE_MEMPOOL_RUNTIME_ALLOC=n
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=12
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=8
+CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT=8
+CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT=16
+# Long GATT writes to this box, which it never takes: 1 KB for nothing.
+CONFIG_BT_NIMBLE_ATT_MAX_PREP_ENTRIES=4
+# A device already seen is reported again after this long, so one that goes into
+# pairing mode during the scan is found.
+CONFIG_BT_LE_SCAN_DUPL_CACHE_REFRESH_PERIOD=10
+CONFIG_BT_NIMBLE_LOG_LEVEL_ERROR=y
+CONFIG_ENABLE_CHIPOBLE=y
+CONFIG_ENABLE_ESP32_BLE_CONTROLLER=y
+CONFIG_CHIPOBLE_ENABLE_ADVERTISING_AUTOSTART=0
+CONFIG_CHIP_ENABLE_PAIRING_AUTOSTART=n
+CONFIG_USE_BLE_ONLY_FOR_COMMISSIONING=n
+
+# thread_mgr.c owns OpenThread lifecycle & channel sync; esp_matter stays on
+# Wi-Fi/lwIP and talks to local Thread devices over the ot lwIP netif.
 CONFIG_ESP_MATTER_ENABLE_OPENTHREAD=n
+CONFIG_ENABLE_MATTER_OVER_THREAD=n
+
+# Reclaim flash from CHIP debug pretty-printer, unused groupcast/telemetry,
+# and progress log strings (CHIP errors + ESP-IDF INFO/WARN stay enabled).
+CONFIG_CHIP_LOG_DEFAULT_LEVEL_EQUALS_LOG_DEFAULT_LEVEL=n
+CONFIG_CHIP_LOG_DEFAULT_LEVEL_ERROR=y
+CONFIG_CHIP_CONFIG_IM_PRETTY_PRINT=n
+CONFIG_CHIP_ENABLE_GROUPCAST=n
+CONFIG_ENABLE_WIFI_TELEMETRY=n
+CONFIG_SUPPORT_GROUPCAST_CLUSTER=n
+CONFIG_SUPPORT_OTA_SOFTWARE_UPDATE_PROVIDER_CLUSTER=y
+CONFIG_SUPPORT_OTA_SOFTWARE_UPDATE_REQUESTOR_CLUSTER=n
+CONFIG_SUPPORT_THREAD_BORDER_ROUTER_MANAGEMENT_CLUSTER=n
+CONFIG_SUPPORT_THREAD_NETWORK_DIAGNOSTICS_CLUSTER=n
+CONFIG_SUPPORT_THREAD_NETWORK_DIRECTORY_CLUSTER=n
+
 # CHIP's own minimal mDNS would bind 5353 beside the espressif/mdns component
 # wifi_manager already runs; with this off they share the one responder.
 CONFIG_USE_MINIMAL_MDNS=n
@@ -109,7 +268,7 @@ CONFIG_ENABLE_CHIP_SHELL=n
 CONFIG_CHIP_PROJECT_CONFIG="main/CHIPProjectConfig.h"
 CONFIG_ENABLE_OTA_REQUESTOR=n
 CONFIG_LWIP_IPV6_AUTOCONFIG=y
-CONFIG_LWIP_IPV6_NUM_ADDRESSES=6
+CONFIG_LWIP_IPV6_NUM_ADDRESSES=8
 CONFIG_LWIP_HOOK_IP6_ROUTE_DEFAULT=y
 CONFIG_LWIP_HOOK_ND6_GET_GW_DEFAULT=y
 CONFIG_MAX_GROUP_KEYS_PER_FABRIC=4
@@ -262,7 +421,11 @@ CONFIG_SUPPORT_ZONE_MANAGEMENT_CLUSTER=n
 #
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=5120
 CONFIG_FREERTOS_HZ=1000
-CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+# ESP-IDF adds 2560 bytes to this one and 512 to the esp_timer task's. The event
+# task's deepest path starts the setup hotspot, the timer's only notify tasks.
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=2560
+CONFIG_MDNS_TASK_STACK_SIZE=3072
 CONFIG_LWIP_LOCAL_HOSTNAME="zigbee"
 
 #
@@ -294,3 +457,4 @@ CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
 CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
 CONFIG_ESP_WIFI_SOFTAP_SAE_SUPPORT=n
 CONFIG_ESP_WIFI_NVS_ENABLED=n
+CONFIG_ESP_WIFI_ENABLE_WPA3_OWE_STA=n

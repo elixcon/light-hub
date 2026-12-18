@@ -24,13 +24,9 @@
 #define CMD_ON_OFF_OFF_WITH_EFFECT 0x40U
 
 /* IKEA's own command on the standard Scenes cluster ("tradfriArrowSingle" in
- * zigbee-herdsman): a u16 whose value 257 means the left/down side. A BILRESA
- * sends it for a double click (other values) and a triple click (257) of its
- * wheel - Zigbee2MQTT's on_double and off_double. */
+ * zigbee-herdsman): a u16 whose value 257 means the left/down side. */
 #define CMD_SCENES_IKEA_ARROW     0x07U
 
-#define CMD_LEVEL_MOVE_TO_LEVEL        0x00U
-#define CMD_LEVEL_MOVE_TO_LEVEL_ON_OFF 0x04U
 #define CMD_LEVEL_MOVE            0x01U
 #define CMD_LEVEL_STEP            0x02U
 #define CMD_LEVEL_STOP            0x03U
@@ -62,9 +58,6 @@ zb_remote_model_t remote_model(const char *model_id)
     if (strcmp(model_id, "SYMFONISK Sound Controller") == 0) {
         return ZB_REMOTE_MODEL_E1744;
     }
-    if (strcmp(model_id, "09BA") == 0) {
-        return ZB_REMOTE_MODEL_E2490;
-    }
     if (strcmp(model_id, "lumi.sensor_switch.aq2") == 0 || strcmp(model_id, "lumi.remote.b1acn01") == 0) {
         return ZB_REMOTE_MODEL_AQARA;
     }
@@ -84,7 +77,6 @@ static zb_remote_ev_t press(zb_remote_model_t model)
 {
     switch (model) {
     case ZB_REMOTE_MODEL_E1744:
-    case ZB_REMOTE_MODEL_E2490:
     case ZB_REMOTE_MODEL_AQARA:
     case ZB_REMOTE_MODEL_TUYA_BUTTON: return ZB_REMOTE_SINGLE;
     default:                          return ZB_REMOTE_CLICK;
@@ -213,21 +205,14 @@ zb_remote_ev_t remote_decode_cmd(zb_remote_model_t model, uint16_t cluster_id, u
         }
     }
 
-    /* Guarded to the one command: a real RecallScene is still not a press. On a
-     * BILRESA it is the wheel pressed twice or three times, so it belongs to the
-     * press key. On an IKEA rocker's side buttons, which zigbee-herdsman names
-     * the same command after, it is still left and right. */
+    /* Guarded to the one command: a real RecallScene is still not a press. On
+     * an IKEA rocker's side buttons ("tradfriArrowSingle"), value 257 is left/
+     * down and any other value is right/up. */
     if (cluster_id == CL_SCENES && cmd_id == CMD_SCENES_IKEA_ARROW) {
         if (len < 2 || !payload) {
             return ZB_REMOTE_NONE;
         }
         const uint16_t value = (uint16_t)(payload[0] | (payload[1] << 8));
-        if (model == ZB_REMOTE_MODEL_E2490) {
-            if (key) {
-                *key = KEY_ONOFF;
-            }
-            return value == 257 ? ZB_REMOTE_TRIPLE : ZB_REMOTE_DOUBLE;
-        }
         if (key) {
             *key = value == 257 ? KEY_DOWN : KEY_UP;
         }
@@ -321,96 +306,6 @@ bool remote_is_echo(uint16_t cluster_id, uint8_t cmd_id, int64_t since_action_us
            since_action_us >= 0 && since_action_us <= TUYA_ECHO_US;
 }
 
-/* How close the On/Off follows a level-0 frame when that zero is the click's and
- * not the wheel's (about 1 ms), and how long the restore after it may take to
- * arrive (about 100 ms). */
-#define WHEEL_GLITCH_US   (50LL * 1000)
-#define WHEEL_RESTORE_US  (250LL * 1000)
-/* How soon the next frame of the same turn follows a zero, so that the zero was
- * the wheel's: 310-330 ms while it turns and about a second against a stop.
- * Later than this, the zero ended an old turn. */
-#define WHEEL_NEXT_US     (1500LL * 1000)
-
-bool remote_wheel_frame(uint16_t cluster_id, uint8_t cmd_id, const uint8_t *payload, uint16_t len,
-                        uint8_t *level)
-{
-    if (cluster_id != CL_LEVEL ||
-        (cmd_id != CMD_LEVEL_MOVE_TO_LEVEL && cmd_id != CMD_LEVEL_MOVE_TO_LEVEL_ON_OFF) ||
-        len < 1 || !payload) {
-        return false;
-    }
-    if (level) {
-        *level = payload[0] > 254 ? 254 : payload[0];
-    }
-    return true;
-}
-
-static void wheel_apply(zb_wheel_t *st, uint8_t level)
-{
-    if (st->have && level != st->last) {
-        st->dir = level > st->last ? 1 : -1;
-    } else if (level == 0) {
-        st->dir = -1;      /* still turning down against the bottom */
-    } else if (level >= 254) {
-        st->dir = 1;       /* and up against the top */
-    }
-    /* Equal in the middle keeps the direction it had: a repeat while turning. */
-    st->last = level;
-    st->have = 1;
-}
-
-zb_remote_ev_t remote_wheel_level(zb_wheel_t *st, uint8_t level, int64_t now_us, uint8_t *key)
-{
-    if (now_us < st->quiet_until) {
-        /* The restore after a click puts the level back where it was. */
-        st->last         = level;
-        st->have         = 1;
-        st->zero_pending = 0;
-        return ZB_REMOTE_IGNORED;
-    }
-
-    bool acted = false;
-    if (st->zero_pending) {
-        st->zero_pending = 0;
-        if (now_us - st->zero_at <= WHEEL_NEXT_US) {
-            wheel_apply(st, 0);     /* no click came: that zero was the wheel's */
-            acted = true;
-        } else {
-            st->last = 0;           /* the end of an old turn; remember, do not act */
-            st->have = 1;
-        }
-    }
-
-    if (level == 0) {
-        /* Nothing can tell this apart from a click until the next frame, or the
-         * click, arrives - so wait for one of them. A turn that is really
-         * pressing against the bottom only loses a tenth of a second to it. */
-        st->zero_pending = 1;
-        st->zero_at      = now_us;
-        if (!acted) {
-            return ZB_REMOTE_IGNORED;
-        }
-    } else {
-        wheel_apply(st, level);
-    }
-
-    if (st->dir == 0) {
-        return ZB_REMOTE_IGNORED;
-    }
-    if (key) {
-        *key = st->dir > 0 ? KEY_UP : KEY_DOWN;
-    }
-    return ZB_REMOTE_HOLD_TICK;
-}
-
-void remote_wheel_note_onoff(zb_wheel_t *st, int64_t now_us)
-{
-    if (st->zero_pending && now_us - st->zero_at <= WHEEL_GLITCH_US) {
-        st->zero_pending = 0;
-        st->quiet_until  = now_us + WHEEL_RESTORE_US;
-    }
-}
-
 const char *remote_event_name(zb_remote_ev_t ev)
 {
     switch (ev) {
@@ -420,9 +315,10 @@ const char *remote_event_name(zb_remote_ev_t ev)
     case ZB_REMOTE_AGAIN:   return "click";
     case ZB_REMOTE_DOUBLE:  return "double";
     case ZB_REMOTE_TRIPLE:  return "triple";
-    /* The same word for both: to somebody learning a key, a wheel turning is a
+    /* The same word for all: to somebody learning a key, a wheel turning is a
      * hold, and the editor already knows what to do with one. */
     case ZB_REMOTE_HOLD:
+    case ZB_REMOTE_TURN:
     case ZB_REMOTE_HOLD_TICK: return "hold";
     case ZB_REMOTE_RELEASE: return "release";
     case ZB_REMOTE_IGNORED: return "ignored";

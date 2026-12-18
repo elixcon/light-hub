@@ -176,9 +176,13 @@ esp_err_t mlight_db_put(const zbc_mlight_t *in, uint16_t *out_id)
          * and curves name it by, and the name somebody gave it, are not. */
         char name[ZBC_MLIGHT_NAME_LEN];
         memcpy(name, row->name, sizeof(name));
-        const uint16_t id = row->id;
+        const uint16_t id    = row->id;
+        const uint8_t  keep  = row->flags & ZBC_MLIGHT_THREAD;
         *row = *in;
         row->id = id;
+        if (!(row->flags & ZBC_MLIGHT_BRIDGED)) {
+            row->flags |= keep;
+        }
         memcpy(row->name, name, sizeof(name));
     } else {
         uint16_t next = 1;
@@ -245,6 +249,26 @@ esp_err_t mlight_db_remove(uint16_t id)
     esp_err_t err = save_locked();
     MDB_UNLOCK();
     return err;
+}
+
+void mlight_db_mark_thread(uint64_t node_id)
+{
+    if (!s_lock || node_id == 0) {
+        return;
+    }
+    MDB_LOCK();
+    bool dirty = false;
+    for (int i = 0; i < CONFIG_ZBC_MAX_MATTER_LIGHTS; i++) {
+        if (s_rows[i].in_use && s_rows[i].node_id == node_id &&
+            !(s_rows[i].flags & ZBC_MLIGHT_BRIDGED) && !(s_rows[i].flags & ZBC_MLIGHT_THREAD)) {
+            s_rows[i].flags |= ZBC_MLIGHT_THREAD;
+            dirty = true;
+        }
+    }
+    if (dirty) {
+        (void)save_locked();
+    }
+    MDB_UNLOCK();
 }
 
 bool mlight_db_get(uint16_t id, zbc_mlight_t *out)

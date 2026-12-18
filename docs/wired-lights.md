@@ -67,7 +67,8 @@ glides the brightness it is asked for between dark and its target, and the light
 brightness curve and warmth curve give at each point on the way. A tunable-white light comes on warm
 and dim and goes out that way, whatever colour it was left at, and lights in one room fade as one: a
 light whose curve keeps it dark below 40 % joins the fade only once the room passes 40 %, and leaves
-it before. With *Warm while off* turned on, a light also ends its fade-out at its warmest white. `GET /api/status` → `wired` counts
+it before. A room switched off while Adaptive Lighting runs fades out with the mode's colour shift
+still applied. With *Warm while off* turned on, a light also ends its fade-out at its warmest white. `GET /api/status` → `wired` counts
 how regularly the fades were updated (`fade_late`, `fade_max_gap_ms`).
 
 An update that changes how wired lights are stored forgets them, and they have to be defined again

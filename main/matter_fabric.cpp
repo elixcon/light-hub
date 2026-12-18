@@ -29,6 +29,8 @@
 
 #include "esp_log.h"
 
+#include <access/AccessControl.h>
+#include <app-common/zap-generated/ids/Clusters.h>
 #include <app/server/Server.h>
 #include <credentials/CHIPCert.h>
 #include <credentials/GroupDataProvider.h>
@@ -38,6 +40,7 @@
 #include <lib/support/ScopedMemoryBuffer.h>
 
 #include "matter_priv.h"
+#include "thread_mgr.h"
 
 static const char *TAG = "mfabric";
 
@@ -205,6 +208,70 @@ CHIP_ERROR set_ipk(FabricIndex index)
     return SetSingleIpkEpochKey(Server::GetInstance().GetGroupDataProvider(), index, ByteSpan(s_st.ipk), cfidSpan);
 }
 
+/* Narrow ACL on our controller fabric: grants Operate access ONLY to the
+ * OtaSoftwareUpdateProvider cluster (0x0029) on Endpoint 0 so local Thread
+ * devices can call QueryImage / ApplyUpdateRequest / NotifyUpdateApplied while
+ * all bridged lights and root configuration clusters remain inaccessible. */
+void ensure_ota_acl(FabricIndex index)
+{
+#if CONFIG_ZBC_THREAD
+    using namespace chip::Access;
+    AccessControl & ac = GetAccessControl();
+
+    AccessControl::EntryIterator it;
+    if (ac.Entries(index, it) == CHIP_NO_ERROR) {
+        AccessControl::Entry e;
+        while (it.Next(e) == CHIP_NO_ERROR) {
+            AuthMode  am   = AuthMode::kNone;
+            Privilege priv = Privilege::kView;
+            size_t    ns = 0, nt = 0;
+            if (e.GetAuthMode(am) == CHIP_NO_ERROR && am == AuthMode::kCase &&
+                e.GetPrivilege(priv) == CHIP_NO_ERROR && priv == Privilege::kOperate &&
+                e.GetSubjectCount(ns) == CHIP_NO_ERROR && ns == 0 &&
+                e.GetTargetCount(nt) == CHIP_NO_ERROR && nt == 1) {
+                AccessControl::Entry::Target t;
+                if (e.GetTarget(0, t) == CHIP_NO_ERROR &&
+                    t.flags == (AccessControl::Entry::Target::kCluster |
+                                AccessControl::Entry::Target::kEndpoint) &&
+                    t.cluster == app::Clusters::OtaSoftwareUpdateProvider::Id &&
+                    t.endpoint == kRootEndpointId) {
+                    return;
+                }
+            }
+        }
+    }
+
+    AccessControl::Entry e;
+    CHIP_ERROR err = ac.PrepareEntry(e);
+    if (err == CHIP_NO_ERROR) {
+        AccessControl::Entry::Target t = {};
+        t.flags    = AccessControl::Entry::Target::kCluster | AccessControl::Entry::Target::kEndpoint;
+        t.cluster  = app::Clusters::OtaSoftwareUpdateProvider::Id;
+        t.endpoint = kRootEndpointId;
+        err = e.SetAuthMode(AuthMode::kCase);
+        if (err == CHIP_NO_ERROR) err = e.SetFabricIndex(index);
+        if (err == CHIP_NO_ERROR) err = e.SetPrivilege(Privilege::kOperate);
+        if (err == CHIP_NO_ERROR) err = e.AddTarget(nullptr, t);
+        if (err == CHIP_NO_ERROR) err = ac.CreateEntry(nullptr, index, nullptr, e);
+    }
+    if (err == CHIP_NO_ERROR) {
+        ESP_LOGI(TAG, "Installed scoped OTA Provider ACL on our fabric %u", index);
+    } else {
+        ESP_LOGW(TAG, "Could not install OTA Provider ACL on fabric %u: %" CHIP_ERROR_FORMAT, index, err.Format());
+    }
+#else
+    (void)index;
+#endif
+}
+
+void advertise_on_thread(FabricIndex index)
+{
+    const FabricInfo * fi = Server::GetInstance().GetFabricTable().FindFabricWithIndex(index);
+    if (fi) {
+        thread_mgr_set_matter_service(fi->GetCompressedFabricId(), s_st.node_id, CHIP_PORT);
+    }
+}
+
 } // namespace
 
 namespace mctl {
@@ -226,6 +293,8 @@ void fabric_load()
     s_index   = s_have_st ? find_ours() : kUndefinedFabricIndex;
     if (s_index != kUndefinedFabricIndex) {
         ESP_LOGI(TAG, "Our fabric is index %u, node 0x%016llx", s_index, (unsigned long long)s_st.node_id);
+        ensure_ota_acl(s_index);
+        advertise_on_thread(s_index);
     } else if (s_have_st) {
         ESP_LOGW(TAG, "Our root key is stored but its fabric is gone; it is made again at the next pairing");
     }
@@ -331,6 +400,8 @@ CHIP_ERROR fabric_ensure()
     }
     s_index    = index;
     s_error[0] = '\0';
+    ensure_ota_acl(index);
+    advertise_on_thread(index);
     ESP_LOGI(TAG, "Made our fabric: index %u, fabric 0x%016llx, node 0x%016llx", index,
              (unsigned long long)s_st.fabric_id, (unsigned long long)s_st.node_id);
     return CHIP_NO_ERROR;
@@ -349,6 +420,15 @@ FabricIndex fabric_index()
 NodeId fabric_own_node()
 {
     return s_index != kUndefinedFabricIndex ? s_st.node_id : kUndefinedNodeId;
+}
+
+uint64_t fabric_compressed_id()
+{
+    if (s_index == kUndefinedFabricIndex) {
+        return 0;
+    }
+    const FabricInfo * fi = Server::GetInstance().GetFabricTable().FindFabricWithIndex(s_index);
+    return fi ? fi->GetCompressedFabricId() : 0;
 }
 
 uint16_t fabric_vendor_id()

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { rankChannels, verdict, overlaps, spillDb, wifiBand, median, zigbeeMhz, FREE_MARGIN_DB,
+import { moveWarning, silentLights, rankChannels, verdict, overlaps, spillDb, wifiBand, median, zigbeeMhz, FREE_MARGIN_DB,
   type WifiAp, type EnergyReading } from "../src/lib/channels.ts";
 
 /* A quiet band as the dev board measured it, four scans a channel. */
@@ -126,4 +126,29 @@ test("verdicts", () => {
   /* Nothing free at all. */
   const r3 = best([3, 8, 12].map((ch) => ({ ssid: "home", rssi: -50, channel: ch, second: "above" as const })), { ownSsid: "home" });
   if (!r3[0].free) assert.match(verdict(r3), /^No channel is free/);
+});
+
+const dev = (name: string, online: boolean, features: string[], extra = {}) =>
+  ({ name, online, endpoints: [{ features }], ...extra }) as Parameters<typeof silentLights>[0][number];
+
+test("a move names the lights that would miss it", () => {
+  const devices = [
+    dev("Lit", true, ["onoff", "brightness"]),
+    dev("Dark", false, ["onoff", "brightness"], { source: "matter" }),
+    dev("Relay", false, ["onoff"], { source: "zigbee" }),
+    dev("Wired", false, ["onoff"], { source: "gpio" }),
+    dev("Reset", false, ["onoff"], { source: "matter", needs_pairing: true }),
+    dev("Remote", false, ["switch"]),
+    dev("Motion", false, ["motion"]),
+  ];
+  assert.deepEqual(silentLights(devices), ["Dark", "Relay"]);
+  assert.match(moveWarning(11, 20, true, devices), /from channel 11 to 20\?[^]*stays on channel 11[^]*Not answering right now: Dark, Relay\./);
+  assert.doesNotMatch(moveWarning(11, 20, true, devices.slice(0, 1)), /Not answering/);
+  const many = Array.from({ length: 7 }, (_, i) => dev(`L${i + 1}`, false, ["onoff"]));
+  assert.match(moveWarning(11, 20, true, many), /: L1, L2, L3, L4, L5 and 2 more\./);
+});
+
+test("a move speaks of Thread only where it runs", () => {
+  assert.match(moveWarning(11, 20, true, []), /Zigbee and Thread networks[^]*Matter lamps on Thread too[^]*Thread remotes possibly/);
+  assert.doesNotMatch(moveWarning(11, 20, false, []), /Thread/);
 });

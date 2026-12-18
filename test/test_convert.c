@@ -55,24 +55,36 @@ static void make_table(uint8_t *bin, const cv_part_t *rows, int n)
 }
 
 #define MB (1024u * 1024u)
-#define UPDATER_LEN 0xC6000u   /* about what the updater builds to */
+#define UPDATER_LEN 0xA6000u   /* about what the updater builds to */
 
-/* partitions.csv */
+/* partitions.csv (704 KiB updater, 3264 KiB app) */
 static const cv_part_t OURS[] = {
     { "nvs", 1, 0x02, 0x9000, 0x9000 },       { "phy_init", 1, 0x01, 0x12000, 0x1000 },
     { "otadata", 1, 0x00, 0x13000, 0x2000 },  { "nvs_matter", 1, 0x02, 0x15000, 0xA000 },
-    { "zb_fct", 1, 0x81, 0x1F000, 0x400 },    { "updater", 0, 0x00, 0x20000, 0x100000 },
-    { "app", 0, 0x10, 0x120000, 0x260000 },   { "zb_ota", 0x40, 0x00, 0x380000, 0x80000 },
+    { "zb_fct", 1, 0x81, 0x1F000, 0x400 },    { "updater", 0, 0x00, 0x20000, 0xB0000 },
+    { "app", 0, 0x10, 0xD0000, 0x330000 },
 };
-/* partitions.csv before zb_ota was cut from the end of app */
-static const cv_part_t OURS_BEFORE_ZB_OTA[] = {
+/* ... the previous 1 MiB updater table (no zb_ota) */
+static const cv_part_t OURS_1M[] = {
     { "nvs", 1, 0x02, 0x9000, 0x9000 },       { "phy_init", 1, 0x01, 0x12000, 0x1000 },
     { "otadata", 1, 0x00, 0x13000, 0x2000 },  { "nvs_matter", 1, 0x02, 0x15000, 0xA000 },
     { "zb_fct", 1, 0x81, 0x1F000, 0x400 },    { "updater", 0, 0x00, 0x20000, 0x100000 },
     { "app", 0, 0x10, 0x120000, 0x2E0000 },
 };
-#define ZB_OTA_START 0x380000u
-#define ZB_OTA_END   0x400000u
+/* ... with the 32 KiB zb_ota it had for a while */
+static const cv_part_t OURS_32K[] = {
+    { "nvs", 1, 0x02, 0x9000, 0x9000 },       { "phy_init", 1, 0x01, 0x12000, 0x1000 },
+    { "otadata", 1, 0x00, 0x13000, 0x2000 },  { "nvs_matter", 1, 0x02, 0x15000, 0xA000 },
+    { "zb_fct", 1, 0x81, 0x1F000, 0x400 },    { "updater", 0, 0x00, 0x20000, 0x100000 },
+    { "app", 0, 0x10, 0x120000, 0x2D8000 },   { "zb_ota", 0x40, 0x00, 0x3F8000, 0x8000 },
+};
+/* ... and with the 512 KiB one of every release up to v0.6.0 */
+static const cv_part_t OURS_512K[] = {
+    { "nvs", 1, 0x02, 0x9000, 0x9000 },       { "phy_init", 1, 0x01, 0x12000, 0x1000 },
+    { "otadata", 1, 0x00, 0x13000, 0x2000 },  { "nvs_matter", 1, 0x02, 0x15000, 0xA000 },
+    { "zb_fct", 1, 0x81, 0x1F000, 0x400 },    { "updater", 0, 0x00, 0x20000, 0x100000 },
+    { "app", 0, 0x10, 0x120000, 0x260000 },   { "zb_ota", 0x40, 0x00, 0x380000, 0x80000 },
+};
 /* ESPHome, ESP-IDF framework, 4 MB */
 static const cv_part_t ESPHOME_IDF[] = {
     { "otadata", 1, 0x00, 0x9000, 0x2000 },   { "phy_init", 1, 0x01, 0xB000, 0x1000 },
@@ -148,15 +160,6 @@ static void invariants(const char *name, const cv_plan_t *p, const cv_part_t *ol
     }
     CHECK(p->n_before + p->n_after == data, "%s: %d+%d erases for %d data partitions\n", name, p->n_before,
           p->n_after, data);
-    /* zb_ota lies in ESPHome's second app slot. Erasing it would be erasing the
-     * running updater there, and it needs no erasing: its content is CRC-gated. */
-    const cv_range_t zb_ota = { ZB_OTA_START, ZB_OTA_END };
-    for (int i = 0; i < p->n_before; i++) {
-        CHECK(!cv_overlap(p->erase_before[i], zb_ota), "%s: erases zb_ota before the switch\n", name);
-    }
-    for (int i = 0; i < p->n_after; i++) {
-        CHECK(!cv_overlap(p->erase_after[i], zb_ota), "%s: erases zb_ota after the switch\n", name);
-    }
 }
 
 /* A copy of a table with one row changed. */
@@ -168,62 +171,90 @@ static int with_row(cv_part_t *out, const cv_part_t *rows, int n, const char *la
     return n;
 }
 
-static void relayout(void)
+static void older_table(void)
 {
     cv_part_t t[CV_MAX_PARTS];
     int       n;
-    const int nb = N(OURS_BEFORE_ZB_OTA);
-    const int nn = N(OURS);
+    const int nn  = N(OURS);
+    const int n1m = N(OURS_1M);
+    const int n32 = N(OURS_32K);
+    const int n5  = N(OURS_512K);
 
-    CHECK(cv_relayout_check(OURS, nn, OURS_BEFORE_ZB_OTA, nb, 1901760) == CV_RELAYOUT_GO,
-          "the older table with today's coordinator is rewritten\n");
-    CHECK(cv_relayout_check(OURS, nn, OURS_BEFORE_ZB_OTA, nb, 0) == CV_RELAYOUT_GO,
-          "the older table with no coordinator is rewritten\n");
-    CHECK(cv_relayout_check(OURS, nn, OURS_BEFORE_ZB_OTA, nb, 0x260000) == CV_RELAYOUT_GO,
-          "a coordinator exactly the new size still fits\n");
-    CHECK(cv_relayout_check(OURS, nn, OURS_BEFORE_ZB_OTA, nb, 0x260001) == CV_RELAYOUT_KEEP,
-          "a coordinator longer than the new app keeps the old table\n");
+    cv_relayout_t rel = cv_relayout_plan(OURS, nn, OURS_1M, n1m);
+    CHECK(rel.ok, "the previous 1 MiB updater table\n");
+    CHECK(rel.old_app_addr == 0x120000 && rel.old_app_size == 0x2E0000 &&
+              rel.new_app_addr == 0xD0000 && rel.new_app_size == 0x330000 &&
+              rel.new_upd_addr == 0x20000 && rel.new_upd_size == 0xB0000,
+          "1 MiB -> 704 KiB relayout geometry\n");
 
-    CHECK(cv_relayout_check(OURS, nn, OURS, nn, 0) == CV_RELAYOUT_NOT_OURS, "the same table is not a relayout\n");
-    CHECK(cv_relayout_check(OURS_BEFORE_ZB_OTA, nb, OURS, nn, 0) == CV_RELAYOUT_NOT_OURS,
-          "growing app back over zb_ota is not a relayout\n");
-    CHECK(cv_relayout_check(OURS, nn, ESPHOME_IDF, N(ESPHOME_IDF), 0) == CV_RELAYOUT_NOT_OURS, "ESPHome IDF\n");
-    CHECK(cv_relayout_check(OURS, nn, ESPHOME_ARDUINO, N(ESPHOME_ARDUINO), 0) == CV_RELAYOUT_NOT_OURS,
-          "ESPHome Arduino\n");
-    CHECK(cv_relayout_check(OURS, -1, OURS_BEFORE_ZB_OTA, nb, 0) == CV_RELAYOUT_NOT_OURS, "no embedded table\n");
-    CHECK(cv_relayout_check(OURS, nn, OURS_BEFORE_ZB_OTA, -1, 0) == CV_RELAYOUT_NOT_OURS, "no flash table\n");
+    rel = cv_relayout_plan(OURS, nn, OURS_32K, n32);
+    CHECK(rel.ok && rel.old_app_addr == 0x120000 && rel.new_app_addr == 0xD0000 && rel.new_app_size == 0x330000,
+          "the table with the 32 KiB zb_ota\n");
 
-    /* Every change to a kept row makes it someone else's table. */
-    n = with_row(t, OURS_BEFORE_ZB_OTA, nb, "nvs", (cv_part_t){ "nvs", 1, 0x02, 0x9000, 0x6000 });
-    CHECK(cv_relayout_check(OURS, nn, t, n, 0) == CV_RELAYOUT_NOT_OURS, "nvs of another size\n");
-    n = with_row(t, OURS_BEFORE_ZB_OTA, nb, "otadata", (cv_part_t){ "otadata", 1, 0x00, 0xD000, 0x2000 });
-    CHECK(cv_relayout_check(OURS, nn, t, n, 0) == CV_RELAYOUT_NOT_OURS, "otadata elsewhere\n");
-    n = with_row(t, OURS_BEFORE_ZB_OTA, nb, "zb_fct", (cv_part_t){ "zb_fct", 1, 0x82, 0x1F000, 0x400 });
-    CHECK(cv_relayout_check(OURS, nn, t, n, 0) == CV_RELAYOUT_NOT_OURS, "zb_fct of another subtype\n");
-    n = with_row(t, OURS_BEFORE_ZB_OTA, nb, "updater", (cv_part_t){ "updater", 0, 0x00, 0x20000, 0xC0000 });
-    CHECK(cv_relayout_check(OURS, nn, t, n, 0) == CV_RELAYOUT_NOT_OURS, "a smaller updater\n");
-    n = with_row(t, OURS_BEFORE_ZB_OTA, nb, "phy_init", (cv_part_t){ "phy", 1, 0x01, 0x12000, 0x1000 });
-    CHECK(cv_relayout_check(OURS, nn, t, n, 0) == CV_RELAYOUT_NOT_OURS, "a renamed row\n");
-    n = with_row(t, OURS_BEFORE_ZB_OTA, nb, "app", (cv_part_t){ "app", 0, 0x10, 0x110000, 0x2F0000 });
-    CHECK(cv_relayout_check(OURS, nn, t, n, 0) == CV_RELAYOUT_NOT_OURS, "app at another offset\n");
-    n = with_row(t, OURS_BEFORE_ZB_OTA, nb, "app", (cv_part_t){ "ota_0", 0, 0x10, 0x120000, 0x2E0000 });
-    CHECK(cv_relayout_check(OURS, nn, t, n, 0) == CV_RELAYOUT_NOT_OURS, "app under another label\n");
-    n = with_row(t, OURS_BEFORE_ZB_OTA, nb, "app", (cv_part_t){ "app", 0, 0x11, 0x120000, 0x2E0000 });
-    CHECK(cv_relayout_check(OURS, nn, t, n, 0) == CV_RELAYOUT_NOT_OURS, "app as ota_1\n");
+    rel = cv_relayout_plan(OURS, nn, OURS_512K, n5);
+    CHECK(rel.ok && rel.old_app_addr == 0x120000 && rel.new_app_addr == 0xD0000 && rel.new_app_size == 0x330000,
+          "the table with the 512 KiB zb_ota\n");
 
-    /* A row the old table did not have must sit in what app gave up. */
-    n = with_row(t, OURS, nn, "zb_ota", (cv_part_t){ "zb_ota", 0x40, 0x00, 0x378000, 0x80000 });
-    CHECK(cv_relayout_check(t, n, OURS_BEFORE_ZB_OTA, nb, 0) == CV_RELAYOUT_NOT_OURS, "a new row over the new app\n");
-    n = with_row(t, OURS, nn, "zb_ota", (cv_part_t){ "zb_ota", 0x40, 0x00, 0x380000, 0x81000 });
-    CHECK(cv_relayout_check(t, n, OURS_BEFORE_ZB_OTA, nb, 0) == CV_RELAYOUT_NOT_OURS, "a new row past the old app\n");
-    n = with_row(t, OURS, nn, "zb_ota", (cv_part_t){ "zb_ota", 0x40, 0x00, 0x1F400, 0xC00 });
-    CHECK(cv_relayout_check(t, n, OURS_BEFORE_ZB_OTA, nb, 0) == CV_RELAYOUT_NOT_OURS, "a new row in a gap elsewhere\n");
+    rel = cv_relayout_plan(OURS_1M, n1m, OURS_32K, n32);
+    CHECK(rel.ok && rel.old_app_addr == rel.new_app_addr, "zb_ota drop with same updater size\n");
 
-    /* Two old rows under one label cannot both be kept. */
-    cv_part_t dup[CV_MAX_PARTS];
-    memcpy(dup, OURS_BEFORE_ZB_OTA, sizeof(OURS_BEFORE_ZB_OTA));
-    dup[nb] = OURS_BEFORE_ZB_OTA[0];
-    CHECK(cv_relayout_check(OURS, nn, dup, nb + 1, 0) == CV_RELAYOUT_NOT_OURS, "a duplicated old row\n");
+    /* The order of the rows does not matter. */
+    for (int i = 0; i < n5; i++) {
+        t[i] = OURS_512K[n5 - 1 - i];
+    }
+    CHECK(cv_relayout_plan(OURS, nn, t, n5).ok, "the same rows in another order\n");
+    for (int i = 0; i < n1m; i++) {
+        t[i] = OURS_1M[n1m - 1 - i];
+    }
+    CHECK(cv_relayout_plan(OURS, nn, t, n1m).ok, "1 MiB table in another order\n");
+
+    CHECK(!cv_relayout_plan(OURS, nn, OURS, nn).ok, "the same table is not an older one\n");
+    CHECK(!cv_relayout_plan(OURS_1M, n1m, OURS, nn).ok, "cannot grow updater / shrink app\n");
+    CHECK(!cv_relayout_plan(OURS_32K, n32, OURS, nn).ok, "nothing to add to a newer table\n");
+    CHECK(!cv_relayout_plan(OURS_32K, n32, OURS_512K, n5).ok, "a table that keeps a zb_ota\n");
+    CHECK(!cv_relayout_plan(OURS, nn, ESPHOME_IDF, N(ESPHOME_IDF)).ok, "ESPHome IDF\n");
+    CHECK(!cv_relayout_plan(OURS, nn, ESPHOME_ARDUINO, N(ESPHOME_ARDUINO)).ok, "ESPHome Arduino\n");
+    CHECK(!cv_relayout_plan(OURS, nn, SHELLY_GEN4, N(SHELLY_GEN4)).ok, "Shelly Gen4\n");
+    CHECK(!cv_relayout_plan(OURS, -1, OURS_512K, n5).ok, "no embedded table\n");
+    CHECK(!cv_relayout_plan(OURS, nn, OURS_512K, -1).ok, "no flash table\n");
+
+    /* Every invalid change to a kept row makes it someone else's table. */
+    static const struct {
+        const char *label;
+        cv_part_t   row;
+        const char *what;
+    } other[] = {
+        { "nvs", { "nvs", 1, 0x02, 0x9000, 0x6000 }, "nvs of another size" },
+        { "otadata", { "otadata", 1, 0x00, 0xD000, 0x2000 }, "otadata elsewhere" },
+        { "zb_fct", { "zb_fct", 1, 0x82, 0x1F000, 0x400 }, "zb_fct of another subtype" },
+        { "nvs_matter", { "nvs_matter", 0x41, 0x02, 0x15000, 0xA000 }, "nvs_matter of another type" },
+        { "updater", { "updater", 0, 0x00, 0x20000, 0xA0000 }, "an old updater smaller than the new one" },
+        { "updater", { "updater", 0, 0x00, 0x30000, 0xF0000 }, "an updater starting elsewhere" },
+        { "phy_init", { "phy", 1, 0x01, 0x12000, 0x1000 }, "a renamed row" },
+        { "app", { "app", 0, 0x10, 0x110000, 0x270000 }, "app not contiguous behind updater" },
+        { "app", { "ota_0", 0, 0x10, 0x120000, 0x260000 }, "app under another label" },
+        { "app", { "app", 0, 0x11, 0x120000, 0x260000 }, "app as ota_1" },
+        { "app", { "app", 0, 0x10, 0x120000, 0x250000 }, "a gap between app and zb_ota" },
+        { "zb_ota", { "zb_ota", 0x40, 0x00, 0x380000, 0x70000 }, "a gap behind zb_ota" },
+        { "zb_ota", { "zb_ota", 0x40, 0x00, 0x390000, 0x80000 }, "zb_ota not at the end of app" },
+        { "zb_ota", { "zb_ota", 1, 0x00, 0x380000, 0x80000 }, "zb_ota of another type" },
+        { "zb_ota", { "extra", 0x40, 0x00, 0x380000, 0x80000 }, "something else behind app" },
+    };
+    for (int i = 0; i < N(other); i++) {
+        n = with_row(t, OURS_512K, n5, other[i].label, other[i].row);
+        CHECK(!cv_relayout_plan(OURS, nn, t, n).ok, "%s\n", other[i].what);
+    }
+
+    /* Non-sector-aligned shift (e.g. updater size not a 4 KiB multiple) is refused. */
+    n = with_row(t, OURS_1M, n1m, "updater", (cv_part_t){ "updater", 0, 0x00, 0x20000, 0x100800 });
+    n = with_row(t, t, n, "app", (cv_part_t){ "app", 0, 0x10, 0x120800, 0x2DF800 });
+    CHECK(!cv_relayout_plan(OURS, nn, t, n).ok, "non-sector-aligned app shift\n");
+
+    /* A row twice, in the place of another one. */
+    n = with_row(t, OURS_512K, n5, "phy_init", OURS_512K[0]);
+    CHECK(!cv_relayout_plan(OURS, nn, t, n).ok, "nvs twice and no phy_init\n");
+    n = with_row(t, OURS_512K, n5, "phy_init", OURS_512K[n5 - 1]);
+    CHECK(!cv_relayout_plan(OURS, nn, t, n).ok, "zb_ota twice\n");
 }
 
 /* A Shelly Gen4 package: its installer writes our table where our bootloader
@@ -250,7 +281,7 @@ static void shelly(void)
     CHECK(p.n_after == 2 && p.n_before == 3, "Shelly: %d before, %d after\n", p.n_before, p.n_after);
 
     /* An image too long for the factory row is refused wherever it runs. */
-    p = cv_make_plan(newt, n_new, SHELLY_GEN4, N(SHELLY_GEN4), app_0, app_1, 0x100001, 8 * MB, false);
+    p = cv_make_plan(newt, n_new, SHELLY_GEN4, N(SHELLY_GEN4), app_0, app_1, 0xB0001, 8 * MB, false);
     CHECK(p.verdict == CV_BLOCKED, "Shelly: an updater past the factory row is blocked\n");
 
     /* Running one byte short of covering it is a copy, not an "already there". */
@@ -353,7 +384,7 @@ int main(void)
     CHECK(p.verdict == CV_BLOCKED, "flash encryption\n");
     p = cv_make_plan(newt, n_new, ESPHOME_IDF, N(ESPHOME_IDF), run, other, UPDATER_LEN, 2 * MB, false);
     CHECK(p.verdict == CV_BLOCKED, "2 MB flash\n");
-    p = cv_make_plan(newt, n_new, ESPHOME_IDF, N(ESPHOME_IDF), run, other, 0x101000, 8 * MB, false);
+    p = cv_make_plan(newt, n_new, ESPHOME_IDF, N(ESPHOME_IDF), run, other, 0xB1000, 8 * MB, false);
     CHECK(p.verdict == CV_BLOCKED, "an updater bigger than its partition\n");
     p = cv_make_plan(newt, n_new, ESPHOME_IDF, -1, run, other, UPDATER_LEN, 8 * MB, false);
     CHECK(p.verdict == CV_BLOCKED, "no table on the flash\n");
@@ -391,7 +422,7 @@ int main(void)
         }
     }
 
-    relayout();
+    older_table();
     shelly();
 
     if (failures) {

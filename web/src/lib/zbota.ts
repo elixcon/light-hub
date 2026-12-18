@@ -1,7 +1,9 @@
 /* Firmware for Zigbee devices, from the Zigbee2MQTT OTA index
- * (github.com/Koenkk/zigbee-OTA). The browser does the internet part: it reads
- * the index, picks the image for a device, downloads it and strips any wrapper,
- * and uploads a plain OTA file to the coordinator, which never talks to GitHub.
+ * (github.com/Koenkk/zigbee-OTA). The browser reads the index and picks the
+ * matching URL for a device; the coordinator streams the image directly over
+ * HTTP/HTTPS Range requests through a 16 KiB buffer in its RAM. Local files
+ * picked from the user's computer are unwrapped here with trimOta() and pushed
+ * in chunks on demand.
  *
  * Pure functions only, so `npm test` runs them without a browser. The flow that
  * uses them is in zbota.svelte.ts. */
@@ -49,6 +51,10 @@ export const OTA_HEADER_MIN = 56;
  * differently, so they are shown the way they are sent. */
 export const versionText = (v: number | null | undefined) =>
   v == null ? "unknown" : `0x${(v >>> 0).toString(16).padStart(8, "0")}`;
+
+/* How long a remote is given to be woken. The coordinator holds the question
+ * for ten minutes, but somebody looking at a spinner is not. */
+export const WAKE_WAIT_MS = 90_000;
 
 /* Whether a device has asked for firmware since it was asked to, going by its
  * `queried_s_ago` - which the poll ages between answers, so a query made after
@@ -143,13 +149,11 @@ export function trimOta(buf: Uint8Array): { file: Uint8Array; header: OtaHeader 
   return { file: buf.subarray(header.offset, header.offset + header.totalSize), header };
 }
 
-/* A downloaded image against the entry it was picked from, so a changed or
- * mislabelled file is caught before it reaches a lamp. */
-export function checkAgainstEntry(h: OtaHeader, e: IndexEntry): string | null {
-  if (h.manufacturerCode !== e.manufacturerCode) return "the file is for another manufacturer than the index says";
-  if (h.imageType !== e.imageType) return "the file is for another image type than the index says";
-  if (h.fileVersion >>> 0 !== e.fileVersion >>> 0) return "the file is another version than the index says";
-  return null;
-}
-
 export const kb = (bytes: number) => `${Math.ceil(bytes / 1024)} KB`;
+
+/* Base64-encodes a short byte slice (e.g. a 56-69 byte Zigbee OTA header). */
+export function bytesToBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.byteLength; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}

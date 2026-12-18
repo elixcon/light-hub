@@ -3,7 +3,7 @@
 
 import type { MixCurvesJson } from "./mix.ts";
 
-export type Feature = "onoff" | "brightness" | "color_temp" | "color" | "switch" | "hue_buttons" | "motion" | "node";
+export type Feature = "onoff" | "brightness" | "color_temp" | "color" | "switch" | "scroll" | "hue_buttons" | "motion" | "node";
 
 export interface Endpoint {
   ep: number;
@@ -28,6 +28,10 @@ export interface Endpoint {
   /* Shown in Matter on its own, besides its rooms (POST .../ep/{ep}/matter).
    * Absent is off, the default. */
   matter?: boolean;
+  /* Matter Generic Switch metadata (when source === "matter" && features includes "switch"). */
+  switch_label?: string;
+  switch_multi_press_max?: number;
+  switch_feature_map?: number;
 }
 
 /* An end device's parent, from the coordinator's own neighbour table
@@ -112,30 +116,48 @@ export interface Device {
   vendor_id?: number;
   product_id?: number;
   bridged?: boolean;
+  thread?: boolean;
   verified?: boolean;
+  icd?: boolean;
   needs_pairing?: boolean;
 }
 
 export interface DeviceOta {
-  ep: number | null;
-  manufacturer_code: number | null;
-  image_type: number | null;
-  file_version: number | null;
+  protocol?: "zigbee" | "matter";
+  ep?: number | null;
+  manufacturer_code?: number | null;
+  image_type?: number | null;
+  file_version?: number | null;
   hw_version: number | null;
   queried_s_ago: number | null;
+  software_version?: number | null;
+  software_version_string?: string | null;
+  has_requestor?: boolean | null;
+  update_possible?: boolean | null;
+  update_state?: string | null;
+  update_progress?: number | null;
+  read_s_ago?: number | null;
 }
 
-/* The coordinator's one Zigbee device image and what is happening to it. */
-export type ZbOtaState = "no_partition" | "writing" | "idle" | "stored" | "ready" | "serving" | "stalled"
+/* The coordinator's one Zigbee device firmware stream and what is happening to it. */
+export type ZbOtaState = "fetching" | "idle" | "ready" | "serving" | "stalled"
   | "finished" | "failed";
 
 export interface ZbOtaStatus {
   state: ZbOtaState;
-  room: number;
+  /* Bytes of RAM the stream's buffer holds now; 0 while nothing is being sent. */
+  ring?: number;
+  buffered?: number;
+  source?: "url" | "push" | null;
   image: { manufacturer_code: number; image_type: number; file_version: number; stack_version: number;
-    size: number; header: string; crc: string } | null;
+    size: number; header: string } | null;
   error: string | null;
   target: string | null;
+  need_offset?: number | null;
+  need_len?: number | null;
+  fetches?: number;
+  fetch_errors?: number;
+  wait_responses?: number;
   transfer: { ieee: string; short_addr: number; from_version: number; to_version: number; device_version: number | null; offset: number;
     size: number; started_s_ago: number; progress_s_ago: number; status: number | null } | null;
   queries: number;
@@ -291,6 +313,90 @@ export interface ChannelSurveyAnswer {
   networks: { channel: number; pan_id: number; ext_pan_id: string; permit_join: boolean }[];
 }
 
+export type ThreadOtaState = "fetching" | "idle" | "ready" | "serving" | "stalled"
+  | "applying" | "finished" | "failed";
+
+export interface ThreadOtaCandidate {
+  vendor_id: number;
+  product_id: number;
+  software_version: number;
+  software_version_string: string;
+  file_size: number;
+  ota_url: string;
+  release_notes_url: string | null;
+}
+
+export interface ThreadOtaCheck {
+  state: "idle" | "checking" | "done" | "error";
+  node_id: string;
+  available: boolean;
+  error: string | null;
+  candidate: ThreadOtaCandidate | null;
+}
+
+export interface ThreadOtaStatus {
+  state: ThreadOtaState;
+  ring?: number;
+  buffered?: number;
+  source?: "url" | "push" | null;
+  image: {
+    vendor_id: number;
+    product_id: number;
+    software_version: number;
+    software_version_string: string;
+    size: number;
+    release_notes_url: string | null;
+  } | null;
+  error: string | null;
+  target: string | null;
+  need_offset?: number | null;
+  need_len?: number | null;
+  fetches?: number;
+  fetch_errors?: number;
+  wait_stalls?: number;
+  transfer: {
+    node_id: string;
+    from_version: number;
+    to_version: number;
+    to_version_string: string;
+    device_version: number | null;
+    device_version_string: string | null;
+    offset: number;
+    size: number;
+    block_size: number;
+    started_s_ago: number;
+    progress_s_ago: number;
+    status: number | null;
+  } | null;
+  check: ThreadOtaCheck | null;
+  queries: number;
+  refused: number;
+  last_query: {
+    node_id: string;
+    vendor_id: number;
+    product_id: number;
+    software_version: number;
+    s_ago: number;
+    answer: string;
+  } | null;
+}
+
+/* What a poll says of the Thread network; the rest comes with /api/matter. */
+export interface ThreadPoll {
+  running: boolean;
+  ota?: ThreadOtaStatus | null;
+}
+
+export interface ThreadStatus extends ThreadPoll {
+  role: string;
+  channel: number;
+  pan_id: string;
+  network_name: string;
+  child_count: number;
+  srp_hosts: number;
+  radio_mux?: Record<string, number | boolean>;
+}
+
 export interface Status {
   name: string;
   /* On a Light Node. */
@@ -308,6 +414,7 @@ export interface Status {
     /* On a Light Node: who it hangs off. */
     parent?: { short_addr: number; coordinator: boolean; lqi: number; rssi: number };
   };
+  thread?: ThreadPoll;
   device_count: number;
   uptime_s: number;
   version: string;
@@ -316,8 +423,10 @@ export interface Status {
     /* The updater image verifies; the coordinator hands no update to one that does not. */
     updater_valid?: boolean;
     updater_problem?: string | null;
-    /* "old" until the updater has made room for Zigbee device firmware. */
-    layout?: "current" | "old" };
+    /* "old" while the flash still has the partition earlier versions kept Zigbee
+     * device firmware in. The updater gives its KB to the coordinator's. */
+    layout?: "current" | "old";
+    layout_reclaim_kb?: number };
   heap?: { free: number; min_free: number; largest: number };
   thermal?: ThermalStatus;
   wled?: WledStatus;
@@ -405,9 +514,24 @@ export interface MatterController {
   fabric_index: number;      /* 0 until the first pairing makes it */
   fabric_error: string;
   node_id: string;
-  nodes: { node_id: string; lamps: number; online: boolean; subscribed: boolean; drops: number;
+  nodes: { node_id: string; lamps: number; remotes?: number; is_icd?: boolean; thread?: boolean; online: boolean; subscribed: boolean; drops: number;
     reports: number; last_seen_s_ago: number; down_s: number; last_error: string }[];
-  pairing: { state: MatterPairState; step: string; error: string; node_id: string; lamps: number; s_ago: number };
+  pairing: MatterPairing;
+}
+
+/* The last Matter pairing or the one running; GET /api/matter/pair is this alone. */
+export interface MatterPairing {
+  state: MatterPairState;
+  step: string;
+  error: string;
+  node_id: string;
+  lamps: number;
+  remotes?: number;
+  /* 1 once the handshake failed and was started again. */
+  retries?: number;
+  s_ago: number;
+  /* What went wrong, from the box's own log; not while one runs. */
+  log?: string[];
 }
 
 /* A device endpoint the bridge shows on its own, as GET /api/matter has it. */
@@ -443,6 +567,7 @@ export interface MatterStatus {
   manual_code: string;
   qr_code: string;
   controller?: MatterController;
+  thread?: ThreadStatus;
 }
 
 export interface AdaptiveProfile {
@@ -524,4 +649,10 @@ export interface StateUnchanged {
   auth: AuthState;
   rev: string;
   unchanged: true;
+}
+
+/* And what it answers while a Matter device is paired that may need Bluetooth,
+ * when the coordinator has no memory to spare for the rest. */
+export interface StateBusy {
+  busy: "pairing";
 }

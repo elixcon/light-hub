@@ -4,14 +4,14 @@
 import { SvelteMap } from "svelte/reactivity";
 import { api, post } from "./api.ts";
 import { toast } from "./toast.svelte.ts";
-import type { Device, Endpoint, Group, ButtonDef, RemoteEvent, Status, StateResponse, StateUnchanged, AuthState } from "./types.ts";
-
-export const IDLE_POLL = 2000, PAIR_POLL = 1000;
+import { pollGap, BUSY_POLL } from "./poll.ts";
+import type { Device, Endpoint, Group, ButtonDef, RemoteEvent, Status, StateResponse, StateBusy, StateUnchanged, AuthState } from "./types.ts";
 
 export const app = $state({
   status: null as Status | null,
   name: "Elixcon Light Hub",
   unreachable: false,
+  busy: false,               /* a Matter pairing has the memory: /api/state waits */
   firstLoad: true,
   pairing: false,
   capturing: false,   /* the button editor is listening for a remote press */
@@ -50,9 +50,11 @@ let dataAt = 0;
 const throttles = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>();
 let offEpoch = 0;                /* bumped on every explicit switch; stale nudges check it */
 let onAuth: ((a: AuthState) => void) | null = null;
+const statusHooks: ((s: Status) => void)[] = [];
 let isLocked: () => boolean = () => false;
 
 export const setAuthHooks = (poll: (a: AuthState) => void, locked: () => boolean) => { onAuth = poll; isLocked = locked; };
+export const setStatusHook = (fn: (s: Status) => void) => { statusHooks.push(fn); };
 export const getOffEpoch = () => offEpoch;
 export function setPaused(b: boolean) { paused = b; if (b) clearTimeout(timer); }
 
@@ -202,14 +204,24 @@ export function setGroupLevel(g: Group, pct: number) {
   sendThrottled(`/api/groups/${g.id}/level`, { pct }, groupInterval(g));
 }
 
+const nextPoll = (s: Status) =>
+  pollGap({ pairing: app.pairing, capturing: app.capturing, pending: pending.size > 0, ota: s.zigbee?.ota, threadOta: s.thread?.ota });
+
 export async function refresh() {
   try {
     /* One request, not three. esp_http_server answers them one at a time, so
      * three polls every two seconds queue behind each other and spend airtime
      * the Zigbee mesh needs - see /api/state. */
-    const r = await api<StateResponse | StateUnchanged>(rev ? `/api/state?rev=${encodeURIComponent(rev)}` : "/api/state");
+    const r = await api<StateResponse | StateUnchanged | StateBusy>(rev ? `/api/state?rev=${encodeURIComponent(rev)}` : "/api/state");
+    app.busy = "busy" in r;
+    if ("busy" in r) {
+      app.unreachable = false;
+      schedule(BUSY_POLL);
+      return;
+    }
     const { status, auth } = r;
     app.status = status;
+    for (const fn of statusHooks) fn(status);
     if (status.name && app.name !== status.name) {
       app.name = status.name;
       document.title = status.name;
@@ -232,6 +244,7 @@ export async function refresh() {
         for (const d of data.devices) {
           if (d.last_seen_s_ago >= 0) d.last_seen_s_ago += dtS;
           if (d.ota && d.ota.queried_s_ago != null) d.ota.queried_s_ago += dtS;
+          if (d.ota && d.ota.read_s_ago != null) d.ota.read_s_ago += dtS;
         }
         for (const e of data.remotes) e.ago_ms += dtS * 1000;
         for (const b of data.buttons) {
@@ -247,7 +260,7 @@ export async function refresh() {
       app.unreachable = false;
       app.pairing = status.zigbee.permit_join_remaining_s > 0;
       onAuth?.(auth);
-      schedule(app.pairing || app.capturing ? PAIR_POLL : IDLE_POLL);
+      schedule(nextPoll(status));
       return;
     }
     const { devices, groups, buttons, remotes } = r;
@@ -283,7 +296,7 @@ export async function refresh() {
      * that turns up on a later one is "just joined" until the page is reloaded. */
     if (app.firstLoad) for (const d of devices) seenIeee.add(d.ieee);
     app.firstLoad = false;
-    schedule(app.pairing || app.capturing ? PAIR_POLL : IDLE_POLL);
+    schedule(nextPoll(status));
   } catch {
     if (isLocked()) return;   /* the lock screen has taken over, and polls on its own */
     app.unreachable = true;

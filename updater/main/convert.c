@@ -35,6 +35,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_app_desc.h"
 #include "esp_bootloader_desc.h"
 #include "esp_efuse.h"
 #include "esp_flash.h"
@@ -43,6 +44,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include "miniz.h"
 #include "nvs_flash.h"
 
 #include "convert.h"
@@ -51,12 +53,13 @@
 static const char *TAG = "convert";
 
 /* The updater build's own table and bootloader, embedded by main/CMakeLists.txt.
- * The table is byte for byte the coordinator's full table, and the bootloader is
- * built from the same options as the coordinator's. */
-extern const uint8_t table_start[] asm("_binary_partition_table_bin_start");
-extern const uint8_t table_end[]   asm("_binary_partition_table_bin_end");
-extern const uint8_t boot_start[]  asm("_binary_bootloader_bin_start");
-extern const uint8_t boot_end[]    asm("_binary_bootloader_bin_end");
+ * The table is byte for byte the coordinator's full table (kept raw so
+ * ota_updater_problem() in main/ota.c finds it verbatim). The bootloader is
+ * zlib-compressed and inflated via ESP32-C6 ROM miniz when converting. */
+extern const uint8_t table_start[]     asm("_binary_partition_table_bin_start");
+extern const uint8_t table_end[]       asm("_binary_partition_table_bin_end");
+extern const uint8_t boot_zlib_start[] asm("_binary_bootloader_bin_zlib_start");
+extern const uint8_t boot_zlib_end[]   asm("_binary_bootloader_bin_zlib_end");
 
 /* >>> host-test region: convert-plan <<< */
 #define CV_MAX_PARTS       32
@@ -264,101 +267,123 @@ static cv_plan_t cv_make_plan(const cv_part_t *nt, int n_new, const cv_part_t *o
     return plan;
 }
 
-typedef enum {
-    CV_RELAYOUT_NOT_OURS = 0,   /* another firmware's table: that is a conversion */
-    CV_RELAYOUT_GO,             /* our own older table: rewrite the table, nothing else */
-    CV_RELAYOUT_KEEP,           /* our own older table, but the installed coordinator is longer than the new `app` */
+typedef struct {
+    bool     ok;
+    uint32_t old_app_addr;
+    uint32_t old_app_size;
+    uint32_t new_app_addr;
+    uint32_t new_app_size;
+    uint32_t new_upd_addr;
+    uint32_t new_upd_size;
 } cv_relayout_t;
 
-/* Whether the table on the flash is this project's own from before a partition
- * was cut from the end of `app`, so that writing the new table is all it takes:
+/* Whether the table on the flash is this project's own older one, and how `app`
+ * changes between them. Covers every older layout this project has shipped:
  *
- *  - `app` (the one ota_0) keeps its label and offset, and ends earlier;
- *  - every other old row is in the new table unchanged - label, type, subtype,
- *    offset and size;
- *  - every new row lies in the span `app` gave up.
+ *  - a `zb_ota` partition (type 0x40, 512 KiB or 32 KiB) cut from behind `app`;
+ *  - a larger `updater` partition (e.g. 1 MiB -> 704 KiB), moving `app` earlier;
+ *  - or both at once.
  *
- * Then nothing moves and nothing is erased: the Zigbee network, the paired
- * devices, the keys, the Wi-Fi and the Matter fabrics stay exactly where they
- * are. Anything else is not ours to rewrite this way.
- *
- * `app_image_len` is the length of the coordinator installed in the old `app`,
- * or 0 when none verifies. A table that cut through it would leave the updater
- * nothing to start, so that one waits for a shorter image (KEEP) and runs on the
- * old table meanwhile. */
-static cv_relayout_t cv_relayout_check(const cv_part_t *nt, int n_new, const cv_part_t *ot, int n_old,
-                                       uint32_t app_image_len)
+ * Every data partition keeps its exact label, type, subtype, offset and size,
+ * and `updater` stays at the same offset (0x20000) and only shrinks or stays
+ * the same size. `app` starts right behind `updater` in both tables, reaches
+ * the same end of flash (taking any removed `zb_ota`), and strictly grows.
+ * Anything else is not ours to rewrite this way. */
+static cv_relayout_t cv_relayout_plan(const cv_part_t *nt, int n_new, const cv_part_t *ot, int n_old)
 {
-    if (n_new <= 0 || n_old <= 0) {
-        return CV_RELAYOUT_NOT_OURS;
+    cv_relayout_t r = { 0 };
+    if (n_new <= 0 || n_old <= 0 || (n_old != n_new && n_old != n_new + 1)) {
+        return r;
     }
-    const cv_part_t *new_app = NULL;
-    const cv_part_t *old_app = NULL;
-    for (int i = 0; i < n_new; i++) {
-        if (nt[i].type == CV_TYPE_APP && nt[i].subtype == CV_SUBTYPE_OTA_0) {
-            if (new_app) {
-                return CV_RELAYOUT_NOT_OURS;
-            }
-            new_app = &nt[i];
-        }
-    }
-    for (int i = 0; i < n_old; i++) {
-        if (ot[i].type == CV_TYPE_APP && ot[i].subtype == CV_SUBTYPE_OTA_0) {
-            if (old_app) {
-                return CV_RELAYOUT_NOT_OURS;
-            }
-            old_app = &ot[i];
-        }
-    }
-    if (!new_app || !old_app || strcmp(new_app->label, old_app->label) != 0 || new_app->addr != old_app->addr ||
-        new_app->size >= old_app->size) {
-        return CV_RELAYOUT_NOT_OURS;
-    }
-    const cv_range_t gap = { new_app->addr + new_app->size, old_app->addr + old_app->size };
 
-    int kept = 0;
-    for (int i = 0; i < n_old; i++) {
-        if (&ot[i] == old_app) {
-            continue;
+    const cv_part_t *zb_ota = NULL;
+    if (n_old == n_new + 1) {
+        for (int i = 0; i < n_old; i++) {
+            if (strcmp(ot[i].label, "zb_ota") == 0 && ot[i].type == 0x40 && ot[i].subtype == 0x00) {
+                if (zb_ota) {
+                    return r;
+                }
+                zb_ota = &ot[i];
+            }
         }
+        if (!zb_ota || zb_ota->size == 0) {
+            return r;
+        }
+    }
+
+    const cv_part_t *old_upd = NULL, *new_upd = NULL;
+    const cv_part_t *old_app = NULL, *new_app = NULL;
+    uint32_t         used = 0;   /* bitmask of matched ot[] rows (n_old <= CV_MAX_PARTS = 32) */
+    if (n_old > CV_MAX_PARTS) {
+        return r;
+    }
+
+    for (int j = 0; j < n_new; j++) {
         const cv_part_t *match = NULL;
-        for (int j = 0; j < n_new; j++) {
-            if (&nt[j] != new_app && strcmp(nt[j].label, ot[i].label) == 0) {
-                match = &nt[j];
+        int              mi    = -1;
+        for (int i = 0; i < n_old; i++) {
+            if (&ot[i] != zb_ota && !(used & (1u << i)) && strcmp(ot[i].label, nt[j].label) == 0) {
+                match = &ot[i];
+                mi    = i;
                 break;
             }
         }
-        if (!match || match->type != ot[i].type || match->subtype != ot[i].subtype || match->addr != ot[i].addr ||
-            match->size != ot[i].size) {
-            return CV_RELAYOUT_NOT_OURS;
+        if (!match || match->type != nt[j].type || match->subtype != nt[j].subtype) {
+            return r;
         }
-        kept++;
-    }
-    int added = 0;
-    for (int j = 0; j < n_new; j++) {
-        if (&nt[j] == new_app) {
-            continue;
-        }
-        bool known = false;
-        for (int i = 0; i < n_old; i++) {
-            if (&ot[i] != old_app && strcmp(ot[i].label, nt[j].label) == 0) {
-                known = true;
+        used |= (1u << mi);
+
+        const bool is_upd = nt[j].type == CV_TYPE_APP && nt[j].subtype == CV_SUBTYPE_FACTORY &&
+                            strcmp(nt[j].label, "updater") == 0;
+        const bool is_app = nt[j].type == CV_TYPE_APP && nt[j].subtype == CV_SUBTYPE_OTA_0 &&
+                            strcmp(nt[j].label, "app") == 0;
+        if (is_upd) {
+            if (new_upd || match->addr != nt[j].addr || nt[j].size == 0 || nt[j].size > match->size) {
+                return r;
+            }
+            old_upd = match;
+            new_upd = &nt[j];
+        } else if (is_app) {
+            if (new_app) {
+                return r;
+            }
+            old_app = match;
+            new_app = &nt[j];
+        } else {
+            if (match->addr != nt[j].addr || match->size != nt[j].size) {
+                return r;
             }
         }
-        if (known) {
-            continue;
-        }
-        if (nt[j].addr < gap.start || nt[j].size > gap.end - nt[j].addr) {
-            return CV_RELAYOUT_NOT_OURS;
-        }
-        added++;
     }
-    /* Two old rows sharing a label would both have matched one new row. */
-    if (kept + added + 1 != n_new) {
-        return CV_RELAYOUT_NOT_OURS;
+
+    if (!old_upd || !new_upd || !old_app || !new_app) {
+        return r;
     }
-    return app_image_len > new_app->size ? CV_RELAYOUT_KEEP : CV_RELAYOUT_GO;
+    if (old_app->addr != old_upd->addr + old_upd->size || new_app->addr != new_upd->addr + new_upd->size) {
+        return r;
+    }
+    if (zb_ota && zb_ota->addr != old_app->addr + old_app->size) {
+        return r;
+    }
+    const uint32_t old_end = old_app->addr + old_app->size + (zb_ota ? zb_ota->size : 0);
+    const uint32_t new_end = new_app->addr + new_app->size;
+    if (new_end != old_end || new_app->size <= old_app->size || new_app->addr > old_app->addr) {
+        return r;
+    }
+    if (((old_app->addr - new_app->addr) & (CV_SECTOR - 1)) != 0) {
+        return r;
+    }
+
+    r.ok           = true;
+    r.old_app_addr = old_app->addr;
+    r.old_app_size = old_app->size;
+    r.new_app_addr = new_app->addr;
+    r.new_app_size = new_app->size;
+    r.new_upd_addr = new_upd->addr;
+    r.new_upd_size = new_upd->size;
+    return r;
 }
+
 /* >>> end host-test region: convert-plan <<< */
 
 _Static_assert(CONFIG_PARTITION_TABLE_OFFSET == CV_TABLE_OFFSET, "convert-plan assumes the table at 0x8000");
@@ -406,42 +431,104 @@ static cv_range_t range_of(const esp_partition_t *p)
 
 static bool write_verified(uint32_t addr, const uint8_t *data, size_t len);
 
-/* The coordinator installed in the old table's `app`, or 0 when none verifies. */
-static uint32_t installed_app_len(void)
+/* Verifies that a raw flash range holds a valid non-updater application image. */
+static bool verify_non_updater_app(uint32_t addr, uint32_t size, uint32_t *out_len)
 {
-    const esp_partition_t *app =
-        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-    if (!app) {
-        return 0;
-    }
-    const esp_partition_pos_t pos = { .offset = app->address, .size = app->size };
+    const esp_partition_pos_t pos = { .offset = addr, .size = size };
     esp_image_metadata_t      meta;
-    return esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) == ESP_OK ? meta.image_len : 0;
+    if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) != ESP_OK || meta.image_len == 0) {
+        return false;
+    }
+    esp_app_desc_t desc;
+    if (esp_flash_read(esp_flash_default_chip, &desc, addr + 32u, sizeof(desc)) != ESP_OK ||
+        desc.magic_word != ESP_APP_DESC_MAGIC_WORD ||
+        strncmp(desc.project_name, esp_app_get_description()->project_name, sizeof(desc.project_name)) == 0) {
+        return false;
+    }
+    if (out_len) {
+        *out_len = meta.image_len;
+    }
+    return true;
 }
 
-/* This project's own older table: bring it up to date by writing the table and
- * nothing else, then restart onto it. See cv_relayout_check. Returns only when
- * the table was not rewritten; the flash is then treated as ours, on its old
- * layout, once the old table is back at 0x8000. Returns false when neither table
- * could be written: the next restart would find no table, so nothing may
- * restart, and the updater stays reachable where it is.
- *
- * The table write is one sector and takes milliseconds, but a power cut inside
- * it leaves a device that needs a cable - the exposure the conversion's own
- * table write already accepts. Nothing before it is at risk: the updater, the
- * coordinator and every data partition stay where they are. */
-static bool relayout_older_table(size_t embedded_len, const uint8_t *old_table, size_t old_len)
+/* Copies `len` bytes downward from `src` to `dst` (`dst < src`) in chunks no
+ * larger than `src - dst`, so each erased block lies strictly below all unread
+ * source bytes. Yields briefly after each chunk to keep the task WDT happy. */
+static bool relocate_app_downward(uint32_t src, uint32_t dst, uint32_t len, uint32_t dst_part_size)
 {
-    const uint32_t      app_len = installed_app_len();
-    const cv_relayout_t r       = cv_relayout_check(s_new, s_n_new, s_old, s_n_old, app_len);
-    if (r == CV_RELAYOUT_KEEP) {
-        ESP_LOGW(TAG, "This project's older partition layout, but the installed coordinator (%" PRIu32
-                      " bytes) does not fit the new app partition; keeping the old layout",
-                 app_len);
-        return true;
+    const uint32_t delta       = src - dst;
+    const uint32_t erase_chunk = delta < 0x10000u ? delta : 0x10000u;
+    uint8_t       *buf         = malloc(CV_SECTOR);
+    if (!buf) {
+        return false;
     }
-    ESP_LOGW(TAG, "This project's older partition layout; writing the new table (coordinator %" PRIu32 " bytes)",
-             app_len);
+    bool ok = true;
+    for (uint32_t off = 0; ok && off < len; off += erase_chunk) {
+        uint32_t span = len - off;
+        if (span > erase_chunk) {
+            span = erase_chunk;
+        }
+        const uint32_t esize = cv_round_up(span);
+        ok = esp_flash_erase_region(esp_flash_default_chip, dst + off, esize) == ESP_OK;
+        for (uint32_t i = 0; ok && i < span; i += CV_SECTOR) {
+            uint32_t n = span - i < CV_SECTOR ? span - i : CV_SECTOR;
+            ok = esp_flash_read(esp_flash_default_chip, buf, src + off + i, n) == ESP_OK &&
+                 esp_flash_write(esp_flash_default_chip, buf, dst + off + i, n) == ESP_OK;
+        }
+        vTaskDelay(1);
+    }
+    free(buf);
+    if (!ok) {
+        return false;
+    }
+    uint32_t new_len = 0;
+    return verify_non_updater_app(dst, dst_part_size, &new_len) && new_len == len;
+}
+
+/* This project's own older table: bring it up to date, relocating a valid `app`
+ * downward in-place when `updater` shrank and moved `app` earlier, then write
+ * the new table at 0x8000 and restart onto it. See cv_relayout_plan.
+ *
+ * Returns only when the table was not rewritten; returns false when neither
+ * table could be written (next restart would find no table, so stay here). */
+static bool relayout_older_table(const cv_relayout_t *rel, size_t embedded_len,
+                                 const uint8_t *old_table, size_t old_len)
+{
+    if (rel->new_app_addr < rel->old_app_addr) {
+        const esp_partition_t *run = esp_ota_get_running_partition();
+        esp_image_metadata_t   upd_meta;
+        if (!run || run->address != rel->new_upd_addr) {
+            ESP_LOGE(TAG, "Relayout refused: updater not running at 0x%06" PRIx32, rel->new_upd_addr);
+            return true;
+        }
+        const esp_partition_pos_t upd_pos = { .offset = run->address, .size = run->size };
+        if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &upd_pos, &upd_meta) != ESP_OK ||
+            upd_meta.image_len == 0 || cv_round_up(upd_meta.image_len) > rel->new_upd_size) {
+            ESP_LOGE(TAG, "Relayout refused: running updater does not fit 0x%" PRIx32, rel->new_upd_size);
+            return true;
+        }
+
+        uint32_t app_len = 0;
+        if (verify_non_updater_app(rel->old_app_addr, rel->old_app_size, &app_len) && app_len <= rel->new_app_size) {
+            ESP_LOGW(TAG, "Relocating app (%" PRIu32 " bytes) from 0x%06" PRIx32 " to 0x%06" PRIx32,
+                     app_len, rel->old_app_addr, rel->new_app_addr);
+            if (!relocate_app_downward(rel->old_app_addr, rel->new_app_addr, app_len, rel->new_app_size)) {
+                ESP_LOGE(TAG, "App relocation failed");
+                esp_flash_erase_region(esp_flash_default_chip, rel->new_app_addr, CV_SECTOR);
+                if (verify_non_updater_app(rel->old_app_addr, rel->old_app_size, NULL)) {
+                    return true;   /* old app survived; keep old table */
+                }
+                /* Old app was already overwritten past delta; continue to write
+                 * the new table so the updater stays reachable for a clean upload. */
+            }
+        } else {
+            /* No valid app at the old offset: clear the first sector at the new
+             * offset so stale bytes cannot look like an app header. */
+            esp_flash_erase_region(esp_flash_default_chip, rel->new_app_addr, CV_SECTOR);
+        }
+    }
+
+    ESP_LOGW(TAG, "This project's older partition layout; writing the new table");
     for (int attempt = 0; attempt < 3; attempt++) {
         if (write_verified(CV_TABLE_OFFSET, table_start, embedded_len)) {
             ESP_LOGW(TAG, "Partition table updated; restarting onto it");
@@ -477,8 +564,9 @@ void convert_init(void)
     if (!s_foreign) {
         return;
     }
-    if (cv_relayout_check(s_new, s_n_new, s_old, s_n_old, 0) != CV_RELAYOUT_NOT_OURS) {
-        s_table_lost = !relayout_older_table(embedded_len, flash_table, sizeof(flash_table));
+    const cv_relayout_t rel = cv_relayout_plan(s_new, s_n_new, s_old, s_n_old);
+    if (rel.ok) {
+        s_table_lost = !relayout_older_table(&rel, embedded_len, flash_table, sizeof(flash_table));
         s_foreign    = false;
         return;
     }
@@ -614,6 +702,31 @@ static bool move_to_other_slot(void)
     return ok && esp_ota_end(h) == ESP_OK && esp_ota_set_boot_partition(s_other) == ESP_OK;
 }
 
+static uint8_t *unpack_bootloader(size_t *out_len)
+{
+    const size_t        cap = CONFIG_PARTITION_TABLE_OFFSET - CONFIG_BOOTLOADER_OFFSET_IN_FLASH;
+    tinfl_decompressor *dec = calloc(1, sizeof(*dec));
+    uint8_t            *buf = malloc(cap);
+    if (!dec || !buf) {
+        free(dec);
+        free(buf);
+        return NULL;
+    }
+    tinfl_init(dec);
+    size_t       in_sz  = (size_t)(boot_zlib_end - boot_zlib_start);
+    size_t       out_sz = cap;
+    tinfl_status st     = tinfl_decompress(dec, boot_zlib_start, &in_sz, buf, buf, &out_sz,
+                                           TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF |
+                                               TINFL_FLAG_COMPUTE_ADLER32);
+    free(dec);
+    if (st != TINFL_STATUS_DONE || out_sz == 0 || out_sz > cap || buf[0] != ESP_IMAGE_HEADER_MAGIC) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = out_sz;
+    return buf;
+}
+
 static void convert_task(void *arg)
 {
     (void)arg;
@@ -669,20 +782,23 @@ static void convert_task(void *arg)
     }
 
     s_phase = PH_BOOTLOADER;
-    const size_t boot_len = (size_t)(boot_end - boot_start);
-    if (boot_len > CONFIG_PARTITION_TABLE_OFFSET - CONFIG_BOOTLOADER_OFFSET_IN_FLASH) {
-        fail("the embedded bootloader does not fit before the partition table");
+    size_t   boot_len = 0;
+    uint8_t *boot_buf = unpack_bootloader(&boot_len);
+    if (!boot_buf) {
+        fail("could not unpack the embedded bootloader");
         goto out;
     }
-    if (flash_equals(CONFIG_BOOTLOADER_OFFSET_IN_FLASH, boot_start, boot_len)) {
+    if (flash_equals(CONFIG_BOOTLOADER_OFFSET_IN_FLASH, boot_buf, boot_len)) {
         ESP_LOGW(TAG, "3/5 The bootloader is already this one");
     } else {
         ESP_LOGW(TAG, "3/5 Writing the bootloader (%u bytes) - do not cut the power", (unsigned)boot_len);
-        if (!write_verified(CONFIG_BOOTLOADER_OFFSET_IN_FLASH, boot_start, boot_len)) {
+        if (!write_verified(CONFIG_BOOTLOADER_OFFSET_IN_FLASH, boot_buf, boot_len)) {
+            free(boot_buf);
             fail("the bootloader did not read back as written - the device may not start again");
             goto out;
         }
     }
+    free(boot_buf);
 
     s_phase = PH_TABLE;
     ESP_LOGW(TAG, "4/5 Writing the partition table - do not cut the power");

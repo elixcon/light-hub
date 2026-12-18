@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { askedSince, entryApplies, newestFor, findOtaFile, trimOta, checkAgainstEntry, versionText,
+import { askedSince, bytesToBase64, entryApplies, newestFor, findOtaFile, trimOta, versionText,
   type IndexEntry, type MatchInput } from "../src/lib/zbota.ts";
 
 const entry = (over: Partial<IndexEntry> = {}): IndexEntry => ({
@@ -119,14 +119,6 @@ test("a truncated download and a file without a header are refused", () => {
   assert.throws(() => findOtaFile(new Uint8Array(10)), /no Zigbee OTA file/);
 });
 
-test("the downloaded header must agree with the index entry", () => {
-  const h = findOtaFile(otaFile(100));
-  assert.equal(checkAgainstEntry(h, entry()), null);
-  assert.match(checkAgainstEntry(h, entry({ fileVersion: 1 })) ?? "", /version/);
-  assert.match(checkAgainstEntry(h, entry({ imageType: 1 })) ?? "", /image type/);
-  assert.match(checkAgainstEntry(h, entry({ manufacturerCode: 1 })) ?? "", /manufacturer/);
-});
-
 test("an answer counts only when it came after the ask", () => {
   const asked = 1_000_000;
   assert.equal(askedSince(null, asked, asked + 30_000), false, "never asked");
@@ -135,4 +127,11 @@ test("an answer counts only when it came after the ask", () => {
   assert.equal(askedSince(31, asked, asked + 30_000), true, "rounding slack");
   assert.equal(askedSince(40, asked, asked + 30_000), false, "an answer from before the ask");
   assert.equal(askedSince(3600, asked, asked + 1_500), false, "yesterday's query");
+});
+
+test("OTA header bytes base64-encode cleanly for /api/zigbee/ota/stream", () => {
+  const f = otaFile(200);
+  const b64 = bytesToBase64(f.subarray(0, 56));
+  const decoded = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  assert.deepEqual(Array.from(decoded), Array.from(f.subarray(0, 56)));
 });

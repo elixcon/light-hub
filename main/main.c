@@ -5,6 +5,9 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
+#if CONFIG_ZBC_THREAD
+#include "esp_vfs_eventfd.h"
+#endif
 #include "nvs_flash.h"
 
 #include "al_db.h"
@@ -26,12 +29,13 @@
 #include "matter_ctl.h"
 #include "mexp_db.h"
 #include "mlight_db.h"
+#include "mremote_db.h"
 #include "ota.h"
+#include "ota_stream.h"
 #include "settings.h"
 #include "wifi_manager.h"
 #include "wled.h"
 #include "zb_coordinator.h"
-#include "zb_ota.h"
 
 /* partitions.csv as it is flashed, updater row included; main/CMakeLists.txt. */
 extern const uint8_t own_table_start[] asm("_binary_partition_table_full_bin_start");
@@ -81,13 +85,13 @@ void app_main(void)
     /* Before the AP-mode return, like the other tables: a Matter lamp is still a
      * known device, offline, while the setup portal runs. */
     ESP_ERROR_CHECK(mlight_db_init());
+    ESP_ERROR_CHECK(mremote_db_init());
     /* Before buttons_start, which reads it: a remote shown in Matter waits for
      * a double press on every button. */
     ESP_ERROR_CHECK(mexp_db_init());
-    /* The Zigbee device image, before the stack that serves it and the web
-     * server that reports it. Never fatal: a flash on the older layout has no
-     * partition for it, and runs on without device updates. */
-    zb_ota_init();
+    /* Shared firmware streaming ring + Zigbee device firmware, before the stacks
+     * that serve it and the web server that reports it. */
+    ESP_ERROR_CHECK(ota_stream_init());
     /* The table this build was made for, so the updater it ships with is
      * trusted before that table is on flash - see ota_updater_problem. */
     ota_set_own_table(own_table_start, (size_t)(own_table_end - own_table_start));
@@ -148,6 +152,7 @@ void app_main(void)
     /* Adaptive Lighting carries on where it was before the restart. Flags only,
      * so before Matter: the bridge reports the mode from its first pass. */
     lighting_al_resume();
+    lighting_levels_load();
 
     /* The time of day, for Adaptive Lighting and nothing else. UTC is all it
      * needs - the sun model has no timezone in it. Here rather than in
@@ -159,6 +164,17 @@ void app_main(void)
     if (esp_netif_sntp_init(&sntp) != ESP_OK) {
         ESP_LOGW(TAG, "SNTP did not start; Adaptive Lighting waits for a clock");
     }
+
+#if CONFIG_ZBC_THREAD
+    /* Register VFS eventfd BEFORE starting Zigbee: esp-zigbee-lib registers
+     * eventfd internally with a small max_fds that leaves no slots for
+     * OpenThread's radio, task queue and netif eventfds. */
+    const esp_vfs_eventfd_config_t eventfd_cfg = { .max_fds = 12 };
+    err = esp_vfs_eventfd_register(&eventfd_cfg);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "eventfd register failed: %s", esp_err_to_name(err));
+    }
+#endif
 
     zb_set_endpoint_gone_handler(lighting_forget_endpoint);
     ESP_ERROR_CHECK(zb_coordinator_start());

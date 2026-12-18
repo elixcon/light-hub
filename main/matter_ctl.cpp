@@ -36,9 +36,13 @@
 
 #include "colorspace.h"
 #include "heap_watch.h"
+#include "light_math.h"
 #include "matter_priv.h"
+#include "matter_switch.h"
 #include "mlight_db.h"
+#include "mremote_db.h"
 #include "state_rev.h"
+#include "thread_mgr.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "mctl";
@@ -58,14 +62,21 @@ typedef enum {
     MCTL_CMD_LEVEL,     /* a: level 1-254 */
     MCTL_CMD_FADE_IN,   /* a: level; two steps - to the bottom at once, then the ramp */
     MCTL_CMD_CT,        /* a: mireds */
-    MCTL_CMD_WARM_OFF,  /* a: mireds, b: 1 for a plain Off; two steps - the colour, then the off */
+    MCTL_CMD_WARM_OFF,  /* a: mireds, b: 1 for a plain Off; the mctl_warm_step_t steps */
     MCTL_CMD_HS,        /* a: hue 0-254, b: saturation 0-254 */
     MCTL_CMD_XY,        /* a: CIE x, b: CIE y, both /65536 */
 } mctl_cmd_kind_t;
 
+/* The steps of a warm-off. Without a transition it starts at the colour. */
+typedef enum {
+    MCTL_WARM_DIM = 0,       /* down to the bottom, over the transition */
+    MCTL_WARM_COLOUR,        /* to the colour, over what is left of it */
+    MCTL_WARM_OFF,           /* the off, once the dim has run */
+} mctl_warm_step_t;
+
 typedef struct {
     uint8_t  kind;           /* mctl_cmd_kind_t */
-    uint8_t  step;           /* which step of a two-step command is next */
+    uint8_t  step;           /* which step of a command with several is next */
     uint16_t a, b;
     uint16_t transition_ds;
 } mctl_cmd_t;
@@ -76,13 +87,19 @@ typedef struct {
 #define MCTL_CH_COLOR 1
 #define MCTL_CH_COUNT 2
 
+/* How long CHIP waits for a command's answer, which takes a lamp well under a
+ * second: time for three or four of its retransmissions. CHIP's own limit is 20 s
+ * for a Thread lamp, longer than MCTL_STALE_US, so whatever had queued behind a
+ * lost command was dropped as stale when the gate opened. */
+#define MCTL_ANSWER_MS       6000
 /* A command whose answer has not come after this long is given up on and the next
- * let out. CHIP's own invoke gives up well before, when the session's
- * retransmissions run out, so this only guards against an answer that never comes. */
-#define MCTL_GATE_TIMEOUT_US (20LL * 1000000)
-/* A command still waiting for its device's session after this long is dropped
- * rather than sent late: a lamp that comes on half a minute after the press is
- * worse than one that did not. */
+ * let out. CHIP reports a missing answer before, at MCTL_ANSWER_MS, so this only
+ * guards against a report that never comes. Below MCTL_STALE_US, for the same
+ * reason. */
+#define MCTL_GATE_TIMEOUT_US (10LL * 1000000)
+/* A command that could not be delivered for this long is dropped rather than sent
+ * late: a lamp that comes on half a minute after the press is worse than one that
+ * did not. */
 #define MCTL_STALE_US        (15LL * 1000000)
 /* How long a device's subscription may be down before its commands are refused
  * rather than held. */
@@ -91,8 +108,9 @@ typedef struct {
 typedef struct {
     bool       busy;          /* a command holds the slot: on its way, or taken and waiting to go */
     bool       sent;          /* ...and it is on its way */
-    int64_t    since_us;      /* when the command in the slot was asked for */
+    int64_t    since_us;      /* when the command in the slot was asked for, or is due: see mctl_gate_done */
     int64_t    sent_us;
+    int64_t    off_due_us;    /* when a warm-off's off is due, from its dim's answer on */
     mctl_cmd_t inflight;
     mctl_cmd_t pending[MCTL_CH_COUNT];
     int64_t    queued_us[MCTL_CH_COUNT];
@@ -103,28 +121,53 @@ static int mctl_channel(uint8_t kind)
     return kind == MCTL_CMD_CT || kind == MCTL_CMD_HS || kind == MCTL_CMD_XY ? MCTL_CH_COLOR : MCTL_CH_LEVEL;
 }
 
-static bool mctl_two_step(uint8_t kind)
+/* How long after a warm-off's dim was answered its off goes. A lamp switches itself
+ * off at the end of the dim, so the off is only for one that did not, and must not
+ * come early: it would cut the last of the fade. An IKEA KAJPLATS ends its dim
+ * late, 1 s on 3 s: it stalls at 6-8 % while its colour still fades. Without a
+ * colour fade, or with one over half the time, it is on time (2026-12-18). */
+static int64_t mctl_off_after_us(uint16_t dim_ds)
 {
-    return kind == MCTL_CMD_FADE_IN || kind == MCTL_CMD_WARM_OFF;
+    return dim_ds * 150000LL + 500000LL;
+}
+
+static uint8_t mctl_first_step(const mctl_cmd_t *c)
+{
+    return c->kind == MCTL_CMD_WARM_OFF && c->transition_ds == 0 ? MCTL_WARM_COLOUR : 0;
+}
+
+/* Whether `c` takes the place of a warm-off whose off has not gone yet. What is
+ * asked for while the lamp still fades is what is wanted now: an On must not be
+ * followed by the off it came after. Not a colour, which says nothing about on or
+ * off, nor a Toggle, which counts on the off having gone. */
+static bool mctl_ends_warm_off(const mctl_cmd_t *c)
+{
+    return c->kind != MCTL_CMD_NONE && mctl_channel(c->kind) == MCTL_CH_LEVEL &&
+           !(c->kind == MCTL_CMD_ONOFF && c->a != ZB_ONOFF_ON && c->a != ZB_ONOFF_OFF);
 }
 
 /* A new command. A free slot is taken at once - as the Zigbee gate sends at once -
  * so that a caller's second command queues behind its first instead of replacing
- * it: the warm-off's dim, then its colour-and-off, are two calls. Otherwise it
+ * it. So is the slot of a warm-off waiting for its dim to end. Otherwise it
  * replaces whatever waits on its channel. */
 static void mctl_gate_admit(mctl_gate_t *g, const mctl_cmd_t *c, int64_t now_us)
 {
-    if (!g->busy) {
+    const bool fading = g->busy && !g->sent && g->inflight.kind == MCTL_CMD_WARM_OFF &&
+                        g->inflight.step == MCTL_WARM_OFF && now_us < g->since_us;
+    if (fading && c->kind == MCTL_CMD_FADE_OFF) {
+        return;      /* a second off while the first one fades: it is on its way out */
+    }
+    if (!g->busy || (fading && mctl_ends_warm_off(c))) {
         g->busy          = true;
         g->sent          = false;
         g->since_us      = now_us;
         g->inflight      = *c;
-        g->inflight.step = 0;
+        g->inflight.step = mctl_first_step(c);
         return;
     }
     const int ch        = mctl_channel(c->kind);
     g->pending[ch]      = *c;
-    g->pending[ch].step = 0;
+    g->pending[ch].step = mctl_first_step(c);
     g->queued_us[ch]    = now_us;
 }
 
@@ -134,6 +177,7 @@ static void mctl_gate_promote(mctl_gate_t *g)
 {
     g->busy          = false;
     g->sent          = false;
+    g->off_due_us    = 0;
     g->inflight.kind = MCTL_CMD_NONE;
     for (int ch = 0; ch < MCTL_CH_COUNT; ch++) {
         if (g->pending[ch].kind != MCTL_CMD_NONE) {
@@ -170,7 +214,7 @@ static bool mctl_gate_next(mctl_gate_t *g, int64_t now_us, bool can_send, mctl_c
             mctl_gate_promote(g);
             continue;
         }
-        if (!can_send) {
+        if (!can_send || now_us < g->since_us) {
             return false;
         }
         g->sent    = true;
@@ -180,22 +224,97 @@ static bool mctl_gate_next(mctl_gate_t *g, int64_t now_us, bool can_send, mctl_c
     }
 }
 
-/* The command on its way was answered, or failed. The first step of a two-step
- * command lets the second out whether or not it arrived - the second is the part
- * that matters, the first only how it looks (FADE_IN) or what the lamp is left at
- * (WARM_OFF); otherwise the slot passes to whatever waits. */
+/* The command on its way was answered, or failed. One with several steps lets the
+ * next out whether or not this one arrived - the last is the part that matters, the
+ * others only how it looks (FADE_IN) or what the lamp is left at (WARM_OFF);
+ * otherwise the slot passes to whatever waits.
+ *
+ * A warm-off's colour gets the transition less the time the dim took to be
+ * answered, so that it is there when the dim ends: a lamp that is off by then keeps
+ * the colour it had got to. The off is due once the dim has surely run (see
+ * mctl_off_after_us), and the stale limit counts from then. A newer command that came
+ * meanwhile takes the place of what is left - see mctl_ends_warm_off. */
 static void mctl_gate_done(mctl_gate_t *g, int64_t now_us)
 {
     if (!g->busy || !g->sent) {
         return;
     }
-    if (mctl_two_step(g->inflight.kind) && g->inflight.step == 0) {
-        g->inflight.step = 1;
-        g->sent          = false;
-        g->since_us      = now_us;
+    mctl_cmd_t *c = &g->inflight;
+    if (c->kind == MCTL_CMD_FADE_IN && c->step == 0) {
+        c->step     = 1;
+        g->sent     = false;
+        g->since_us = now_us;
         return;
     }
+    if (c->kind == MCTL_CMD_WARM_OFF && c->step != MCTL_WARM_OFF) {
+        mctl_cmd_t *newer = &g->pending[MCTL_CH_LEVEL];
+        if (newer->kind == MCTL_CMD_FADE_OFF) {
+            newer->kind = MCTL_CMD_NONE;      /* as in mctl_gate_admit */
+        }
+        if (!mctl_ends_warm_off(newer)) {
+            g->sent     = false;
+            g->since_us = now_us;
+            if (c->step == MCTL_WARM_DIM) {
+                const int64_t dim_us  = c->transition_ds * 100000LL;
+                const int64_t left_us = dim_us - (now_us - g->sent_us);
+                g->off_due_us         = now_us + mctl_off_after_us(c->transition_ds);
+                c->transition_ds      = left_us > 0 ? (uint16_t)(left_us / 100000) : 0;
+                c->step               = MCTL_WARM_COLOUR;
+            } else {
+                if (g->off_due_us > now_us) {
+                    g->since_us = g->off_due_us;
+                }
+                g->off_due_us = 0;
+                c->step       = MCTL_WARM_OFF;
+            }
+            return;
+        }
+    }
     mctl_gate_promote(g);
+}
+
+/* The command on its way got no answer. It may not have arrived, so it goes again,
+ * from the step it was at - unless a newer one waits on its channel, which is what
+ * is wanted now. Its age still counts from when it was asked for, so MCTL_STALE_US
+ * ends the tries. Not for a Toggle, which may have arrived: see answered(). */
+static void mctl_gate_again(mctl_gate_t *g)
+{
+    if (!g->busy || !g->sent) {
+        return;
+    }
+    if (g->pending[mctl_channel(g->inflight.kind)].kind != MCTL_CMD_NONE) {
+        mctl_gate_promote(g);
+        return;
+    }
+    g->sent = false;
+}
+
+/* The lamp says it is dark: the off of a warm-off that waits for the dim to end has
+ * nothing left to do, and sent later it could meet a lamp somebody else switched on
+ * again. True when a command waited behind it and can go now. */
+static bool mctl_gate_dark(mctl_gate_t *g)
+{
+    if (!g->busy || g->sent || g->inflight.kind != MCTL_CMD_WARM_OFF || g->inflight.step != MCTL_WARM_OFF) {
+        return false;
+    }
+    mctl_gate_promote(g);
+    return g->busy;
+}
+
+/* How long until the command in the slot is due, 0 when nothing waits for a time. */
+static int64_t mctl_gate_due_in(const mctl_gate_t *g, int64_t now_us)
+{
+    return g->busy && !g->sent && now_us < g->since_us ? g->since_us - now_us : 0;
+}
+
+/* Whether a device that left a command unanswered needs a new session. A single
+ * lamp always: hearing from it proves nothing, as it may still reach the hub on a
+ * session the hub no longer reaches it on (seen 2026-12-15: its report came in
+ * after the command that was lost). A bridge slow with one lamp keeps the session
+ * the others use, as long as anything came from it since the command went out. */
+static bool mctl_needs_session(int lamps, int64_t last_seen_us, int64_t sent_us)
+{
+    return lamps <= 1 || last_seen_us <= sent_us;
 }
 
 /* Whether a command to a device whose subscription is down is refused rather
@@ -214,11 +333,14 @@ using namespace chip::app::Clusters;
 
 namespace {
 
-constexpr int      kLamps = CONFIG_ZBC_MAX_MATTER_LIGHTS;
-constexpr int      kNodes = CONFIG_ZBC_MAX_MATTER_NODES;
-/* A subscription's max interval: the device reports at least this often, and
- * silence for a little longer is how a device that has gone is noticed. */
-constexpr uint16_t kMaxIntervalS = 60;
+constexpr int      kLamps   = CONFIG_ZBC_MAX_MATTER_LIGHTS;
+constexpr int      kRemotes = CONFIG_ZBC_MAX_MATTER_REMOTES;
+constexpr int      kNodes   = CONFIG_ZBC_MAX_MATTER_NODES;
+/* A subscription's max interval: mains devices report at least every minute;
+ * sleepy ICD remotes (such as IKEA BILRESA over Thread) negotiate longer sleep
+ * windows up to 10 min so battery life is preserved without drop churn. */
+constexpr uint16_t kMaxIntervalS    = 60;
+constexpr uint16_t kMaxIntervalIcdS = 600;
 /* Subscriptions set up at once. Each needs CASE, and the Server has two CASE
  * clients for the bridge's own subscription resumption and ours together. */
 constexpr int      kConnectAtOnce = 2;
@@ -277,9 +399,17 @@ struct node_t {
     /* CHIP task only. */
     NodeSub *sub = nullptr;
     bool     sub_pending = false;  /* sent, neither established nor failed yet */
+    bool     silent = false;       /* left a command unanswered: service() reconnects it */
     uint8_t  retries = 0;
     uint8_t  lamps = 0;
     bool     colour = false;       /* any of its lamps does colour: subscribe Color Control */
+    bool     has_remote = false;   /* node has a row in mremote_db: subscribe Switch events */
+    uint16_t remote_id = 0;        /* mremote_db primary key (for ZBCR synthetic IEEE) */
+    bool     is_icd = false;       /* ICDManagement cluster advertised (sleepy remote) */
+    bool     sub_priming = true;   /* suppresses buffered Switch replays on every new/resubscribed report */
+    bool     on_thread = false;    /* resolved via local Thread SRP or commissioned over BLE+Thread */
+    int64_t  srp_probe_us = 0;     /* last SRP presence probe during a Wi-Fi outage */
+    matter_switch_node_t sw_state = {};
     SessionHolder session;
     bool     connecting = false;
     bool     rescan = false;       /* run the discovery once the session is up */
@@ -292,8 +422,19 @@ struct node_t {
 lamp_t s_lamps[kLamps];
 node_t s_nodes[kNodes];
 
+/* The device with that id, or null. CHIP thread, or under s_mux. */
+node_t *find_node(uint64_t node_id)
+{
+    for (auto & n : s_nodes) {
+        if (n.used && n.node_id == node_id) {
+            return &n;
+        }
+    }
+    return nullptr;
+}
+
 struct {
-    uint32_t sent, failed, dropped, timeouts;
+    uint32_t sent, failed, resent, dropped, timeouts;
 } s_stats;
 
 bool s_kick_posted;
@@ -366,6 +507,17 @@ bool decode(TLV::TLVReader & data, T & out)
     return DataModel::Decode(data, out) == CHIP_NO_ERROR;
 }
 
+bool wifi_ready(int64_t now);
+
+/* A local Thread device was heard from: what waits for it to wake can go out. */
+void note_awake(node_t & n, bool sub_established)
+{
+    if (n.on_thread) {
+        auto sess = n.session.Get();
+        mctl::thread_ota_on_node_awake(n.node_id, sess.HasValue() ? &sess.Value() : nullptr, sub_established);
+    }
+}
+
 class NodeSub : public ReadClient::Callback
 {
 public:
@@ -385,6 +537,7 @@ public:
             changed_ = false;
             zbc_state_bump();
         }
+        note_awake(n, false);
     }
 
     void NotifySubscriptionStillActive(const ReadClient &) override
@@ -393,14 +546,19 @@ public:
         portENTER_CRITICAL(&s_mux);
         n.last_seen_us = now_us();
         portEXIT_CRITICAL(&s_mux);
+        if (n.is_icd) {
+            note_awake(n, false);
+        }
     }
 
     void OnSubscriptionEstablished(SubscriptionId) override
     {
-        node_t & n   = s_nodes[node_];
+        node_t & n    = s_nodes[node_];
         n.sub_pending = false;
+        n.sub_priming = false;
         n.retries     = 0;
         set_up(n, true);
+        note_awake(n, true);
         kick();                  /* commands held for the session go now */
     }
 
@@ -408,8 +566,15 @@ public:
     {
         node_t & n    = s_nodes[node_];
         n.sub_pending = false;
+        n.sub_priming = true;    /* suppress stale events buffered during the outage */
         note_error(n, cause);
         set_up(n, false);
+        /* Do not hammer resubscription retries for a Wi-Fi node while Wi-Fi is
+         * down; service() will restart it cleanly once Wi-Fi comes back. */
+        const int64_t now = now_us();
+        if (!wifi_ready(now) && !(thread_mgr_is_attached() && n.on_thread)) {
+            return CHIP_ERROR_CANCELLED;
+        }
         const uint32_t wait = resubscribe_wait_ms(n.retries);
         if (n.retries < 255) {
             n.retries++;
@@ -432,6 +597,69 @@ public:
         delete[] params.mpAttributePathParamsList;
         params.mpAttributePathParamsList    = nullptr;
         params.mAttributePathParamsListSize = 0;
+        delete[] params.mpEventPathParamsList;
+        params.mpEventPathParamsList        = nullptr;
+        params.mEventPathParamsListSize     = 0;
+    }
+
+    void OnEventData(const EventHeader & hdr, TLV::TLVReader * data, const StatusIB * status) override
+    {
+        if (status && !status->IsSuccess()) {
+            return;
+        }
+        node_t & n = s_nodes[node_];
+        if (n.gen != gen_ || !n.has_remote || n.remote_id == 0) {
+            return;
+        }
+        if (hdr.mPath.mClusterId != Switch::Id) {
+            return;
+        }
+
+        uint8_t count = 0;
+        if (data) {
+            if (hdr.mPath.mEventId == Switch::Events::MultiPressOngoing::Id) {
+                Switch::Events::MultiPressOngoing::DecodableType ev;
+                if (decode(*data, ev)) {
+                    count = ev.currentNumberOfPressesCounted;
+                }
+            } else if (hdr.mPath.mEventId == Switch::Events::MultiPressComplete::Id) {
+                Switch::Events::MultiPressComplete::DecodableType ev;
+                if (decode(*data, ev)) {
+                    count = ev.totalNumberOfPressesCounted;
+                }
+            }
+        }
+
+        uint32_t feat = MATTER_SW_FEAT_MS | MATTER_SW_FEAT_MSR;
+        uint8_t  mpm  = 0;
+        zbc_mremote_t rem;
+        if (mremote_db_get(n.remote_id, &rem)) {
+            for (uint8_t i = 0; i < rem.ep_count; i++) {
+                if (rem.eps[i].ep == hdr.mPath.mEndpointId) {
+                    feat = rem.eps[i].feature_map;
+                    mpm  = rem.eps[i].multi_press_max;
+                    break;
+                }
+            }
+        }
+
+        bool    quiet   = false;
+        uint8_t notches = 0;
+        const zb_remote_ev_t ev = matter_switch_decode(
+            &n.sw_state, hdr.mPath.mEndpointId, hdr.mPath.mEventId, count,
+            hdr.mEventNumber, n.sub_priming, feat, mpm, &quiet, &notches);
+        if (ev == ZB_REMOTE_NONE || ev == ZB_REMOTE_IGNORED) {
+            return;
+        }
+
+        uint8_t ieee[ZBC_IEEE_LEN];
+        zbc_mremote_ieee(n.remote_id, ieee);
+        if (!quiet) {
+            ESP_LOGI(TAG, "Matter remote %u ep %u: %s (ev 0x%02lx, count %u)",
+                     (unsigned)n.remote_id, (unsigned)hdr.mPath.mEndpointId,
+                     remote_event_name(ev), (unsigned long)hdr.mPath.mEventId, (unsigned)count);
+        }
+        zb_inject_remote_event(ieee, static_cast<uint8_t>(hdr.mPath.mEndpointId), 0, ev, notches, quiet);
     }
 
     void OnDone(ReadClient *) override
@@ -520,7 +748,11 @@ public:
             return;
         }
         bool changed = false;
+        bool go      = false;
         portENTER_CRITICAL(&s_mux);
+        if (field == 0 && v == 0) {
+            go = mctl_gate_dark(&l.gate);
+        }
         switch (field) {
         case 0: changed = l.on_off != v; l.on_off = (int8_t)v; break;
         case 1: changed = l.level != v; l.level = (int16_t)v; break;
@@ -534,6 +766,9 @@ public:
         }
         portEXIT_CRITICAL(&s_mux);
         changed_ |= changed;
+        if (go) {
+            kick();
+        }
     }
 
 private:
@@ -555,24 +790,41 @@ void stop_sub(node_t & n)
     n.sub_pending = false;
 }
 
-/* OnOff and CurrentLevel on every endpoint, and Color Control whole when any lamp
- * of the device does colour: three paths at most, the most a device is promised
- * to take in one subscription. A hub's endpoints that are not our lamps report
- * too, and are ignored; a wildcard costs less than a path per lamp would. */
+/* OnOff and CurrentLevel on every endpoint, Color Control whole when any lamp
+ * of the device does colour, and urgent Switch events when the node is a
+ * Matter remote: stays within the three-path minimum every Matter device
+ * supports. */
 CHIP_ERROR start_sub(node_t & n)
 {
-    const size_t count = n.colour ? 3 : 2;
-    AttributePathParams *paths = new (std::nothrow) AttributePathParams[count];
-    VerifyOrReturnError(paths, CHIP_ERROR_NO_MEMORY);
-    paths[0] = AttributePathParams(OnOff::Id, OnOff::Attributes::OnOff::Id);
-    paths[1] = AttributePathParams(LevelControl::Id, LevelControl::Attributes::CurrentLevel::Id);
-    if (n.colour) {
-        paths[2] = AttributePathParams(ColorControl::Id, kInvalidAttributeId);
+    AttributePathParams *apaths = nullptr;
+    size_t               acount = 0;
+    if (n.lamps > 0) {
+        acount = n.colour ? 3 : 2;
+        apaths = new (std::nothrow) AttributePathParams[acount];
+        VerifyOrReturnError(apaths, CHIP_ERROR_NO_MEMORY);
+        apaths[0] = AttributePathParams(OnOff::Id, OnOff::Attributes::OnOff::Id);
+        apaths[1] = AttributePathParams(LevelControl::Id, LevelControl::Attributes::CurrentLevel::Id);
+        if (n.colour) {
+            apaths[2] = AttributePathParams(ColorControl::Id, kInvalidAttributeId);
+        }
+    }
+
+    EventPathParams *epaths = nullptr;
+    size_t           ecount = 0;
+    if (n.has_remote) {
+        ecount = 1;
+        epaths = new (std::nothrow) EventPathParams[1];
+        if (!epaths) {
+            delete[] apaths;
+            return CHIP_ERROR_NO_MEMORY;
+        }
+        epaths[0] = EventPathParams(kInvalidEndpointId, Switch::Id, kInvalidEventId, true);
     }
 
     NodeSub *sub = Platform::New<NodeSub>(node_index(&n), n.gen);
     if (!sub) {
-        delete[] paths;
+        delete[] apaths;
+        delete[] epaths;
         return CHIP_ERROR_NO_MEMORY;
     }
     sub->client = Platform::New<ReadClient>(InteractionModelEngine::GetInstance(),
@@ -580,18 +832,22 @@ CHIP_ERROR start_sub(node_t & n)
                                             ReadClient::InteractionType::Subscribe);
     if (!sub->client) {
         Platform::Delete(sub);
-        delete[] paths;
+        delete[] apaths;
+        delete[] epaths;
         return CHIP_ERROR_NO_MEMORY;
     }
     ReadPrepareParams params;
-    params.mpAttributePathParamsList    = paths;
-    params.mAttributePathParamsListSize = count;
+    params.mpAttributePathParamsList    = apaths;
+    params.mAttributePathParamsListSize = acount;
+    params.mpEventPathParamsList        = epaths;
+    params.mEventPathParamsListSize     = ecount;
     params.mMinIntervalFloorSeconds     = 0;
-    params.mMaxIntervalCeilingSeconds   = kMaxIntervalS;
+    params.mMaxIntervalCeilingSeconds   = n.is_icd ? kMaxIntervalIcdS : kMaxIntervalS;
     /* false: the device drops whatever an earlier boot of ours left subscribed. */
     params.mKeepSubscriptions           = false;
     n.sub         = sub;
     n.sub_pending = true;
+    n.sub_priming = true;
     /* The ReadClient sets CASE up itself, and again on every resubscription. On
      * failure it has already handed the paths back through OnDeallocatePaths. */
     CHIP_ERROR err = sub->client->SendAutoResubscribeRequest(ScopedNodeId(n.node_id, mctl::fabric_index()),
@@ -662,7 +918,8 @@ CHIP_ERROR invoke(int li, const SessionHandle & session, const Req & req, bool g
         [li, gen, gated, kind](const ConcreteCommandPath &, const StatusIB &, const typename Req::ResponseType &) {
             answered(li, gen, gated, kind, CHIP_NO_ERROR);
         },
-        [li, gen, gated, kind](CHIP_ERROR e) { answered(li, gen, gated, kind, e); });
+        [li, gen, gated, kind](CHIP_ERROR e) { answered(li, gen, gated, kind, e); },
+        NullOptional, MakeOptional(System::Clock::Timeout(System::Clock::Milliseconds32(MCTL_ANSWER_MS))));
 }
 
 CHIP_ERROR send_off(int li, const SessionHandle & s, bool plain, uint8_t kind)
@@ -717,9 +974,12 @@ CHIP_ERROR send_cmd(int li, const mctl_cmd_t & c, const SessionHandle & s)
     case MCTL_CMD_CT:
         return send_ct(li, s, c.a, c.transition_ds);
     case MCTL_CMD_WARM_OFF:
-        /* Transition 0 on the colour: the off follows as soon as it is answered,
-         * which would cut a transition short. See zb_warm_off. */
-        return c.step == 0 ? send_ct(li, s, c.a, 0) : send_off(li, s, c.b != 0, c.kind);
+        /* The bottom of the range with on/off: a lamp switches itself off as it
+         * gets there, with no stop on the way. The Off is for one that stays lit
+         * at the bottom instead, as a Hue does over Zigbee. */
+        return c.step == MCTL_WARM_DIM      ? send_level(li, s, 1, c.transition_ds)
+               : c.step == MCTL_WARM_COLOUR ? send_ct(li, s, c.a, c.transition_ds)
+                                            : send_off(li, s, c.b != 0, c.kind);
     case MCTL_CMD_HS: {
         ColorControl::Commands::MoveToHueAndSaturation::Type req;
         req.hue            = (uint8_t)c.a;
@@ -750,31 +1010,47 @@ void answered(int li, uint32_t gen, bool gated, uint8_t kind, CHIP_ERROR err)
     if (!l.used || l.gen != gen) {
         return;      /* removed meanwhile */
     }
+    node_t &      n   = s_nodes[l.node];
+    const int64_t now = now_us();
     portENTER_CRITICAL(&s_mux);
     if (err == CHIP_NO_ERROR) {
         s_stats.sent++;
     } else {
         s_stats.failed++;
     }
+    if (err == CHIP_NO_ERROR || err.IsIMStatus()) {
+        n.last_seen_us = now;      /* a refusal is an answer too */
+    }
     portEXIT_CRITICAL(&s_mux);
     if (!gated) {
         return;
     }
-    node_t & n = s_nodes[l.node];
     if (err != CHIP_NO_ERROR) {
         note_error(n, err);
         ESP_LOGW(TAG, "Lamp %u: command %u failed: %" CHIP_ERROR_FORMAT, l.id, kind, err.Format());
-        if (err == CHIP_ERROR_TIMEOUT) {
-            /* Nothing came back over this session; the next command sets a new
-             * one up rather than retransmitting into it. */
-            n.session.Release();
-        }
     }
 
-    const int64_t now = now_us();
+    if (err == CHIP_ERROR_TIMEOUT) {
+        portENTER_CRITICAL(&s_mux);
+        const bool toggle = l.gate.inflight.kind == MCTL_CMD_ONOFF && l.gate.inflight.a != ZB_ONOFF_ON &&
+                            l.gate.inflight.a != ZB_ONOFF_OFF;
+        if (l.gate.sent && mctl_needs_session(n.lamps, n.last_seen_us, l.gate.sent_us)) {
+            n.silent = true;
+        }
+        if (toggle) {
+            mctl_gate_done(&l.gate, now);
+        } else {
+            mctl_gate_again(&l.gate);
+            s_stats.resent += l.gate.busy && !l.gate.sent;
+        }
+        portEXIT_CRITICAL(&s_mux);
+        kick();
+        return;
+    }
+
     portENTER_CRITICAL(&s_mux);
     const bool off_step = (l.gate.inflight.kind == MCTL_CMD_FADE_OFF) ||
-                          (l.gate.inflight.kind == MCTL_CMD_WARM_OFF && l.gate.inflight.step == 1 &&
+                          (l.gate.inflight.kind == MCTL_CMD_WARM_OFF && l.gate.inflight.step == MCTL_WARM_OFF &&
                            l.gate.inflight.b == 0);
     if (err != CHIP_NO_ERROR && is_unsupported_command(err) && off_step && !l.no_off_effect) {
         /* A lamp without the Lighting feature refuses OffWithEffect. It gets a
@@ -794,18 +1070,46 @@ void answered(int li, uint32_t gen, bool gated, uint8_t kind, CHIP_ERROR err)
 
 /* ------------------------------------------------------------ the service */
 
-bool network_ready(int64_t now)
+bool wifi_ready(int64_t now)
 {
     wifi_mgr_status_t wifi;
     wifi_manager_get_status(&wifi);
-    if (!wifi.connected) {
-        s_net_since_us = 0;
+    if (wifi.connected) {
+        if (s_net_since_us == 0) {
+            s_net_since_us = now;
+        }
+        return now - s_net_since_us >= kNetSettleUs;
+    }
+    s_net_since_us = 0;
+    return false;
+}
+
+/* Gate each node on its own transport so a Wi-Fi outage never hammers Wi-Fi
+ * lamps with failed CASE/resubscription retries, while local Thread devices
+ * stay reachable over our on-chip SRP server without locking OpenThread on the
+ * hot path when Wi-Fi is up. */
+bool node_network_ready(node_t & n, int64_t now, bool wifi_ok, bool thread_ok)
+{
+    if (wifi_ok) {
+        return true;
+    }
+    if (!thread_ok) {
         return false;
     }
-    if (s_net_since_us == 0) {
-        s_net_since_us = now;
+    if (n.on_thread) {
+        return true;
     }
-    return now - s_net_since_us >= kNetSettleUs;
+    /* Booted with Wi-Fi down: probe local SRP at most once every 10 s to learn
+     * which persisted nodes live on our local Thread network. */
+    constexpr int64_t kSrpProbeIntervalUs = 10 * 1000000LL;
+    if (now - n.srp_probe_us >= kSrpProbeIntervalUs) {
+        n.srp_probe_us = now;
+        if (mctl::node_on_local_srp(n.node_id)) {
+            mctl::note_thread_node(n.node_id);
+            return true;
+        }
+    }
+    return false;
 }
 
 /* A device that has never been up and is not being tried yet - Wi-Fi not settled,
@@ -824,12 +1128,39 @@ void hold_untried(int64_t now)
     portEXIT_CRITICAL(&s_mux);
 }
 
+/* A device that went silent: a new session and a new subscription, now. Asking
+ * CHIP for a session is not enough, as it may hand back the one that just went
+ * unanswered, and the subscription's liveness timeout is over a minute away. The
+ * lamp was back 1.5 s after that timeout on 2026-12-15, and 98 s after it had
+ * gone quiet. Commands still unanswered come back through answered() as their
+ * session goes, and wait in their gates for the next one. */
+void reconnect(node_t & n)
+{
+    ESP_LOGW(TAG, "Node 0x%016" PRIx64 " does not answer: setting up a new session", n.node_id);
+    stop_sub(n);
+    n.session.Release();
+    Server::GetInstance().GetSecureSessionManager().ExpireAllSessions(ScopedNodeId(n.node_id, mctl::fabric_index()));
+    n.silent          = false;     /* last: the line above sets it again */
+    n.next_connect_us = 0;
+    set_up(n, false);
+}
+
+void service();
+
+/* A command that waited for its time: see mctl_gate_done. */
+void due_cb(System::Layer *, void *)
+{
+    service();
+}
+
 /* Everything that sends, on the CHIP task: subscriptions to start, sessions to set
  * up, commands to put on air. Run from the tick and from every kick. */
 void service()
 {
-    const int64_t now = now_us();
-    if (mctl::fabric_index() == kUndefinedFabricIndex || !network_ready(now)) {
+    const int64_t now       = now_us();
+    const bool    wifi_ok   = wifi_ready(now);
+    const bool    thread_ok = thread_mgr_is_attached();
+    if (mctl::fabric_index() == kUndefinedFabricIndex || (!wifi_ok && !thread_ok)) {
         /* Commands wait in their gates meanwhile, and go stale there as they
          * would waiting for a session. */
         hold_untried(now);
@@ -839,6 +1170,9 @@ void service()
     /* Subscriptions, a few at a time. */
     int pending = 0;
     for (auto & n : s_nodes) {
+        if (n.used && n.silent) {
+            reconnect(n);
+        }
         if (n.used && n.sub && n.sub->dead) {
             stop_sub(n);
         }
@@ -848,7 +1182,8 @@ void service()
         if (pending >= kConnectAtOnce) {
             break;
         }
-        if (n.used && !n.sub && n.lamps > 0) {
+        if (n.used && !n.sub && (n.lamps > 0 || n.has_remote) &&
+            node_network_ready(n, now, wifi_ok, thread_ok)) {
             CHIP_ERROR err = start_sub(n);
             if (err == CHIP_NO_ERROR) {
                 pending++;
@@ -857,10 +1192,11 @@ void service()
             }
         }
     }
-    /* Those still waiting for their turn. */
+    /* Those still waiting for their turn (or waiting for Wi-Fi). */
     hold_untried(now);
 
-    int dropped = 0, timed_out = 0;
+    int     dropped = 0, timed_out = 0;
+    int64_t due_us = 0;      /* until the first command that waits for its time */
     for (int li = 0; li < kLamps; li++) {
         lamp_t & l = s_lamps[li];
         if (!l.used) {
@@ -879,10 +1215,14 @@ void service()
         }
         go      = mctl_gate_next(&l.gate, now, ready, &c, &dropped, &timed_out);
         waiting = l.stop_wanted || (l.gate.busy && !l.gate.sent);
+        const int64_t due = mctl_gate_due_in(&l.gate, now);
         portEXIT_CRITICAL(&s_mux);
+        if (due > 0 && (due_us == 0 || due < due_us)) {
+            due_us = due;
+        }
 
         if (!ready) {
-            if (waiting) {
+            if (waiting && node_network_ready(n, now, wifi_ok, thread_ok)) {
                 connect(n);
             }
             continue;
@@ -905,13 +1245,19 @@ void service()
             }
         }
     }
+    /* The tick alone could leave a lamp glowing at the bottom half a second longer.
+     * Starting the timer again moves it. */
+    if (due_us > 0) {
+        DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32((uint32_t)(due_us / 1000 + 1)), due_cb,
+                                              nullptr);
+    }
     if (dropped || timed_out) {
         portENTER_CRITICAL(&s_mux);
         s_stats.dropped += dropped;
         s_stats.timeouts += timed_out;
         portEXIT_CRITICAL(&s_mux);
         if (dropped) {
-            ESP_LOGW(TAG, "%d command(s) dropped: no session to the lamp within %lld s", dropped,
+            ESP_LOGW(TAG, "%d command(s) dropped: not delivered within %lld s", dropped,
                      (long long)(MCTL_STALE_US / 1000000));
         }
     }
@@ -957,17 +1303,22 @@ void clear_state(lamp_t & l)
 
 void drop_node(node_t & n)
 {
+    const uint64_t nid = n.node_id;
     stop_sub(n);
     n.on_conn.Cancel();
     n.on_fail.Cancel();
     n.session.Release();
     n.connecting = false;
     n.rescan     = false;
+    n.silent     = false;
     n.gen++;
     portENTER_CRITICAL(&s_mux);
     n.used = false;
     n.up   = false;
     portEXIT_CRITICAL(&s_mux);
+    if (nid != 0) {
+        mctl::thread_ota_note_node_removed(nid);
+    }
 }
 
 int node_for(uint64_t node_id, uint8_t lamp_fabric)
@@ -990,10 +1341,18 @@ int node_for(uint64_t node_id, uint8_t lamp_fabric)
     n.gen++;
     n.connecting      = false;
     n.rescan          = false;
+    n.silent          = false;
     n.retries         = 0;
     n.next_connect_us = 0;
-    n.lamps           = 0;
-    n.colour          = false;
+    n.lamps            = 0;
+    n.colour           = false;
+    n.has_remote       = false;
+    n.remote_id        = 0;
+    n.is_icd           = false;
+    n.sub_priming      = true;
+    n.on_thread        = false;
+    n.srp_probe_us     = 0;
+    memset(&n.sw_state, 0, sizeof(n.sw_state));
     portENTER_CRITICAL(&s_mux);
     n.used          = true;
     n.node_id       = node_id;
@@ -1008,13 +1367,13 @@ int node_for(uint64_t node_id, uint8_t lamp_fabric)
     return spare;
 }
 
-void rescan_done(NodeId node, CHIP_ERROR err, int lamps)
+void rescan_done(NodeId node, CHIP_ERROR err, int lamps, int remotes)
 {
     if (err != CHIP_NO_ERROR) {
         ESP_LOGW(TAG, "Rescan of node 0x%016" PRIx64 " failed: %" CHIP_ERROR_FORMAT, node, err.Format());
         return;
     }
-    ESP_LOGI(TAG, "Rescan of node 0x%016" PRIx64 ": %d lamp(s)", node, lamps);
+    ESP_LOGI(TAG, "Rescan of node 0x%016" PRIx64 ": %d lamp(s), %d remote(s)", node, lamps, remotes);
     mctl::ctl_reload_now();
 }
 
@@ -1032,20 +1391,67 @@ void rescan_now(node_t & n)
 
 namespace mctl {
 
+void note_thread_node(NodeId node)
+{
+    bool newly = false;
+    portENTER_CRITICAL(&s_mux);
+    node_t *n = find_node(node);
+    if (n && !n->on_thread) {
+        n->on_thread = true;
+        newly        = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (newly) {
+        mlight_db_mark_thread(node);
+        mremote_db_mark_thread(node);
+        zbc_state_bump();
+    }
+}
+
+bool node_on_local_srp(NodeId node)
+{
+    const uint64_t fabric = fabric_compressed_id();
+    if (fabric == 0) {
+        return false;
+    }
+    char inst[40];
+    snprintf(inst, sizeof(inst), "%016" PRIX64 "-%016" PRIX64, fabric, static_cast<uint64_t>(node));
+    return thread_mgr_srp_resolve(inst, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, 0, nullptr, nullptr) == ESP_OK;
+}
+
+bool node_active_session(NodeId node, SessionHolder & out)
+{
+    node_t *n = find_node(node);
+    if (!n || !session_ready(*n)) {
+        return false;
+    }
+    auto sess = n->session.Get();
+    return sess.HasValue() && out.Grab(sess.Value());
+}
+
 void ctl_reload_now()
 {
-    zbc_mlight_t *rows = static_cast<zbc_mlight_t *>(Platform::MemoryCalloc(kLamps, sizeof(zbc_mlight_t)));
-    if (!rows) {
-        ESP_LOGE(TAG, "No memory to reload the Matter lamps");
+    zbc_mlight_t  *rows = static_cast<zbc_mlight_t *>(Platform::MemoryCalloc(kLamps, sizeof(zbc_mlight_t)));
+    zbc_mremote_t *rems = static_cast<zbc_mremote_t *>(Platform::MemoryCalloc(kRemotes, sizeof(zbc_mremote_t)));
+    if (!rows || !rems) {
+        Platform::MemoryFree(rows);
+        Platform::MemoryFree(rems);
+        ESP_LOGE(TAG, "No memory to reload Matter devices");
         return;
     }
-    const size_t count = mlight_db_snapshot(rows, kLamps);
+    const size_t count   = mlight_db_snapshot(rows, kLamps);
+    const size_t rcount  = mremote_db_snapshot(rems, kRemotes);
 
-    /* Devices first: one per node id that still has rows. */
-    bool    keep[kNodes]       = {};
-    uint8_t lamps[kNodes]      = {};
-    bool    colour[kNodes]     = {};
-    int     node_of[kLamps];
+    /* Devices first: one per node id that still has lamp or remote rows. */
+    bool     keep[kNodes]       = {};
+    uint8_t  lamps[kNodes]      = {};
+    bool     colour[kNodes]     = {};
+    bool     has_rem[kNodes]    = {};
+    uint16_t rem_id[kNodes]     = {};
+    bool     is_icd[kNodes]     = {};
+    bool     on_thread[kNodes]  = {};
+    int      node_of[kLamps];
     for (size_t r = 0; r < count; r++) {
         const int ni = node_for(rows[r].node_id, rows[r].lamp_fabric);
         node_of[r]   = ni;
@@ -1055,7 +1461,20 @@ void ctl_reload_now()
         }
         keep[ni] = true;
         lamps[ni]++;
-        colour[ni] |= (rows[r].features & (ZBC_FEAT_ANY_COLOR | ZBC_FEAT_COLOR_TEMP)) != 0;
+        colour[ni]    |= (rows[r].features & (ZBC_FEAT_ANY_COLOR | ZBC_FEAT_COLOR_TEMP)) != 0;
+        on_thread[ni] |= (rows[r].flags & ZBC_MLIGHT_THREAD) != 0;
+    }
+    for (size_t r = 0; r < rcount; r++) {
+        const int ni = node_for(rems[r].node_id, rems[r].lamp_fabric);
+        if (ni < 0) {
+            ESP_LOGW(TAG, "Too many Matter devices: remote %u is left out", rems[r].id);
+            continue;
+        }
+        keep[ni]       = true;
+        has_rem[ni]    = true;
+        rem_id[ni]     = rems[r].id;
+        is_icd[ni]     = (rems[r].flags & ZBC_MREMOTE_FLAG_ICD) != 0;
+        on_thread[ni] |= (rems[r].flags & ZBC_MREMOTE_FLAG_THREAD) != 0;
     }
     for (int i = 0; i < kNodes; i++) {
         node_t & n = s_nodes[i];
@@ -1063,12 +1482,22 @@ void ctl_reload_now()
             drop_node(n);
             continue;
         }
-        if (n.used && (n.lamps != lamps[i] || n.colour != colour[i])) {
-            /* Lamps came or went (a rescan found more behind a hub): subscribe
-             * again, so the new ones get a first report. */
+        if (n.used && (n.lamps != lamps[i] || n.colour != colour[i] ||
+                       n.has_remote != has_rem[i] || n.is_icd != is_icd[i])) {
+            /* Endpoints or role changed: resubscribe with the new paths. */
             stop_sub(n);
-            n.lamps  = lamps[i];
-            n.colour = colour[i];
+            n.lamps      = lamps[i];
+            n.colour     = colour[i];
+            n.has_remote = has_rem[i];
+            n.is_icd     = is_icd[i];
+        }
+        if (n.used) {
+            n.remote_id = rem_id[i];
+            if (on_thread[i]) {
+                portENTER_CRITICAL(&s_mux);
+                n.on_thread = true;
+                portEXIT_CRITICAL(&s_mux);
+            }
         }
     }
 
@@ -1116,6 +1545,7 @@ void ctl_reload_now()
     }
     portEXIT_CRITICAL(&s_mux);
     Platform::MemoryFree(rows);
+    Platform::MemoryFree(rems);
     zbc_state_bump();
     kick();
 }
@@ -1239,16 +1669,13 @@ struct rescan_req_t {
 void rescan_work(intptr_t arg)
 {
     rescan_req_t *req = reinterpret_cast<rescan_req_t *>(arg);
-    for (auto & n : s_nodes) {
-        if (n.used && n.node_id == req->node_id) {
-            if (session_ready(n)) {
-                rescan_now(n);
-            } else {
-                n.rescan          = true;
-                n.next_connect_us = 0;
-                connect(n);
-            }
-        }
+    node_t *n = find_node(req->node_id);
+    if (n && session_ready(*n)) {
+        rescan_now(*n);
+    } else if (n) {
+        n->rescan          = true;
+        n->next_connect_us = 0;
+        connect(*n);
     }
     Platform::Delete(req);
 }
@@ -1319,11 +1746,13 @@ esp_err_t mctl_start(void)
     {
         esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
         mctl::fabric_load();
+        mctl::thread_ota_start();
         s_running = true;
         mctl::ctl_reload_now();
         DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32(kTickMs), tick_cb, nullptr);
     }
-    ESP_LOGI(TAG, "Matter lamps: %u stored", (unsigned)mlight_db_count());
+    ESP_LOGI(TAG, "Matter devices: %u lamp(s), %u remote(s) stored",
+             (unsigned)mlight_db_count(), (unsigned)mremote_db_count());
     return ESP_OK;
 }
 
@@ -1359,9 +1788,9 @@ esp_err_t mctl_fade_off(uint16_t id)
     return submit(id, cmd(MCTL_CMD_FADE_OFF), 0);
 }
 
-esp_err_t mctl_warm_off(uint16_t id, uint16_t mireds, bool plain_off)
+esp_err_t mctl_warm_off(uint16_t id, uint16_t mireds, bool plain_off, uint16_t transition_ds)
 {
-    return submit(id, cmd(MCTL_CMD_WARM_OFF, mireds, plain_off ? 1 : 0), ZBC_FEAT_COLOR_TEMP);
+    return submit(id, cmd(MCTL_CMD_WARM_OFF, mireds, plain_off ? 1 : 0, transition_ds), ZBC_FEAT_COLOR_TEMP);
 }
 
 esp_err_t mctl_set_ct(uint16_t id, uint16_t mireds, uint16_t transition_ds)
@@ -1472,6 +1901,43 @@ bool mctl_get(uint16_t id, mctl_state_t *out)
     return true;
 }
 
+bool mctl_remote_online(uint16_t id, int64_t *last_seen_us)
+{
+    bool    up   = false;
+    int64_t seen = 0;
+    portENTER_CRITICAL(&s_mux);
+    for (const auto & n : s_nodes) {
+        if (n.used && n.has_remote && n.remote_id == id) {
+            up   = n.up;
+            seen = n.last_seen_us;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (last_seen_us) {
+        *last_seen_us = seen;
+    }
+    return up;
+}
+
+bool mctl_node_is_thread(uint64_t node_id)
+{
+    portENTER_CRITICAL(&s_mux);
+    const node_t *n  = find_node(node_id);
+    const bool    is = n && n->on_thread;
+    portEXIT_CRITICAL(&s_mux);
+    return is;
+}
+
+bool mctl_node_is_icd(uint64_t node_id)
+{
+    portENTER_CRITICAL(&s_mux);
+    const node_t *n  = find_node(node_id);
+    const bool    is = n && n->is_icd;
+    portEXIT_CRITICAL(&s_mux);
+    return is;
+}
+
 bool mctl_has_fabric(void)
 {
     return s_running && mctl::fabric_index() != kUndefinedFabricIndex;
@@ -1487,7 +1953,7 @@ esp_err_t mctl_rescan_node(uint64_t node_id)
     if (!s_running) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (mlight_db_node_rows(node_id) == 0) {
+    if (mlight_db_node_rows(node_id) == 0 && mremote_db_find_by_node(node_id) == 0) {
         return ESP_ERR_NOT_FOUND;
     }
     rescan_req_t *req = Platform::New<rescan_req_t>();
@@ -1500,6 +1966,14 @@ esp_err_t mctl_rescan_node(uint64_t node_id)
         return ESP_FAIL;
     }
     return ESP_OK;
+}
+
+void mctl_release_node(uint64_t node_id, uint8_t lamp_fabric)
+{
+    if (mlight_db_node_rows(node_id) == 0 && mremote_db_find_by_node(node_id) == 0) {
+        mctl_remove_node(node_id, lamp_fabric);
+    }
+    mctl_reload();
 }
 
 esp_err_t mctl_remove_node(uint64_t node_id, uint8_t lamp_fabric)
@@ -1548,6 +2022,7 @@ void mctl_get_status(mctl_status_t *out)
     strlcpy(out->fabric_error, mctl::fabric_error(), sizeof(out->fabric_error));
     out->commands_sent    = s_stats.sent;
     out->commands_failed  = s_stats.failed;
+    out->commands_resent  = s_stats.resent;
     out->commands_dropped = s_stats.dropped;
     out->gate_timeouts    = s_stats.timeouts;
     for (const auto & n : s_nodes) {
@@ -1557,6 +2032,9 @@ void mctl_get_status(mctl_status_t *out)
         mctl_node_status_t & o = out->node[out->nodes++];
         o.node_id       = n.node_id;
         o.lamps         = n.lamps;
+        o.remotes       = n.has_remote ? 1 : 0;
+        o.is_icd        = n.is_icd;
+        o.on_thread     = n.on_thread;
         o.online        = n.up;
         o.subscribed    = n.sub != nullptr;
         o.drops         = n.drops;

@@ -15,8 +15,13 @@ const devices = [
     endpoints: [{ ep: 1, device_id: 0x0830, features: ["switch"], on: null, brightness_pct: null, kelvin: null, min_kelvin: null, max_kelvin: null, hue: null, sat: null, color_mode: null, curves: { level: false, chroma: false }, input_pct: null }] },
   /* A Matter lamp behind a hub: a made-up address, and where it really is. */
   { ieee: "0x025a42434d000001", short_addr: 0, name: "Kitchen ceiling", manufacturer: "Signify Netherlands B.V.", model: "Hue color lamp", online: true, last_seen_s_ago: 20, lqa: null,
-    source: "matter", id: 1, node_id: "80106DE83124FF1E", remote_ep: 12, vendor_id: 0x100b, product_id: 3, bridged: true, verified: false, needs_pairing: false, ota: null,
+    source: "matter", id: 1, node_id: "80106DE83124FF1E", remote_ep: 12, vendor_id: 0x100b, product_id: 3, bridged: true, thread: false, verified: false, needs_pairing: false, ota: null,
     endpoints: [{ ep: 1, device_id: 0, features: ["onoff", "brightness", "color_temp", "color"], on: true, brightness_pct: 80, kelvin: 3000, min_kelvin: 2000, max_kelvin: 6500, hue: 30, sat: 50, color_mode: "color_temp", curves: { level: false, chroma: false }, input_pct: null }] },
+  /* A local Matter-over-Thread lamp (KAJPLATS): supports Thread OTA. */
+  { ieee: "0x025a42434d000002", short_addr: 0, name: "Desk bulb", manufacturer: "IKEA of Sweden", model: "KAJPLATS E27 WS", online: true, last_seen_s_ago: 12, lqa: null,
+    source: "matter", id: 2, node_id: "0000000000000007", remote_ep: 1, vendor_id: 0x117c, product_id: 0x4111, bridged: false, thread: true, verified: false, needs_pairing: false,
+    ota: { protocol: "matter", software_version: 16777220, software_version_string: "1.0.4", hw_version: 1, has_requestor: true, update_possible: true, read_s_ago: 60, queried_s_ago: null },
+    endpoints: [{ ep: 1, device_id: 0, features: ["onoff", "brightness", "color_temp"], on: true, brightness_pct: 70, kelvin: 2700, min_kelvin: 2200, max_kelvin: 4000, hue: null, sat: null, color_mode: "color_temp", curves: { level: false, chroma: false }, input_pct: null }] },
 ];
 /* A pairing walks through the firmware's steps, a second or so each. */
 const PAIR_STEPS = ["find", "pase", "arm", "csr", "root", "noc", "case", "complete", "read"];
@@ -124,19 +129,20 @@ const curves = {
 let permit = 0, seq = 10, boot = Date.now();
 const remotes = [{ seq: 9, ieee: devices[3].ieee, ep: 1, key: 0, event: "click", ago_ms: 45000, name: "Hue button" }];
 const auth = { mode: "open", authorized: true, keys: 0, failsafe_left_s: 0, current: null };
-/* The one Zigbee device image. MOCK_LAYOUT=old shows a box whose updater has
- * not made room yet. A notified device "downloads" it over a minute. */
-const zota = { layout: process.env.MOCK_LAYOUT === "old" ? "old" : "current", image: null, target: null, transfer: null, queries: 3, refused: 3, error: null,
-  last_query: { ieee: devices[1].ieee, short_addr: 0xa2b4, manufacturer_code: 0x110c, image_type: 3, file_version: 0x01020509, s_ago: 3600, answer: "no image stored" } };
-const ROOM = 524288;
+/* The one Zigbee device firmware stream. MOCK_LAYOUT=old shows a box that still
+ * has the unused partition for it. A notified device "downloads" it over a minute. */
+const zota = { layout: process.env.MOCK_LAYOUT === "old" ? "old" : "current", source: null, fetching: false, image: null, target: null, transfer: null, queries: 3, refused: 3, error: null,
+  last_query: { ieee: devices[1].ieee, short_addr: 0xa2b4, manufacturer_code: 0x110c, image_type: 3, file_version: 0x01020509, s_ago: 3600, answer: "no image selected" } };
+const RING = 16384;
 function zotaStatus() {
   const t = zota.transfer, now = Date.now();
   if (t && t.status === null) {
     t.offset = Math.min(t.size, Math.round(((now - t.started) / 60000) * t.size));
     if (t.offset >= t.size) { t.status = 0; zota.target = null; const d = devices.find((x) => x.ieee === t.ieee); if (d?.ota) d.ota.file_version = t.to_version; }
   }
-  const state = zota.layout === "old" ? "no_partition" : t && t.status === null ? "serving" : !zota.image ? "idle" : t ? (t.status === 0 ? "finished" : "failed") : "ready";
-  return { state, room: zota.layout === "old" ? 0 : ROOM, image: zota.image, error: zota.error, target: zota.target,
+  const state = zota.fetching ? "fetching" : t && t.status === null ? "serving" : !zota.image ? "idle" : t ? (t.status === 0 ? "finished" : "failed") : "ready";
+  return { state, ring: state === "serving" || state === "fetching" ? RING : 0, buffered: state === "serving" ? Math.min(RING - 1024, t.size - t.offset) : 0, source: zota.source,
+    image: zota.image, error: zota.error, target: zota.target, need_offset: null, need_len: null, fetches: zota.image ? 1 : 0, fetch_errors: 0, wait_responses: 0,
     transfer: t && { ieee: t.ieee, short_addr: t.short_addr, from_version: t.from_version, to_version: t.to_version, device_version: devices.find((x) => x.ieee === t.ieee)?.ota?.file_version ?? null, offset: t.offset, size: t.size,
       started_s_ago: Math.round((now - t.started) / 1000), progress_s_ago: 0, status: t.status },
     queries: zota.queries, refused: zota.refused, last_query: zota.last_query };
@@ -185,7 +191,9 @@ const surveyNow = () => {
 };
 const status = () => ({ name: "Living Room Hub", wifi: { mode: wifiMode, connected: true, ssid: "elixcon", ip: "192.168.1.42", hostname: "living-room-hub", rssi: -61, channel: 6, weak_uplink: false, temporary_hotspot: false },
   zigbee: { network_up: true, pan_id: 0x5fb3, channel: (moveNow(), zbChannel), channel_move: moveNow(), permit_join_remaining_s: Math.max(0, Math.round((permit - Date.now()) / 1000)), ieee: "0x404ccafffe5a1b2c", radio: { cmd_undelivered: 0, read_undelivered: 1, cmd_retried_later: 0, went_quiet: 0, corrections: 0, gate_timeouts: 0 }, ota: zotaStatus() },
-  device_count: devices.length, uptime_s: Math.round((Date.now() - boot) / 1000) + 5000, version: "mock-1", build: "deadbeef", ota: { partition: "app", pending_verify: false, updater: "mock-updater-1", updater_valid: true, updater_problem: null, layout: zota.layout }, heap: { free: 120000, min_free: 84000, largest: 82000 },
+  thread: { running: true, network_name: "light-hub", channel: zbChannel, pan_id: "0x5FB4", role: "leader", child_count: 1, srp_hosts: 1,
+    ota: { state: "idle", ring: 0, buffered: 0, source: null, image: null, error: null, target: null, need_offset: null, need_len: null, fetches: 0, fetch_errors: 0, wait_stalls: 0, transfer: null, check: null, queries: 0, refused: 0, last_query: null } },
+  device_count: devices.length, uptime_s: Math.round((Date.now() - boot) / 1000) + 5000, version: "mock-1", build: "deadbeef", ota: { partition: "app", pending_verify: false, updater: "mock-updater-1", updater_valid: true, updater_problem: null, layout: zota.layout, ...(zota.layout === "old" ? { layout_reclaim_kb: 320 } : {}) }, heap: { free: 120000, min_free: 84000, largest: 82000 },
   thermal: thermalCfg.gpio === null ? { state: "off", temp_c: null, max_c: null, trip_c: thermalCfg.trip_c, release_c: thermalCfg.trip_c - 5, trips: 0, mv: -1, held: false }
     : { state: 41.3 >= thermalCfg.trip_c ? "hot" : "ok", temp_c: 41.3, max_c: 52, trip_c: thermalCfg.trip_c, release_c: thermalCfg.trip_c - 5, trips: 0, mv: 1120, held: 41.3 >= thermalCfg.trip_c } });
 let thermalCfg = { gpio: null, b: 3350, r0_ohm: 10000, rs_ohm: 10000, ntc_to: "gnd", trip_c: 75, adc_pins: [0, 1, 2, 3, 4, 5, 6] };
@@ -237,7 +245,7 @@ const endAdaptive = (g) => { if (g.adaptive.active) g.adaptive = { ...g.adaptive
 http.createServer(async (req, res) => {
   const u = new URL(req.url, "http://x"); const p = u.pathname.split("/").filter(Boolean); const m = req.method;
   await new Promise((r) => setTimeout(r, 40));
-  if (u.pathname === "/api/state") { const s = adaptiveNow().adaptive_now; groups.forEach((g) => syncGroup(g, s)); return json(res, 200, { status: status(), devices, groups, buttons, remotes, auth }); }
+  if (u.pathname === "/api/state") { const s = adaptiveNow().adaptive_now; groups.forEach((g) => syncGroup(g, s)); const st = status(); return json(res, 200, { status: { ...st, thread: { running: st.thread.running, ota: st.thread.ota } }, devices, groups, buttons, remotes, auth }); }
   if (u.pathname === "/api/status") return json(res, 200, status());
   if (u.pathname === "/api/auth") return json(res, 200, auth);
   if (u.pathname === "/api/auth/keys" && m === "GET") return json(res, 200, { keys: [{ id: 1, kind: "browser", name: "Chrome on macOS", last_used_s_ago: 3, current: true }, { id: 2, kind: "api", name: "Home Assistant", last_used_s_ago: -1, current: false }], max: 8 });
@@ -261,10 +269,12 @@ http.createServer(async (req, res) => {
       nodes: [{ node_id: "80106DE83124FF1E", lamps: 1, online: true, subscribed: true, drops: 0, reports: 12, last_seen_s_ago: 20, down_s: 0, last_error: "" }],
       pairing: pairingNow() } });
   if (u.pathname === "/api/matter/window") return json(res, 200, { ok: true });
+  if (u.pathname === "/api/matter/pair" && m === "GET") return json(res, 200, pairingNow());
   if (u.pathname === "/api/matter/lamps/pair" && m === "POST") {
     const code = String((await body(req)).code ?? "").replace(/[\s-]/g, "");
     if (!/^(\d{11}|\d{21}|MT:.+)$/.test(code)) return json(res, 400, { error: "that is not a Matter pairing code" });
     if (pairingNow().state === "running") return json(res, 409, { error: "a pairing is already running" });
+    if (["fetching", "serving"].includes(zotaStatus().state)) return json(res, 409, { error: "a Zigbee device is getting new firmware right now - pair when it is done, or some seconds after cancelling it" });
     /* A code ending in 0 stands for a device that is not in pairing mode. */
     pairing = { state: "running", step: "find", error: "", node_id: "", lamps: 0, s_ago: 0, started: Date.now() };
     if (code.endsWith("0")) pairing = { ...pairing, state: "failed", step: "failed", error: "no device in pairing mode with that code was found on the network" };
@@ -381,18 +391,35 @@ http.createServer(async (req, res) => {
     if (m === "DELETE") { buttons.splice(buttons.indexOf(b), 1); return json(res, 200, { ok: true }); }
   }
   if (u.pathname === "/api/zigbee/ota" && m === "GET") return json(res, 200, zotaStatus());
-  if (u.pathname === "/api/zigbee/ota/image" && m === "POST") {
-    if (zota.layout === "old") return json(res, 409, { error: "this flash has no zb_ota partition yet - see Settings" });
-    const buf = await rawBody(req); const at = buf.indexOf(Buffer.from([0x1e, 0xf1, 0xee, 0x0b]));
-    if (at < 0) { zota.error = "not a Zigbee OTA file (no 0x0BEEF11E header)"; return json(res, 400, { error: zota.error }); }
-    const total = buf.readUInt32LE(at + 52);
-    if (total > ROOM) return json(res, 400, { error: `the image is ${Math.ceil(total / 1024)} KB, and the coordinator holds up to ${ROOM / 1024} KB` });
-    zota.image = { manufacturer_code: buf.readUInt16LE(at + 10), image_type: buf.readUInt16LE(at + 12), file_version: buf.readUInt32LE(at + 14), stack_version: 2, size: total,
-      header: buf.subarray(at + 20, at + 52).toString("latin1").replace(/\0.*$/s, ""), crc: "0badc0de" };
-    zota.error = null; if (zota.transfer?.status !== null) zota.transfer = null;
-    return json(res, 200, { ok: true, ota: zotaStatus() });
+  if (["/api/zigbee/ota/url", "/api/zigbee/ota/stream"].includes(u.pathname) && pairingNow().state === "running")
+    return json(res, 409, { error: "a Matter device is being paired right now; try again when that is done" });
+  if (u.pathname === "/api/zigbee/ota/url" && m === "POST") {
+    const b = await body(req);
+    zota.source = "url"; zota.fetching = true; zota.error = null; zota.target = b.ieee ?? null; zota.transfer = null;
+    setTimeout(() => {
+      zota.fetching = false;
+      zota.image = { manufacturer_code: b.manufacturer_code ?? 0x100b, image_type: b.image_type ?? 0x10f, file_version: b.file_version ?? 0x01001a02, stack_version: 2, size: b.file_size ?? 300000, header: "Mock URL stream" };
+      if (b.ieee) {
+        const d = devices.find((x) => x.ieee === b.ieee);
+        if (d?.ota) zota.transfer = { ieee: b.ieee, short_addr: d.short_addr, from_version: d.ota.file_version, to_version: zota.image.file_version, offset: 0, size: zota.image.size, started: Date.now(), status: null };
+      }
+    }, 1500);
+    return json(res, 202, zotaStatus());
   }
-  if (u.pathname === "/api/zigbee/ota/image" && m === "DELETE") { zota.image = null; zota.transfer = null; return json(res, 200, { ok: true }); }
+  if (u.pathname === "/api/zigbee/ota/stream" && m === "POST") {
+    const b = await body(req);
+    const buf = Buffer.from(b.header_b64 || "", "base64");
+    if (buf.length < 56 || buf.readUInt32LE(0) !== 0x0beef11e) return json(res, 400, { error: "not a Zigbee OTA header" });
+    zota.source = "push"; zota.fetching = false; zota.error = null; zota.target = b.ieee ?? null; zota.transfer = null;
+    zota.image = { manufacturer_code: buf.readUInt16LE(10), image_type: buf.readUInt16LE(12), file_version: buf.readUInt32LE(14), stack_version: 2, size: buf.readUInt32LE(52),
+      header: buf.subarray(20, 52).toString("latin1").replace(/\0.*$/s, "") };
+    return json(res, 200, zotaStatus());
+  }
+  if (u.pathname === "/api/zigbee/ota/chunk" && m === "POST") {
+    await rawBody(req);
+    return json(res, 200, zotaStatus());
+  }
+  if (u.pathname === "/api/zigbee/ota/image" && m === "DELETE") { zota.image = null; zota.source = null; zota.fetching = false; zota.transfer = null; zota.target = null; return json(res, 200, { ok: true }); }
   if (u.pathname === "/api/zigbee/ota/target") { zota.target = (await body(req)).ieee ?? null; return json(res, 200, zotaStatus()); }
   if (u.pathname === "/api/zigbee/ota/notify") {
     const b = await body(req);

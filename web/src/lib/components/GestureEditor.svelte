@@ -4,13 +4,16 @@
 	import { blankRule, hasTarget } from "$lib/buttons.ts";
 	import type { Rule, Gesture, SensorEvent } from "$lib/types.ts";
 	/* `left` is how many more rows the button's pool takes, all its gestures
-	 * together. `sensor` for a motion sensor's events, which never dim. */
-	let { gesture, label, rules, left, ontest, sensor = false }:
-		{ gesture: Gesture | SensorEvent; label: string; rules: Rule[]; left: number; ontest: () => void; sensor?: boolean } = $props();
+	 * together. `sensor` for a motion sensor's events, which never dim; `wheel` for
+	 * the turning of a wheel that counts its notches. */
+	let { gesture, label, rules, left, ontest, sensor = false, wheel = false }:
+		{ gesture: Gesture | SensorEvent; label: string; rules: Rule[]; left: number; ontest: () => void; sensor?: boolean; wheel?: boolean } = $props();
 	const bare = $derived(rules.length === 1 && rules[0].when === "always" && rules[0].do === "none" && !hasTarget(rules[0]));
 	/* More than one case: the conditions decide between them. */
 	const cases = $derived(rules.filter((r, i) => i === 0 || !r.and).length);
-	const note = $derived(gesture === "long"
+	const note = $derived(wheel
+		? "Each notch you turn moves the brightness by this much, however fast you turn."
+		: gesture === "long"
 		? "Hold to sweep. A reversing dim turns round at full and at minimum, and each new hold goes the other way. One hold can dim up to four rooms or lights."
 		: cases > 1 ? "Tried in order — the first one that fits wins, with the rules joined to it by “and”." : "");
 	function onlyWhen() {
@@ -60,7 +63,7 @@
 	</div>
 	<div class="flex flex-col gap-2">
 		{#each rules as rule, i (i)}
-			<RuleRow {rule} {sensor} first={i === 0} showWhen={cases > 1 || rule.when !== "always"} removable={rules.length > 1} onremove={() => remove(i)} />
+			<RuleRow {rule} {sensor} {wheel} first={i === 0} showWhen={cases > 1 || rule.when !== "always"} removable={rules.length > 1} onremove={() => remove(i)} />
 		{/each}
 	</div>
 	{#if !bare}

@@ -9,7 +9,7 @@
 	<Dialog.Content showCloseButton={false}>
 		<Dialog.Header>
 			<Dialog.Title>Are you sure?</Dialog.Title>
-			<Dialog.Description>{c?.message}</Dialog.Description>
+			<Dialog.Description class="whitespace-pre-line">{c?.message}</Dialog.Description>
 		</Dialog.Header>
 		<Dialog.Footer class="flex-row justify-end gap-2">
 			<Button variant="ghost" onclick={() => c?.resolve(false)}>Cancel</Button>

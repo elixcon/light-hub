@@ -12,11 +12,11 @@
 #define CHIP_DEVICE_CONFIG_DEVICE_PRODUCT_NAME "Light Hub"
 
 /* Sessions this box sets up itself (main/matter_ctl.cpp): one per paired Matter
- * lamp or hub, all asked for at boot, besides the bridge's own subscription
+ * lamp, remote or hub, all asked for at boot, besides the bridge's own subscription
  * resumption to its controllers. A pending setup is cheap; the CASE clients that
  * do the work are not, and stay at CHIP's two - a setup that finds none free is
  * failed and tried again a few seconds later. */
-#define CHIP_CONFIG_DEVICE_MAX_ACTIVE_DEVICES 8
+#define CHIP_CONFIG_DEVICE_MAX_ACTIVE_DEVICES 12
 
 /* After a restart the bridge resumes its controllers' subscriptions itself: CHIP
  * keeps each one in nvs_matter, sets up CASE to the subscriber and reports on it

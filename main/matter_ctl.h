@@ -50,7 +50,10 @@ esp_err_t mctl_set_onoff(uint16_t id, zb_onoff_cmd_t cmd);
 esp_err_t mctl_set_level(uint16_t id, uint8_t level, uint16_t transition_ds);
 esp_err_t mctl_fade_in(uint16_t id, uint8_t level, uint16_t transition_ds);
 esp_err_t mctl_fade_off(uint16_t id);
-esp_err_t mctl_warm_off(uint16_t id, uint16_t mireds, bool plain_off);
+/* Down to dark and to the colour side by side over `transition_ds`, then the off;
+ * with 0, the colour and the off at once. A command that comes before the off has
+ * gone replaces it. */
+esp_err_t mctl_warm_off(uint16_t id, uint16_t mireds, bool plain_off, uint16_t transition_ds);
 esp_err_t mctl_set_ct(uint16_t id, uint16_t mireds, uint16_t transition_ds);
 esp_err_t mctl_set_hs(uint16_t id, uint8_t hue, uint8_t saturation, uint16_t transition_ds);
 esp_err_t mctl_set_xy(uint16_t id, uint16_t x, uint16_t y, uint16_t transition_ds);
@@ -71,6 +74,14 @@ typedef struct {
     int64_t last_seen_us;     /* the last report or keep-alive, 0 never */
 } mctl_state_t;
 bool      mctl_get(uint16_t id, mctl_state_t *out);
+/* Subscription liveness for a Matter remote (mremote_db id). Returns true if
+ * online; sets *last_seen_us when non-NULL (0 if never heard since boot). */
+bool      mctl_remote_online(uint16_t id, int64_t *last_seen_us);
+/* True when `node_id` is paired on light-hub's own local Thread network (from
+ * persisted Thread flag or local SRP resolution). */
+bool      mctl_node_is_thread(uint64_t node_id);
+/* True when `node_id` advertises ICDManagement (sleepy Thread remote). */
+bool      mctl_node_is_icd(uint64_t node_id);
 
 /* Whether this box has a fabric of its own at all: without one, every stored lamp
  * needs pairing again (a Matter reset erased it). */
@@ -81,25 +92,45 @@ uint8_t   mctl_fabric_index(void);
 
 /* Why our fabric could not be made - the first pairing makes it: the box's Matter
  * fabric table is full (a controller has to go), or a controller is adding the box
- * at this moment and the table's pending state is theirs. Codes of our own, above
+ * at this moment and the table's pending state is theirs. And why a pairing has to
+ * wait: a device is being sent firmware (ota_stream_hold). Codes of our own, above
  * every ESP-IDF range, as ZB_ERR_UNREACHABLE is. */
 #define MCTL_ERR_NO_FABRIC_SLOT ((esp_err_t)0x5A0101)
 #define MCTL_ERR_BRIDGE_BUSY    ((esp_err_t)0x5A0102)
+#define MCTL_ERR_OTA_BUSY       ((esp_err_t)0x5A0103)
 
 /* Pairing: `code` is the 11- or 21-digit manual code or the "MT:" QR payload of a
  * device in pairing mode. ESP_OK when a pairing has started (202), ESP_ERR_INVALID_ARG
  * for a code that does not parse (400), ESP_ERR_INVALID_STATE when one is already
- * running or Matter is not (409), and the two above (409). Our fabric is made here,
+ * running or Matter is not (409), and the three above (409). Our fabric is made here,
  * the first time, before the device is looked for. Progress is in mctl_get_status. */
 esp_err_t mctl_pair(const char *code);
+
+/* True while a pairing needs the heap for itself: one that may go over Bluetooth,
+ * from its start until it has ended and Bluetooth is down. Not one whose device
+ * was found on the network. */
+bool mctl_pair_needs_heap(void);
+
+/* Lets Zigbee firmware go on once no pairing runs and Bluetooth is down. The
+ * bridge task calls it on every round, so it cannot be missed by any of the ways
+ * a pairing ends. */
+void mctl_pair_service(void);
+
+/* Line i of what the last pairing left in its error log, oldest first: CHIP's own
+ * error lines, and one for each failed handshake. False past the end. */
+#define MCTL_PAIR_LOG_LEN 100
+bool mctl_pair_log(int i, char out[MCTL_PAIR_LOG_LEN]);
 
 /* Reads a device's endpoints again - a lamp added to a hub after it was paired
  * appears only this way. ESP_ERR_NOT_FOUND for a node with no rows. */
 esp_err_t mctl_rescan_node(uint64_t node_id);
 
 /* Tells a device to forget our fabric (RemoveFabric), best effort, and stops
- * talking to it. For after its last row was removed from mlight_db. */
+ * talking to it. */
 esp_err_t mctl_remove_node(uint64_t node_id, uint8_t lamp_fabric);
+/* For after one of a device's rows was removed: mctl_remove_node once no table
+ * has a row of it any more, and mctl_reload. */
+void      mctl_release_node(uint64_t node_id, uint8_t lamp_fabric);
 
 /* RemoveFabric on every device, for a Matter or factory reset that is about to
  * erase our fabric. Waits at most `timeout_ms` for the answers; a lamp that misses
@@ -118,6 +149,9 @@ typedef enum {
 typedef struct {
     uint64_t node_id;
     uint8_t  lamps;           /* rows in mlight_db */
+    uint8_t  remotes;         /* 1 when node has a row in mremote_db */
+    bool     is_icd;          /* ICDManagement cluster advertised */
+    bool     on_thread;       /* paired onto light-hub's local Thread network */
     bool     online;
     bool     subscribed;      /* a subscription exists, up or retrying */
     uint32_t drops;           /* times the subscription went down since boot */
@@ -138,18 +172,21 @@ typedef struct {
     char     pair_error[96];  /* why the last one failed, "" otherwise */
     uint64_t pair_node_id;
     uint8_t  pair_lamps;      /* lamps the last successful pairing added */
+    uint8_t  pair_remotes;    /* remotes the last successful pairing added */
+    uint8_t  pair_retries;    /* handshakes the last pairing started again, 0 or 1 */
     uint32_t pair_ago_s;      /* since the last pairing started */
     /* The boot-wide lowest free heap as each step of the last pairing ended,
      * by step (MCTL_PAIR_STEPS, the order of `pair_step` names; 0 not reached).
      * It only ever falls, so the step it falls in is the one that cost it. */
-#define MCTL_PAIR_STEPS 12
+#define MCTL_PAIR_STEPS 14
     uint32_t pair_heap_low[MCTL_PAIR_STEPS];
     const char *pair_step_names[MCTL_PAIR_STEPS];
     uint8_t  nodes;
     mctl_node_status_t node[MCTL_STATUS_NODES];
     uint32_t commands_sent;
     uint32_t commands_failed;
-    uint32_t commands_dropped; /* waited past the stale limit for a session */
+    uint32_t commands_resent;  /* got no answer, and went again or gave way to a newer one */
+    uint32_t commands_dropped; /* could not be delivered within the stale limit */
     uint32_t gate_timeouts;
     /* The CHIP task's stack at its fullest since boot, as bytes never used: the
      * controller's callbacks all run on it, at the bottom of CHIP's own. */

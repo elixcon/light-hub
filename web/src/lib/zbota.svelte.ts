@@ -1,25 +1,24 @@
-/* Updating a Zigbee device: find its image in the Zigbee2MQTT index, download
- * it here in the browser, strip any wrapper, upload the plain file to the
- * coordinator, and ask the device to fetch it. The device then pulls it block by
- * block over Zigbee, which takes minutes - that part is the coordinator's, and
- * its progress comes back in every poll as status.zigbee.ota.
+/* Updating a Zigbee device: find its image in the Zigbee2MQTT index and hand
+ * the URL to the coordinator, which streams the file directly via HTTP/HTTPS
+ * Range requests through a 16 KiB buffer in RAM and notifies the device once
+ * the start of it is there. The tab can close immediately, images of any size
+ * work, and sleepy remotes download unattended whenever they wake.
  *
- * GitHub answers raw.githubusercontent.com with Access-Control-Allow-Origin: *,
- * which is what makes this possible from a page served by the coordinator. The
- * page is plain HTTP, so WebCrypto is not available to check the index's
- * sha512; the download is checked against the entry's size and the OTA header
- * against its manufacturer, image type and version instead.
+ * Local files picked from the user's computer are unwrapped here (trimOta) and
+ * pushed into the same buffer (pushstream.ts).
  *
- * Module state, so leaving the page and coming back keeps the bar. */
+ * Module state, so leaving the page and coming back keeps the status bar. */
 import { toast } from "./toast.svelte.ts";
-import { app, data, refresh, setPaused } from "./state.svelte.ts";
+import { app, data, refresh, setStatusHook } from "./state.svelte.ts";
 import { post, del } from "./api.ts";
-import { INDEX_URL, askedSince, checkAgainstEntry, kb, newestFor, trimOta, versionText, type IndexEntry } from "./zbota.ts";
-import type { Device } from "./types.ts";
+import { createPushStream } from "./pushstream.ts";
+import { sleep } from "./utils.ts";
+import { INDEX_URL, WAKE_WAIT_MS, askedSince, bytesToBase64, newestFor, trimOta, versionText, type IndexEntry } from "./zbota.ts";
+import type { Device, ZbOtaStatus } from "./types.ts";
 
 export const zbota = $state({
   busy: false,
-  ieee: null as string | null,        /* the device the bar belongs to */
+  ieee: null as string | null,        /* the device the local progress bar belongs to */
   fraction: null as number | null,    /* null = indeterminate */
   message: "",
   asking: null as string | null,      /* a sleepy device being waited on to wake and answer */
@@ -27,6 +26,12 @@ export const zbota = $state({
 
 let index: IndexEntry[] | null = null;
 let indexLoading: Promise<IndexEntry[]> | null = null;
+
+const setOta = (next: ZbOtaStatus) => { if (app.status) app.status.zigbee.ota = next; };
+
+const push = createPushStream<ZbOtaStatus>("/api/zigbee/ota/chunk", () => app.status?.zigbee.ota, setOta);
+
+setStatusHook((s) => push.sync(s.zigbee?.ota));
 
 /* 567 KB, fetched once per page load and only when somebody asks. */
 export function loadIndex(): Promise<IndexEntry[]> {
@@ -48,13 +53,7 @@ export type UpdateCheck =
   | { kind: "unknown" }                       /* the device has not said what it runs */
   | { kind: "no_answer" }                     /* a remote was asked and did not wake up to answer */
   | { kind: "current" }
-  | { kind: "available"; entry: IndexEntry; fits: boolean };
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/* How long a remote is given to be woken. The coordinator holds the question
- * for ten minutes, but somebody looking at a spinner is not. */
-const WAKE_WAIT_MS = 90_000;
+  | { kind: "available"; entry: IndexEntry };
 
 /* Makes a device say what it runs now, and waits for the answer: what is on
  * record can be missing, or stale - a device that has just updated need not
@@ -93,8 +92,7 @@ export async function checkForUpdate(device: Device): Promise<UpdateCheck> {
     model: d.model,
   });
   if (!entry) return { kind: "current" };
-  const room = app.status?.zigbee.ota?.room ?? 0;
-  return { kind: "available", entry, fits: room > 0 && entry.fileSize <= room };
+  return { kind: "available", entry };
 }
 
 const show = (ieee: string, fraction: number | null, message: string) => {
@@ -103,98 +101,12 @@ const show = (ieee: string, fraction: number | null, message: string) => {
   zbota.message = message;
 };
 
-/* GitHub sends nothing for this long: give up rather than leave the page busy
- * with nothing on show. */
-const DOWNLOAD_STALL_MS = 20_000;
-
-async function download(entry: IndexEntry, ieee: string): Promise<Uint8Array> {
-  show(ieee, null, `Downloading ${entry.fileName} from GitHub…`);
-  const abort = new AbortController();
-  let stalled = false;
-  let timer = 0;
-  const arm = () => {
-    clearTimeout(timer);
-    timer = window.setTimeout(() => { stalled = true; abort.abort(); }, DOWNLOAD_STALL_MS);
-  };
-  arm();
-  try {
-    const r = await fetch(entry.url, { signal: abort.signal });
-    if (!r.ok || !r.body) throw new Error(`the image download answered ${r.status}`);
-    const total = entry.fileSize;
-    const buf = new Uint8Array(total + 4096);
-    const reader = r.body.getReader();
-    let got = 0;
-    for (;;) {
-      arm();
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (got + value.byteLength > buf.byteLength) throw new Error("the image is larger than the index says");
-      buf.set(value, got);
-      got += value.byteLength;
-      show(ieee, (0.5 * got) / total, `Downloading ${entry.fileName}… ${Math.round((100 * got) / total)} %`);
-    }
-    if (got !== total) throw new Error(`the download has ${got} bytes, the index says ${total}`);
-    return buf.subarray(0, got);
-  } catch (err: any) {
-    if (stalled) throw new Error(`GitHub sent nothing for ${DOWNLOAD_STALL_MS / 1000} s`);
-    if (err instanceof TypeError) throw new Error("could not reach GitHub for the image");
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/* Resolves once the coordinator has stored and checked the file. The upload is
- * XMLHttpRequest for its progress events; the server answers one request at a
- * time, so the poll waits. */
-function upload(file: Uint8Array, name: string, ieee: string, from: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/zigbee/ota/image");
-    xhr.upload.onprogress = (ev) => {
-      if (!ev.lengthComputable) return;
-      const f = ev.loaded / ev.total;
-      show(ieee, from + (0.95 - from) * f, `Handing it to the coordinator… ${Math.round(100 * f)} %`);
-    };
-    xhr.onload = () => {
-      if (xhr.status === 200) { resolve(); return; }
-      let why = `the coordinator refused the image (${xhr.status})`;
-      try { why = JSON.parse(xhr.responseText).error || why; } catch { /* not JSON */ }
-      reject(new Error(why));
-    };
-    xhr.onerror = () => reject(new Error("the connection to the coordinator dropped during the upload"));
-    const form = new FormData();
-    form.append("file", new Blob([file as BlobPart], { type: "application/octet-stream" }), name);
-    xhr.send(form);
-  });
-}
-
-/* The stored image is already this one: no need to send it again. */
-function alreadyStored(entry: { manufacturerCode: number; imageType: number; fileVersion: number }): boolean {
-  const img = app.status?.zigbee.ota?.image;
-  return !!img && img.manufacturer_code === entry.manufacturerCode && img.image_type === entry.imageType &&
-    img.file_version >>> 0 === entry.fileVersion >>> 0;
-}
-
-async function run(d: Device, work: () => Promise<void>) {
-  if (zbota.busy) { toast("Another firmware image is on its way already"); return; }
-  zbota.busy = true;
-  try {
-    await work();
-    show(d.ieee, 1, `Asking ${d.name} to fetch it…`);
-    await post("/api/zigbee/ota/notify", { ieee: d.ieee });
-    show(d.ieee, null, isSleepy(d)
-      ? "Waiting for the remote to ask for it — press one of its buttons to wake it."
-      : "Waiting for the device to ask for it…");
-    toast(`Firmware offered to ${d.name}`);
-  } catch (err: any) {
-    show(d.ieee, 0, `Not installed: ${err.message}`);
-    toast(`Not installed: ${err.message}`);
-  } finally {
-    zbota.busy = false;
-    setPaused(false);
-    refresh();
-  }
+/* The active URL stream is already this exact image: just notify the device. */
+function alreadyStreamingUrl(entry: { manufacturerCode: number; imageType: number; fileVersion: number }): boolean {
+  const s = app.status?.zigbee.ota;
+  const img = s?.image;
+  return s?.source === "url" && !!img && img.manufacturer_code === entry.manufacturerCode &&
+    img.image_type === entry.imageType && img.file_version >>> 0 === entry.fileVersion >>> 0;
 }
 
 /* A device whose endpoints are all remote keys or motion sensors sleeps. The
@@ -204,23 +116,46 @@ async function run(d: Device, work: () => Promise<void>) {
 export const isSleepy = (d: Device) =>
   d.endpoints.length > 0 && d.endpoints.every((e) => e.features.includes("switch") || e.features.includes("motion"));
 
-export function installEntry(d: Device, entry: IndexEntry) {
-  return run(d, async () => {
-    if (alreadyStored(entry)) return;
-    const raw = await download(entry, d.ieee);
-    const { file, header } = trimOta(raw);
-    const bad = checkAgainstEntry(header, entry);
-    if (bad) throw new Error(bad);
-    show(d.ieee, 0.5, "Handing it to the coordinator…");
-    setPaused(true);
-    await upload(file, entry.fileName, d.ieee, 0.5);
-  });
+/* Hands the index entry's URL straight to the coordinator, which fetches the
+ * start of it via HTTP/HTTPS Range requests and notifies the device itself. */
+export async function installEntry(d: Device, entry: IndexEntry) {
+  if (zbota.busy) { toast("Another firmware update is starting already"); return; }
+  zbota.busy = true;
+  push.clear();
+  try {
+    if (alreadyStreamingUrl(entry)) {
+      show(d.ieee, null, `Asking ${d.name} to fetch it…`);
+      setOta(await post<ZbOtaStatus>("/api/zigbee/ota/notify", { ieee: d.ieee }));
+    } else {
+      show(d.ieee, null, `Starting stream of ${entry.fileName}…`);
+      setOta(await post<ZbOtaStatus>("/api/zigbee/ota/url", {
+        url: entry.url,
+        ieee: d.ieee,
+        manufacturer_code: entry.manufacturerCode,
+        image_type: entry.imageType,
+        file_version: entry.fileVersion,
+        file_size: entry.fileSize,
+      }));
+    }
+    zbota.ieee = null;
+    zbota.message = "";
+    toast(`Firmware stream started for ${d.name}`);
+  } catch (err: any) {
+    show(d.ieee, 0, `Not installed: ${err.message}`);
+    toast(`Not installed: ${err.message}`);
+  } finally {
+    zbota.busy = false;
+    refresh();
+  }
 }
 
-/* A file from this computer. Checked against what the device says it runs, so
- * a lamp is not offered another model's firmware by a slip of the file picker. */
-export function installFile(d: Device, picked: File) {
-  return run(d, async () => {
+/* A file from this computer: unwrapped locally, header sent to /api/zigbee/ota/stream,
+ * and the windows the coordinator asks for pushed into its buffer. */
+export async function installFile(d: Device, picked: File) {
+  if (zbota.busy) { toast("Another firmware update is starting already"); return; }
+  zbota.busy = true;
+  push.clear();
+  try {
     show(d.ieee, null, `Reading ${picked.name}…`);
     const { file, header } = trimOta(new Uint8Array(await picked.arrayBuffer()));
     const o = d.ota;
@@ -230,12 +165,30 @@ export function installFile(d: Device, picked: File) {
     if (o && o.image_type != null && o.image_type !== header.imageType) {
       throw new Error(`the file is image type 0x${header.imageType.toString(16)}, the device wants 0x${o.image_type.toString(16)}`);
     }
-    const room = app.status?.zigbee.ota?.room ?? 0;
-    if (room && file.byteLength > room) throw new Error(`the image is ${kb(file.byteLength)}, the coordinator holds ${kb(room)}`);
-    if (alreadyStored({ manufacturerCode: header.manufacturerCode, imageType: header.imageType, fileVersion: header.fileVersion })) return;
-    setPaused(true);
-    await upload(file, picked.name, d.ieee, 0.1);
-  });
+    show(d.ieee, null, "Starting local firmware stream…");
+    const header_b64 = bytesToBase64(file.subarray(0, header.headerLength));
+    const st = await post<ZbOtaStatus>("/api/zigbee/ota/stream", { ieee: d.ieee, header_b64 });
+    setOta(st);
+    push.start(file);
+
+    if (st.need_offset != null && st.need_len) {
+      show(d.ieee, 0.5, "Sending the start of the file…");
+      await push.pump(st.need_offset, st.need_len);
+    }
+
+    show(d.ieee, 1, `Asking ${d.name} to fetch it…`);
+    setOta(await post<ZbOtaStatus>("/api/zigbee/ota/notify", { ieee: d.ieee }));
+    zbota.ieee = null;
+    zbota.message = "";
+    toast(`Streaming ${picked.name} to ${d.name} — keep this tab open`);
+  } catch (err: any) {
+    push.clear();
+    show(d.ieee, 0, `Not installed: ${err.message}`);
+    toast(`Not installed: ${err.message}`);
+  } finally {
+    zbota.busy = false;
+    refresh();
+  }
 }
 
 export async function askAgain(d: Device) {
@@ -248,6 +201,11 @@ export async function askAgain(d: Device) {
 }
 
 export async function cancelTarget() {
+  const s = app.status?.zigbee.ota;
+  if (s?.state === "fetching" || s?.source === "push") {
+    await removeImage();
+    return;
+  }
   try { await post("/api/zigbee/ota/target", { ieee: null }); toast("No device will be given the image"); }
   catch (err: any) { toast(err.message); }
   zbota.ieee = null;
@@ -261,22 +219,33 @@ export async function askEveryone() {
 }
 
 export async function removeImage() {
-  try { await del("/api/zigbee/ota/image"); toast("Image removed"); }
+  push.clear();
+  try { await del("/api/zigbee/ota/image"); toast("Firmware stream cleared"); }
   catch (err: any) { toast(err.message); }
   zbota.ieee = null;
   refresh();
 }
 
 /* What status.zigbee.ota says about one device, in words, or null when the
- * image has nothing to do with it. */
+ * active stream has nothing to do with it. */
 export function transferText(ieee: string, sleepy = false): { fraction: number | null; text: string; done: boolean } | null {
   const s = app.status?.zigbee.ota;
   if (!s) return null;
+  if (s.state === "fetching" && s.target === ieee) {
+    return { fraction: null, done: false, text: "Fetching the start of the firmware from the server…" };
+  }
+  if (s.target === ieee && s.error && !s.image) {
+    return { fraction: 0, done: true, text: `Download failed: ${s.error}` };
+  }
   const t = s.transfer;
   if (t && t.ieee === ieee) {
     const pct = t.size ? Math.floor((100 * t.offset) / t.size) : 0;
-    if (s.state === "serving") return { fraction: t.size ? t.offset / t.size : null, text: `Sending ${versionText(t.to_version)} over Zigbee… ${pct} %`, done: false };
-    if (s.state === "stalled") return { fraction: t.size ? t.offset / t.size : null, text: `Stalled at ${pct} % — the device has not asked for more in ${Math.floor(t.progress_s_ago / 60)} min.`, done: false };
+    const pushNote = s.source === "push" ? " Keep this tab open until it finishes." : "";
+    if (s.state === "serving") {
+      const errNote = s.error ? ` (retrying fetch: ${s.error})` : "";
+      return { fraction: t.size ? t.offset / t.size : null, text: `Sending ${versionText(t.to_version)} over Zigbee… ${pct} %.${pushNote}${errNote}`, done: false };
+    }
+    if (s.state === "stalled") return { fraction: t.size ? t.offset / t.size : null, text: `Stalled at ${pct} % — the device has not asked for more in ${Math.floor(t.progress_s_ago / 60)} min.${pushNote}`, done: false };
     if (t.status === 0) {
       if (t.device_version != null && t.device_version >>> 0 === t.to_version >>> 0) {
         return { fraction: 1, text: `Updated: the device now runs ${versionText(t.to_version)}.`, done: true };
@@ -286,9 +255,10 @@ export function transferText(ieee: string, sleepy = false): { fraction: number |
     if (t.status !== null) return { fraction: 0, text: `The device stopped the update (status 0x${t.status.toString(16).padStart(2, "0")}). Its old firmware keeps running.`, done: true };
   }
   if (s.target === ieee && s.image) {
+    const pushNote = s.source === "push" ? " Keep this tab open until the transfer finishes." : "";
     return { fraction: null, done: false, text: sleepy
-      ? `Waiting for the remote to ask for ${versionText(s.image.file_version)} — press one of its buttons to wake it. The offer is repeated each time it wakes for ten minutes.`
-      : `Waiting for the device to ask for ${versionText(s.image.file_version)}…` };
+      ? `Waiting for the remote to ask for ${versionText(s.image.file_version)} — press one of its buttons to wake it. The offer is repeated each time it wakes for ten minutes.${pushNote}`
+      : `Waiting for the device to ask for ${versionText(s.image.file_version)}…${pushNote}` };
   }
   return null;
 }

@@ -70,7 +70,7 @@ static void test_list(void)
      * network it moves the coordinator alone), runtime state, one-shots. */
     static const char *const NEVER[] = {
         "zb_chan", "zb_upd_id", "al_running", "lstate1", "light1", "crash",
-        "zota_len", "zota_crc", "upd_wait", "wifi_setup1", "_apply", "", NULL,
+        "upd_wait", "wifi_setup1", "_apply", "", NULL,
     };
     for (size_t i = 0; i < sizeof(NEVER) / sizeof(NEVER[0]); i++) {
         CHECK(cb_find(NEVER[i]) == NULL, "\"%s\" is in the backup", NEVER[i] ? NEVER[i] : "(null)");

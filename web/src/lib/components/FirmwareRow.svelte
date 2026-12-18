@@ -2,7 +2,7 @@
 	/* A Zigbee device's firmware: what it runs, whether the Zigbee2MQTT index has
 	 * something newer, and the update on its way. See zbota.svelte.ts. */
 	import { Button } from "$lib/components/ui/button";
-	import { Progress } from "$lib/components/ui/progress";
+	import TransferBar from "./TransferBar.svelte";
 	import { app } from "$lib/state.svelte.ts";
 	import { kb, versionText } from "$lib/zbota.ts";
 	import { zbota, checkForUpdate, installEntry, installFile, askAgain, cancelTarget, isSleepy, transferText,
@@ -13,7 +13,6 @@
 
 	const o = $derived(device.ota ?? null);
 	const status = $derived(app.status?.zigbee.ota);
-	const oldLayout = $derived(app.status?.ota?.layout === "old");
 	const known = $derived(!!o && o.manufacturer_code != null && o.image_type != null && o.file_version != null);
 	const sleepy = $derived(isSleepy(device));
 	const remote = $derived(transferText(device.ieee, sleepy));
@@ -40,7 +39,7 @@
 </script>
 
 {#snippet wake()}
-	<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
+	<TransferBar fraction={null} />
 	<p class="text-xs">Press one of its buttons now to wake it — it does whatever that button is set up to do.</p>
 {/snippet}
 
@@ -54,11 +53,7 @@
 			{/if}
 		</div>
 
-		{#if oldLayout}
-			<p class="text-muted-foreground text-xs">Updating it needs room on the coordinator first — see Settings, Zigbee device firmware.</p>
-		{:else if status?.state === "no_partition"}
-			<p class="text-muted-foreground text-xs">This coordinator has no room for device firmware.</p>
-		{:else if !known}
+		{#if !known}
 			{#if waking}
 				{@render wake()}
 			{:else if check?.kind === "no_answer"}
@@ -74,24 +69,16 @@
 			<div><Button variant="outline" size="sm" disabled={checking} onclick={runCheck}>{checking ? "Asking…" : sleepy ? "Ask it" : "Check for updates"}</Button></div>
 		{:else}
 			{#if remote && !(local && zbota.busy)}
-				{#if remote.fraction === null}
-					<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
-				{:else if !remote.done}
-					<Progress value={remote.fraction * 100} class="h-2" />
-				{/if}
+				{#if !remote.done}<TransferBar fraction={remote.fraction} />{/if}
 				<p class="text-muted-foreground text-xs">{remote.text}</p>
 				{#if !remote.done}
 					<div class="flex flex-wrap gap-2">
-						{#if status?.state !== "serving"}<Button variant="outline" size="sm" onclick={() => askAgain(device)}>Ask again</Button>{/if}
+						{#if status?.state !== "serving" && status?.state !== "fetching"}<Button variant="outline" size="sm" onclick={() => askAgain(device)}>Ask again</Button>{/if}
 						<Button variant="ghost" size="sm" onclick={cancelTarget}>Cancel</Button>
 					</div>
 				{/if}
 			{:else if local}
-				{#if local.fraction === null}
-					<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
-				{:else if local.fraction > 0}
-					<Progress value={local.fraction * 100} class="h-2" />
-				{/if}
+				{#if local.fraction !== 0}<TransferBar fraction={local.fraction} />{/if}
 				<p class="text-muted-foreground text-xs">{local.message}</p>
 			{/if}
 
@@ -103,15 +90,12 @@
 						{versionText(check.entry.fileVersion)} is available ({kb(check.entry.fileSize)}).
 						{#if check.entry.releaseNotes?.startsWith("http")}<a class="text-primary underline" href={check.entry.releaseNotes} target="_blank" rel="noreferrer">Release notes</a>{:else if check.entry.releaseNotes}<span class="text-muted-foreground">{check.entry.releaseNotes}</span>{/if}
 					</p>
-					{#if !check.fits}
-						<p class="text-muted-foreground text-xs">It is larger than the {kb(status?.room ?? 0)} the coordinator can hold.</p>
-					{/if}
 				{:else if check?.kind === "current"}
 					<p class="text-muted-foreground text-xs">No newer firmware in the Zigbee2MQTT index.</p>
 				{/if}
 				{#if checkError}<p class="text-destructive text-xs">{checkError}</p>{/if}
 				<div class="flex flex-wrap gap-2">
-					{#if check?.kind === "available" && check.fits}
+					{#if check?.kind === "available"}
 						{@const entry = check.entry}
 						<!-- The entry is read before the check is cleared: a {@const} is derived from
 						     `check` and is recomputed on read, so read afterwards it throws and the

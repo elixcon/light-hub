@@ -181,7 +181,7 @@ IRAM_ATTR void __wrap_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene
         esp_coex_ieee802154_txrx_pti_set(IEEE802154_HIGH);
         return;
     }
-    if (txrx_scene == IEEE802154_SCENE_TX) {
+    if (txrx_scene == IEEE802154_SCENE_TX || txrx_scene == IEEE802154_SCENE_TX_AT) {
         esp_coex_ieee802154_txrx_pti_set(IEEE802154_MIDDLE);
         return;
     }

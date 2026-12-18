@@ -57,7 +57,9 @@ static void forget_stored_lights(void);
 static const uint8_t LIGHT_IEEE_PREFIX[6] = { 0x02, 0x5A, 0x42, 0x43, 0x4C, 0x00 };
 /* A Matter lamp's: the same range, "ZBCM". The two prefixes differ in byte 4,
  * so neither id function can take the other kind's address for its own. */
-static const uint8_t MLIGHT_IEEE_PREFIX[6] = { 0x02, 0x5A, 0x42, 0x43, 0x4D, 0x00 };
+static const uint8_t MLIGHT_IEEE_PREFIX[6]  = { 0x02, 0x5A, 0x42, 0x43, 0x4D, 0x00 };
+/* A Matter remote's: "ZBCR", differing in byte 4 from both ZBCL and ZBCM. */
+static const uint8_t MREMOTE_IEEE_PREFIX[6] = { 0x02, 0x5A, 0x42, 0x43, 0x52, 0x00 };
 
 static void made_up_ieee(const uint8_t prefix[6], uint16_t id, uint8_t out[8])
 {
@@ -96,6 +98,16 @@ void zbc_mlight_ieee(uint16_t id, uint8_t out[8])
 uint16_t zbc_mlight_id_from_ieee(const uint8_t ieee[8])
 {
     return made_up_id(MLIGHT_IEEE_PREFIX, ieee);
+}
+
+void zbc_mremote_ieee(uint16_t id, uint8_t out[8])
+{
+    made_up_ieee(MREMOTE_IEEE_PREFIX, id, out);
+}
+
+uint16_t zbc_mremote_id_from_ieee(const uint8_t ieee[8])
+{
+    return made_up_id(MREMOTE_IEEE_PREFIX, ieee);
 }
 
 bool zbc_light_boot_on(uint8_t boot, int stored)

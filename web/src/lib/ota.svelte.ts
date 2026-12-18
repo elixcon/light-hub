@@ -11,6 +11,7 @@
  * lose the bar. */
 import { toast } from "./toast.svelte.ts";
 import { refresh, setPaused } from "./state.svelte.ts";
+import { sleep } from "./utils.ts";
 
 export const ota = $state({
   busy: false,
@@ -19,7 +20,6 @@ export const ota = $state({
   shown: false,
 });
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function inUpdater(): Promise<boolean> {
   try {
@@ -111,7 +111,7 @@ export async function uploadFirmware(file: File) {
 }
 
 /* Replacing the updater itself, from the running coordinator - the way a box
- * gets room for Zigbee device firmware without a cable. The coordinator writes
+ * moves to a newer partition table without a cable. The coordinator writes
  * elixcon_light_hub_updater.bin into the updater's partition and verifies it; nothing
  * restarts. A connection lost halfway leaves an updater that does not verify,
  * which the coordinator reports and refuses to hand an update to until it is
@@ -185,7 +185,7 @@ export async function runUpdater() {
           ota.busy = false;
           ota.fraction = 1;
           ota.message = s.ota.layout === "current"
-            ? "Back, with room for Zigbee device firmware."
+            ? "Back, on the current partition table."
             : "Back, but the partition table is unchanged — the updater may be too old. Upload this build's updater first.";
           toast(ota.message);
           setPaused(false);

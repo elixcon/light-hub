@@ -845,6 +845,11 @@ cJSON *ota_json(void)
     } else {
         cJSON_AddNullToObject(o, "updater_problem");
     }
+    const uint32_t reclaim_kb = ota_layout_reclaim_kb();
+    cJSON_AddStringToObject(o, "layout", reclaim_kb ? "old" : "current");
+    if (reclaim_kb) {
+        cJSON_AddNumberToObject(o, "layout_reclaim_kb", reclaim_kb);
+    }
     return o;
 }
 

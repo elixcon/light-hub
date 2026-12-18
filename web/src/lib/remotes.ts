@@ -13,6 +13,10 @@ import { hex4 } from "./format.ts";
 
 export interface KnownKey {
   key: number;
+  /* Endpoint when a remote's keys live on distinct endpoints (e.g. Matter
+   * Generic Switch devices, where every endpoint uses key 0). Omit to place
+   * the key on the remote's first remote endpoint. */
+  ep?: number;
   label: string;
   /* What each gesture does out of the box; the group is asked for when adding. */
   does: Partial<Record<Gesture, [Action, number]>>;
@@ -30,6 +34,14 @@ export interface KnownRemote {
   keys: KnownKey[];
 }
 
+/* Percent per notch of a wheel that counts them (matter_switch.c), where a dim's
+ * number is a step per notch and not a speed. */
+export const WHEEL_STEP = 3;
+
+/* Whether a button is the turning of such a wheel. */
+export const isWheel = (d: Device | undefined, ep: number | null | undefined): boolean =>
+  !!d?.endpoints.find((e) => e.ep === ep)?.features?.includes("scroll");
+
 /* Key numbers are remote.c's: 0 the on/off press, 2 up, 1 down. Each entry
  * follows the frames the device actually sends or its zigbee2mqtt converter -
  * see the remote section of CLAUDE.md before changing one. A remote that counts
@@ -37,13 +49,24 @@ export interface KnownRemote {
  * remote.c puts them by model (remote_model). */
 export const KNOWN_REMOTES: KnownRemote[] = [
   {
-    title: "IKEA BILRESA scroll wheel", models: ["09BA"],
-    note: "Pressing the wheel switches, a double click sets full brightness, a triple click 20 %, and turning dims.",
+    title: "IKEA BILRESA dual button", models: ["BILRESA#dual"],
+    note: "Top switches on and dims up; bottom switches off and dims down.",
     keys: [
-      { key: 0, label: "Wheel press", does: { short: ["toggle", 0], double: ["set", 100], triple: ["set", 20] },
-        gestures: { short: "Click", double: "Double click", triple: "Triple click" } },
-      { key: 2, label: "Turn up", does: { long: ["dim_up", 8] }, gestures: { long: "Turn up" } },
-      { key: 1, label: "Turn down", does: { long: ["dim_down", 8] }, gestures: { long: "Turn down" } },
+      { key: 0, ep: 1, label: "Top button", does: { short: ["on", 0], double: ["set", 100], long: ["dim_up", 8] },
+        gestures: { short: "Click", double: "Double click", triple: "Triple click", long: "Hold" } },
+      { key: 0, ep: 2, label: "Bottom button", does: { short: ["off", 0], double: ["set", 20], long: ["dim_down", 8] },
+        gestures: { short: "Click", double: "Double click", triple: "Triple click", long: "Hold" } },
+    ],
+  },
+  {
+    title: "IKEA BILRESA scroll wheel", models: ["BILRESA#scroll"],
+    note: "Pressing the wheel switches, a double click sets full brightness, a triple click 20 %, and each notch you turn dims a step. Channel 1 uses endpoints 1–3; additional wheel channels can be added with Add a button.",
+    /* Per channel: turned clockwise, turned anticlockwise, pressed. */
+    keys: [
+      { key: 0, ep: 3, label: "Wheel press", does: { short: ["toggle", 0], double: ["set", 100], triple: ["set", 20] },
+        gestures: { short: "Click", double: "Double click", triple: "Triple click", long: "Hold" } },
+      { key: 0, ep: 1, label: "Turn up", does: { long: ["dim_up", WHEEL_STEP] }, gestures: { long: "Turn up" } },
+      { key: 0, ep: 2, label: "Turn down", does: { long: ["dim_down", WHEEL_STEP] }, gestures: { long: "Turn down" } },
     ],
   },
   {
@@ -118,24 +141,32 @@ export const KNOWN_REMOTES: KnownRemote[] = [
   },
 ];
 
-/* What a remote is looked up by: its model, and for a Hue dimmer whether its
- * buttons have been heard on Philips' own cluster - the coordinator reads them
- * there once they have, and then they have holds and double presses. Private,
- * so that nothing can look a remote up by its bare model and get the wrong
- * table for a dimmer: the device is what is passed around. */
-const lookupModel = (d: Device): string =>
-  d.endpoints.some((e) => (e.features || []).includes("hue_buttons")) ? `${d.model}#hue` : d.model;
+/* What a remote is looked up by: its model, with qualifiers for variants whose
+ * button layout differs (Hue dimmers once heard on Philips' 0xFC00 cluster,
+ * and IKEA BILRESA Matter remotes where scroll-wheel vs dual-button share the
+ * BILRESA name and are distinguished by having a "scroll" switch endpoint).
+ * Private, so that nothing can look a remote up by its bare model and get the
+ * wrong table: the device is what is passed around. */
+const lookupModel = (d: Device): string => {
+  if (d.source === "matter" && /bilresa/i.test(d.model || "")) {
+    return d.endpoints.some((e) => (e.features || []).includes("scroll")) ? "BILRESA#scroll" : "BILRESA#dual";
+  }
+  return d.endpoints.some((e) => (e.features || []).includes("hue_buttons")) ? `${d.model}#hue` : d.model;
+};
 
 export const knownRemote = (d?: Device | null): KnownRemote | null =>
   (d?.model && KNOWN_REMOTES.find((r) => r.models.includes(lookupModel(d)))) || null;
 
 const GENERIC_KEYS: Record<number, string> = { 0: "Button", 1: "Down / lower button", 2: "Up / upper button", 3: "Off button" };
 
+const matchKnownKey = (known: KnownRemote | null, key: number, ep?: number | null): KnownKey | undefined =>
+  known?.keys.find((x) => x.key === key && (x.ep === undefined || ep === undefined || ep === null || x.ep === ep));
+
 /* What a key is called on this remote, falling back to what the key number
  * means for any remote. */
-export function keyName(key: number | null | undefined, known: KnownRemote | null): string {
+export function keyName(key: number | null | undefined, known: KnownRemote | null, ep?: number | null): string {
   if (key === null || key === undefined) return "";
-  const k = known?.keys.find((x) => x.key === key);
+  const k = matchKnownKey(known, key, ep);
   return k ? k.label : GENERIC_KEYS[key] || `Button ${key}`;
 }
 
@@ -144,8 +175,8 @@ export function keyName(key: number | null | undefined, known: KnownRemote | nul
  * gesture the key cannot send is still listed while a rule is stored on it, so
  * nothing saved becomes invisible. */
 export function gesturesFor(key: number | null | undefined, known: KnownRemote | null,
-  events?: Partial<Record<Gesture, Rule[]>>): [Gesture, string][] {
-  const k = key === null || key === undefined ? null : known?.keys.find((x) => x.key === key);
+  events?: Partial<Record<Gesture, Rule[]>>, ep?: number | null): [Gesture, string][] {
+  const k = key === null || key === undefined ? null : matchKnownKey(known, key, ep);
   const offered = (g: Gesture) => (k ? !!k.gestures[g] : GESTURES.some(([x]) => x === g));
   return ALL_GESTURES.filter(([g]) => offered(g) || events?.[g]?.some((r) => r.do !== "none"))
     .map(([g, label]) => [g, k?.gestures[g] ?? label]);
@@ -202,7 +233,7 @@ export function remoteCards(devices: Device[], buttons: ButtonDef[]): RemoteCard
      * which is not the order of their key numbers; anything else by number. */
     const keys = c.known?.keys ?? [];
     const rank = (b: ButtonDef) => {
-      const i = keys.findIndex((k) => k.key === b.key);
+      const i = keys.findIndex((k) => k.key === b.key && (k.ep === undefined || k.ep === b.ep));
       return i < 0 ? keys.length + (b.key ?? 0) : i;
     };
     c.buttons.sort((a, b) => (a.ep ?? 0) - (b.ep ?? 0) || rank(a) - rank(b));
@@ -265,7 +296,7 @@ export function strayParent(c: RemoteCard, devices: Device[]): string | null {
 
 /* The known buttons this remote does not have yet. */
 export function missingKeys(c: RemoteCard): KnownKey[] {
-  return c.known ? c.known.keys.filter((k) => !c.buttons.some((b) => b.key === k.key)) : [];
+  return c.known ? c.known.keys.filter((k) => !c.buttons.some((b) => b.key === k.key && (k.ep === undefined || b.ep === k.ep))) : [];
 }
 
 /* One record per key, created and then filled in whole. A record that could not
@@ -277,7 +308,7 @@ export async function addKnownButtons(ieee: string, ep: number, keys: KnownKey[]
     const name = k.label.slice(0, 31);
     const item = await post<{ id: number }>("/api/buttons", { name });
     try {
-      await patch(`/api/buttons/${item.id}`, { name, source: "zigbee", ieee, ep, key: k.key, events: rulesFor(k, group) });
+      await patch(`/api/buttons/${item.id}`, { name, source: "zigbee", ieee, ep: k.ep ?? ep, key: k.key, events: rulesFor(k, group) });
     } catch (err) {
       await del(`/api/buttons/${item.id}`).catch(() => {});
       throw err;

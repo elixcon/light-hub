@@ -11,7 +11,7 @@ npm run build          # -> ../main/www/index.html, then the size gate
 npm run dev            # HMR against http://zigbee.local (ZBC_TARGET=http://host:port to point elsewhere)
 npm run dev:mock       # HMR against mock/server.mjs - a stand-in coordinator with lamps, a relay and a remote
 npm run check          # svelte-check
-npm test               # the math ports (pchip, switch points, the colour path), lamp card colours, class clashes, the QR code and Zigbee OTA matching
+npm test               # the math ports (pchip, switch points, the colour path), lamp card colours, class clashes, the QR code, Zigbee OTA matching and Thread OTA parsing
 ```
 
 The same build also makes the [Light Node](../docs/light-node.md)'s page, from `node.html` and `src/node/` into
@@ -59,6 +59,7 @@ then edited. Re-running `add` over them would undo this:
   (one command on the wire at a time), `sendThrottled()`, `cancelThrottled()` and
   `offEpoch`. This is the behaviour CLAUDE.md's "State is never assumed" and
   "Commands go through a per-endpoint gate" sections describe.
+- `src/lib/poll.ts` - how long the page waits between two polls, and what changes that.
 - `src/lib/pchip.ts`, `curves.ts`, `colorspace.ts` - mirrors of `zbc_pchip`,
   `chroma_eval` and `colorspace.c`. The C is the authority; do not simplify one side
   without the other. `test/curves.test.ts` holds the invariants.
@@ -71,6 +72,10 @@ then edited. Re-running `add` over them would undo this:
   back together into one card per remote.
 - `src/lib/zbota.ts`, `zbota.svelte.ts` - Zigbee device firmware: matching the
   Zigbee2MQTT index, downloading, unwrapping and uploading.
+- `src/lib/threadota.ts`, `threadota.svelte.ts` - Thread device firmware: parsing
+  Matter `.ota` headers (mirrors `main/matter_ota_file.c`) and CSA DCL checks.
+- `src/lib/pushstream.ts` - pushes a firmware file from this computer in the pieces
+  the coordinator asks for, for both of the above.
 - `src/lib/qr.ts` - the Matter pairing QR code; `test/qr.test.ts` checks it
   against vectors generated with Python `segno`.
 - `src/lib/router.svelte.ts` - hash routes (`#/groups`, `#/lights/{ieee}/{ep}`, ...).

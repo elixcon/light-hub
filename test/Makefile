@@ -48,14 +48,15 @@ SRC_UPD    = ../updater/main/updater.c
 SRC_CONV   = ../updater/main/convert.c
 
 TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant test_gate test_settle test_sweep test_zremote test_remote test_matter test_slug \
-           test_unlock test_btnstep test_authkey test_switchpoint test_prewarm test_lightaddr test_cwww test_ramp test_updater test_convert \
+           test_unlock test_btnstep test_authkey test_switchpoint test_prewarm test_lightaddr test_cwww test_ramp test_updater test_convert test_mdns_mini test_httpd_mini \
            test_sun test_tz test_ntc test_alstate test_linkgap test_reach test_zbota test_fadein \
            test_mctl_gate test_mctl_disc test_clause test_parent test_crash test_ent test_stream test_wled \
-           test_config_backup test_idfver test_motion test_delayed test_bdbpool test_devrow
+           test_config_backup test_idfver test_motion test_delayed test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch \
+           test_thread_ota test_thread_dnssd
 REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed levels matter slug \
-           authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan alstate linkgap reach zota-wake \
+           authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
-           bdb-types bdb-table dev-types devrow
+           bdb-types bdb-table dev-types devrow radio-mux srp-txt tota-admit thread-dnssd
 INCS     = $(REGIONS:%=%.inc)
 
 .PHONY: all clean FORCE
@@ -94,8 +95,15 @@ FROM_reach        = $(SRC)
 FROM_parent       = $(SRC)
 FROM_updater-decide = $(SRC_UPD)
 FROM_convert-plan   = $(SRC_CONV)
+FROM_mdns-mini      = ../updater/main/mdns_mini.c
+FROM_httpd-mini     = ../updater/main/httpd_mini.c
 FROM_alstate      = $(SRC_LIGHT)
+FROM_zota-ring    = ../main/ota_stream.c
 FROM_zota-wake    = ../main/zb_ota.c
+FROM_zota-buf     = ../main/ota_stream.c
+FROM_ota-redir    = ../main/ota_stream.c
+FROM_tota-admit   = ../main/thread_ota.cpp
+FROM_thread-dnssd = ../main/thread_mgr.c
 FROM_mctl-gate    = $(SRC_MCTL)
 FROM_mctl-disc    = $(SRC_MPAIR)
 FROM_crash-scan   = ../main/crash_log.c
@@ -109,6 +117,8 @@ FROM_bdb-types    = ../main/button_db.h
 FROM_bdb-table    = ../main/button_db.c
 FROM_dev-types    = ../main/device_db.h
 FROM_devrow       = ../main/device_db.c
+FROM_radio-mux    = ../components/ieee802154/esp_ieee802154_mux.c
+FROM_srp-txt      = ../main/matter_srp.cpp
 
 # FORCE rather than a plain mtime dependency: make compares timestamps to the
 # second, so an edit and a re-run inside the same second leaves the extracted
@@ -151,6 +161,9 @@ test_mctl_gate: test_mctl_gate.c mctl-gate.inc
 test_mctl_disc: test_mctl_disc.c mctl-disc.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
+test_srp_txt: test_srp_txt.c srp-txt.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
 test_sweep:  test_sweep.c  sweep.inc bdb-types.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
@@ -177,6 +190,9 @@ test_bdbpool: test_bdbpool.c bdb-types.inc bdb-table.inc
 # The device types come from the header's region, so the records are tested
 # against the real zbc_device_t.
 test_devrow: test_devrow.c dev-types.inc devrow.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_radio_mux: test_radio_mux.c radio-mux.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_slug:   test_slug.c   slug.inc
@@ -218,6 +234,12 @@ test_updater: test_updater.c updater-decide.inc
 test_convert: test_convert.c convert-plan.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
+test_mdns_mini: test_mdns_mini.c mdns-mini.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_httpd_mini: test_httpd_mini.c httpd-mini.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
 # The shape goes through zbc_pchip and, without points, zbc_al_mix: the real
 # pchip region and the whole of sun.c, a leaf.
 test_alstate: test_alstate.c alstate.inc pchip.inc ../main/sun.c ../main/sun.h ../main/light_math.h
@@ -238,9 +260,9 @@ test_wled:   test_wled.c   wled-parse.inc
 test_config_backup: test_config_backup.c cfg-plan.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
-# zb_ota_file.c is a leaf too: the Zigbee OTA file header and Query Next Image.
-# zota-wake is a region of zb_ota.c, which is not.
-test_zbota: test_zbota.c zota-wake.inc ../main/zb_ota_file.c ../main/zb_ota_file.h
+# zb_ota_file.c is a leaf too: OTA file header, Content-Range, and ZCL frames.
+# zota-ring, zota-wake and zota-buf are regions of zb_ota.c, which is not.
+test_zbota: test_zbota.c zota-ring.inc zota-wake.inc zota-buf.inc ../main/zb_ota_file.c ../main/zb_ota_file.h
 	@$(CC) $(CFLAGS) -I../main -o $@ test_zbota.c ../main/zb_ota_file.c
 
 # sun.c is a leaf like remote.c, so it is compiled whole.
@@ -283,6 +305,15 @@ test_ramp: test_ramp.c ramp.inc cwww.inc pchip.inc ../main/light_math.h
 # rather than lifted out of a bigger file. Same reason colorspace.c can be.
 test_remote: test_remote.c ../main/remote.c ../main/remote.h ../main/node_proto.h
 	@$(CC) $(CFLAGS) -I../main -o $@ test_remote.c ../main/remote.c
+
+test_mctl_switch: test_mctl_switch.c ../main/matter_switch.c ../main/matter_switch.h ../main/remote.h
+	@$(CC) $(CFLAGS) -I../main -o $@ test_mctl_switch.c ../main/matter_switch.c
+
+test_thread_ota: test_thread_ota.c tota-admit.inc ota-redir.inc ../main/matter_ota_file.c ../main/matter_ota_file.h
+	@$(CC) $(CFLAGS) -I../main -o $@ test_thread_ota.c ../main/matter_ota_file.c
+
+test_thread_dnssd: test_thread_dnssd.c thread-dnssd.inc
+	@$(CC) $(CFLAGS) -o $@ $<
 
 clean:
 	@rm -rf $(TESTS) $(INCS) $(INCS:%=%.tmp) $(TESTS:%=%.dSYM)

@@ -212,9 +212,10 @@ size_t zb_parent_changes(zb_parent_note_t *out, size_t max);
  * call back the other way would close the loop - the same reason curve_db.h is
  * kept out of zb_coordinator.c. Shaped like the SDK's own handler registration.
  * The callback runs in the Zigbee task with the stack lock held, so it must not
- * take the lock, block, or send anything. */
+ * take the lock, block, or send anything. `notches` comes with ZB_REMOTE_TURN and
+ * is 0 otherwise. */
 typedef void (*zb_remote_cb_t)(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t key,
-                               zb_remote_ev_t ev);
+                               zb_remote_ev_t ev, uint8_t notches);
 void zb_set_remote_handler(zb_remote_cb_t cb);
 
 /* An endpoint has gone from a device's record: a Light Node has stopped listing it (a
@@ -269,6 +270,13 @@ typedef struct {
 /* Copies out up to `max` entries, newest first, and returns how many. */
 size_t zb_recent_remote_events(zb_remote_log_t *out, size_t max);
 
+/* Injects a decoded button/scroll event from a non-Zigbee remote (such as a
+ * Matter-over-Thread Generic Switch, using its synthetic ZBCR IEEE address)
+ * into the same capture ring and buttons.c handler used by Zigbee remotes.
+ * Thread-safe (spinlock-only); safe to call from the CHIP task. */
+void zb_inject_remote_event(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t key,
+                            zb_remote_ev_t ev, uint8_t notches, bool quiet);
+
 /* Every decoded command frame from a remote, Stops included - the ring above
  * keeps only presses and holds, eight of them, which cannot show what a whole
  * turn of a dial looked like. Diagnostic only; nothing acts on it. */
@@ -303,13 +311,6 @@ esp_err_t zb_coordinator_stop(void);
 bool      zb_is_running(void);
 
 esp_err_t zb_permit_join(uint8_t seconds);
-
-/* The OTA Upgrade server's image (see zb_ota.h), which the stack reads through
- * a flash mapping. Attach after an image is stored - network-up attaches too,
- * and ESP_ERR_INVALID_STATE means it will. Detach before anything touches the
- * partition: from then on the stack must not read the mapping. */
-esp_err_t zb_ota_server_attach(void);
-void      zb_ota_server_detach(void);
 
 /* Image Notify: to one device, or with NULL to every device that listens. It
  * only asks the device to ask; what it is then told is zb_ota_admit's call. */

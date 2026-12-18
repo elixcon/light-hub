@@ -71,10 +71,12 @@
 #include "group_db.h"
 #include "heap_watch.h"
 #include "lighting.h"
+#include "matter_ble.h"
 #include "matter_bridge.h"
 #include "matter_ctl.h"
 #include "mexp_db.h"
 #include "settings.h"
+#include "thread_ota.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "matter";
@@ -3008,6 +3010,8 @@ static void bridge_task(void *arg)
         if (xQueueReceive(s_queue, &in, wait) == pdTRUE) {
             run_intent(in);
         }
+        matter_ble_service();
+        mctl_pair_service();
         int64_t now = esp_timer_get_time();
         wait        = run_held_ons(now, pdMS_TO_TICKS(100));
         for (auto &s : s_slots) {
@@ -3055,6 +3059,16 @@ esp_err_t matter_bridge_start(void)
         ESP_LOGE(TAG, "Could not create the Matter node");
         return ESP_FAIL;
     }
+#if CONFIG_ZBC_THREAD && CONFIG_SUPPORT_OTA_SOFTWARE_UPDATE_PROVIDER_CLUSTER
+    {
+        endpoint_t *root_ep = endpoint::get(s_node, MB_ROOT_ENDPOINT);
+        cluster::ota_software_update_provider::config_t ota_cfg;
+        ota_cfg.delegate = thread_ota_provider_delegate();
+        if (!root_ep || !cluster::ota_software_update_provider::create(root_ep, &ota_cfg, CLUSTER_FLAG_SERVER)) {
+            ESP_LOGW(TAG, "Could not add OTA Software Update Provider cluster on endpoint 0");
+        }
+    }
+#endif
     endpoint::aggregator::config_t aggregator_config;
     endpoint_t *aggregator = endpoint::aggregator::create(s_node, &aggregator_config, ENDPOINT_FLAG_NONE, nullptr);
     if (!aggregator) {
@@ -3068,6 +3082,10 @@ esp_err_t matter_bridge_start(void)
         ESP_LOGE(TAG, "Matter did not start: %s", esp_err_to_name(err));
         return err;
     }
+
+    /* BLE is only used on demand during direct BLE-to-Thread commissioning;
+     * quiesce NimBLE immediately so its heap and radio airtime stay free. */
+    matter_ble_boot_quiesce();
 
     {
         lock::ScopedChipStackLock lock(portMAX_DELAY);
@@ -3103,13 +3121,26 @@ esp_err_t matter_bridge_start(void)
         } else {
             ESP_LOGE(TAG, "Bridge did not initialise: %s", esp_err_to_name(err));
         }
+
+        /* With CONFIG_CHIP_ENABLE_PAIRING_AUTOSTART=n, Server::Init() does not
+         * auto-open a kAllSupported (BLE + DNS-SD) window at boot. Open a
+         * DNS-SD-only 15-minute window when no controllers are paired yet so
+         * the bridge stays pairable over Wi-Fi while BLE remains quiesced. */
+        if (chip::Server::GetInstance().GetFabricTable().FabricCount() == 0) {
+            chip::CommissioningWindowManager &mgr = chip::Server::GetInstance().GetCommissioningWindowManager();
+            if (!mgr.IsCommissioningWindowOpen()) {
+                (void)mgr.OpenBasicCommissioningWindow(chip::System::Clock::Seconds32(15 * 60),
+                                                       chip::CommissioningWindowAdvertisement::kDnssdOnly);
+            }
+        }
     }
 
     xSemaphoreTake(s_status_mtx, portMAX_DELAY);
     s_status.running = true;
     xSemaphoreGive(s_status_mtx);
 
-    if (xTaskCreate(bridge_task, "matter_br", 6144, nullptr, 4, nullptr) != pdPASS) {
+    /* 2.6 KB used, most of it while endpoints are made. */
+    if (xTaskCreate(bridge_task, "matter_br", 5120, nullptr, 4, nullptr) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

@@ -5,7 +5,7 @@
 	import { Button } from "$lib/components/ui/button";
 	import { Input } from "$lib/components/ui/input";
 	import { Label } from "$lib/components/ui/label";
-	import { Progress } from "$lib/components/ui/progress";
+	import TransferBar from "$lib/components/TransferBar.svelte";
 	import { Switch } from "$lib/components/ui/switch";
 	import Upload from "@lucide/svelte/icons/upload";
 	import Download from "@lucide/svelte/icons/download";
@@ -21,6 +21,8 @@
 	import { ota, uploadFirmware, uploadUpdater, runUpdater } from "$lib/ota.svelte.ts";
 	import { zbota, askEveryone, removeImage, cancelTarget, transferText } from "$lib/zbota.svelte.ts";
 	import { kb, versionText } from "$lib/zbota.ts";
+	import { threadota, removeThreadImage, cancelThreadTarget, threadTransferText } from "$lib/threadota.svelte.ts";
+	import { matterVersionText } from "$lib/threadota.ts";
 	import { backup, downloadBackup, readBackup } from "$lib/backup.svelte.ts";
 	import { backupWarning, type BackupSummary, type Secret } from "$lib/backup.ts";
 	import { auth } from "$lib/auth.svelte.ts";
@@ -40,17 +42,20 @@
 	let fileInput: HTMLInputElement;
 	let updaterInput: HTMLInputElement;
 	const zo = $derived(s?.zigbee.ota);
-	const oldLayout = $derived(s?.ota?.layout === "old");
+	const to = $derived(s?.thread?.ota ?? null);
 	const nameOf = (ieee: string | null | undefined) =>
 		ieee ? (data.devices.find((d) => d.ieee === ieee)?.name ?? ieee) : "";
+	const nameOfNode = (nid: string | null | undefined) =>
+		nid ? (data.devices.find((d) => d.node_id === nid)?.name ?? nid) : "";
 	const targetProgress = $derived(zo?.target ? transferText(zo.target) : zo?.transfer ? transferText(zo.transfer.ieee) : null);
+	const threadTargetProgress = $derived(to?.target ? threadTransferText(to.target) : to?.transfer ? threadTransferText(to.transfer.node_id) : null);
 	function pickUpdater() {
 		const file = updaterInput.files?.[0];
 		updaterInput.value = "";
 		if (file) uploadUpdater(file);
 	}
-	async function makeRoom() {
-		if (!(await confirm("Restart through the updater so it can make room for Zigbee device firmware? The lights do not respond for about a minute.", { confirmLabel: "Restart" }))) return;
+	async function reclaimRoom() {
+		if (!(await confirm(`Restart through the updater to give the unused ${s?.ota?.layout_reclaim_kb} KB to the coordinator's firmware? Nothing stored is lost; the lights do not respond for about a minute. Do not cut the power meanwhile.`, { confirmLabel: "Restart" }))) return;
 		runUpdater();
 	}
 
@@ -368,6 +373,12 @@
 			Updater {s?.ota?.updater ?? "unknown"}. The updater is the small second firmware that installs this one. Replace it only with the elixcon_light_hub_updater.bin built alongside the firmware; the coordinator keeps running while it is written.
 		</div>
 		<div><Button variant="ghost" size="sm" disabled={ota.busy} onclick={() => updaterInput.click()}>Replace updater…</Button></div>
+		{#if (s?.ota?.layout_reclaim_kb ?? 0) > 0}
+			<div class="flex flex-col gap-2 border-t pt-3">
+				<p class="text-muted-foreground text-xs">This board still uses an older partition layout with {s?.ota?.layout_reclaim_kb} KB of flash that the coordinator cannot use yet. To reclaim it, replace the updater with the elixcon_light_hub_updater.bin from this build above, then restart through it. Nothing stored is lost.</p>
+				<div><Button variant="outline" size="sm" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={reclaimRoom}>Restart through the updater</Button></div>
+			</div>
+		{/if}
 		<OtaProgress />
 	</Card.Content>
 </Card.Root>
@@ -375,33 +386,23 @@
 <Card.Root class="mt-4">
 	<Card.Header>
 		<Card.Title>Zigbee device firmware</Card.Title>
-		<Card.Description>Lamps, plugs and remotes get their firmware from the Zigbee2MQTT collection: open a device and check for updates. Its page downloads the image and hands it to the coordinator, which sends it over Zigbee — that takes a quarter of an hour or more, and the device keeps working until it restarts at the end.</Card.Description>
+		<Card.Description>Lamps, plugs and remotes get their firmware from the Zigbee2MQTT collection: open a device and check for updates. The coordinator streams the image directly from the server as the device downloads it over Zigbee — that takes a quarter of an hour or more, you can close this page once started, and the device keeps working until it restarts at the end. No Matter device can be paired meanwhile.</Card.Description>
 	</Card.Header>
 	<Card.Content class="flex flex-col gap-3 text-sm">
-		{#if oldLayout}
-			<p>This coordinator has no room for device firmware yet. The updater makes it, by shortening the coordinator's own partition — nothing stored is lost.</p>
-			<ol class="text-muted-foreground list-decimal space-y-1 pl-5 text-xs">
-				<li>Install this firmware as usual (done, if you are reading this).</li>
-				<li>Replace the updater with the elixcon_light_hub_updater.bin from the same build, under Firmware above.</li>
-				<li>Restart through the updater.</li>
-			</ol>
-			<div><Button variant="outline" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={makeRoom}>Restart through the updater</Button></div>
-		{:else if zo}
+		{#if zo}
 			{#if zo.image}
 				<dl class="text-muted-foreground grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
-					<dt>Image</dt><dd class="text-foreground">{zo.image.header || "no description"} · {kb(zo.image.size)} of {kb(zo.room)}</dd>
+					<dt>Image</dt><dd class="text-foreground">{zo.image.header || "no description"} · {kb(zo.image.size)} ({zo.source === "push" ? "browser stream" : "URL stream"}, {kb(zo.buffered ?? 0)} buffered)</dd>
 					<dt>For</dt><dd class="text-foreground">manufacturer {hex4(zo.image.manufacturer_code)}, image {hex4(zo.image.image_type)}, version {versionText(zo.image.file_version)}</dd>
 					<dt>Given to</dt><dd class="text-foreground">{zo.target ? nameOf(zo.target) : "no device — offered to nobody"}</dd>
 				</dl>
+			{:else if zo.state === "fetching"}
+				<p class="text-muted-foreground">Fetching the start of the firmware from the server…</p>
 			{:else}
-				<p class="text-muted-foreground">No image stored.{zo.error ? ` The last one was not kept: ${zo.error}.` : ""}</p>
+				<p class="text-muted-foreground">No active firmware stream.{zo.error ? ` Last error: ${zo.error}.` : ""}</p>
 			{/if}
 			{#if targetProgress}
-				{#if targetProgress.fraction === null}
-					<div class="bg-muted h-2 w-full overflow-hidden rounded-full"><div class="bg-primary h-full w-1/3 animate-pulse rounded-full"></div></div>
-				{:else if !targetProgress.done}
-					<Progress value={targetProgress.fraction * 100} class="h-2" />
-				{/if}
+				{#if !targetProgress.done}<TransferBar fraction={targetProgress.fraction} />{/if}
 				<p class="text-muted-foreground text-xs">{nameOf(zo.transfer?.ieee ?? zo.target)}: {targetProgress.text}</p>
 			{/if}
 			{#if zo.last_query}
@@ -410,12 +411,47 @@
 			<div class="flex flex-wrap gap-2">
 				<Button variant="outline" size="sm" disabled={!s?.zigbee.network_up} onclick={askEveryone}>Ask all devices to check</Button>
 				{#if zo.target}<Button variant="ghost" size="sm" onclick={cancelTarget}>Offer it to nobody</Button>{/if}
-				{#if zo.image}<Button variant="ghost" size="sm" disabled={zbota.busy || zo.state === "serving"} onclick={removeImage}>Remove image</Button>{/if}
+				{#if zo.image || zo.state === "fetching"}<Button variant="ghost" size="sm" disabled={zbota.busy} onclick={removeImage}>Clear stream</Button>{/if}
 			</div>
 			<p class="text-muted-foreground text-xs">Asking every device makes each one that listens say what firmware it runs, so its page can check for updates. Nothing is installed by asking.</p>
 		{/if}
 	</Card.Content>
 </Card.Root>
+
+{#if to}
+<Card.Root class="mt-4">
+	<Card.Header>
+		<Card.Title>Thread device firmware</Card.Title>
+		<Card.Description>Local Matter-over-Thread lights and remotes get their firmware from the CSA Distributed Compliance Ledger or a local .ota file: open a device and check for updates. The hub streams the image directly over Thread via BDX as the device downloads it — you can close this page once a DCL update has started. No Matter device can be paired meanwhile.</Card.Description>
+	</Card.Header>
+	<Card.Content class="flex flex-col gap-3 text-sm">
+		{#if to.image}
+			<dl class="text-muted-foreground grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+				<dt>Image</dt><dd class="text-foreground">{matterVersionText(to.image.software_version, to.image.software_version_string)} · {kb(to.image.size)} ({to.source === "push" ? "browser stream" : "URL stream"}, {kb(to.buffered ?? 0)} buffered)</dd>
+				<dt>For</dt><dd class="text-foreground">vendor {hex4(to.image.vendor_id)}, product {hex4(to.image.product_id)}</dd>
+				<dt>Given to</dt><dd class="text-foreground">{to.target ? nameOfNode(to.target) : "no device — offered to nobody"}</dd>
+			</dl>
+		{:else if to.state === "fetching"}
+			<p class="text-muted-foreground">Fetching the start of the firmware from the server…</p>
+		{:else}
+			<p class="text-muted-foreground">No active Thread firmware stream.{to.error ? ` Last error: ${to.error}.` : ""}</p>
+		{/if}
+		{#if threadTargetProgress}
+			{#if !threadTargetProgress.done}<TransferBar fraction={threadTargetProgress.fraction} />{/if}
+			<p class="text-muted-foreground text-xs">{nameOfNode(to.transfer?.node_id ?? to.target)}: {threadTargetProgress.text}</p>
+		{/if}
+		{#if to.last_query}
+			<p class="text-muted-foreground text-xs">Last asked {agoS(to.last_query.s_ago)} by {nameOfNode(to.last_query.node_id)} (running {to.last_query.software_version}): {to.last_query.answer}.</p>
+		{/if}
+		{#if to.target || to.image || to.state === "fetching"}
+			<div class="flex flex-wrap gap-2">
+				{#if to.target}<Button variant="ghost" size="sm" onclick={cancelThreadTarget}>Offer it to nobody</Button>{/if}
+				{#if to.image || to.state === "fetching"}<Button variant="ghost" size="sm" disabled={threadota.busy} onclick={removeThreadImage}>Clear stream</Button>{/if}
+			</div>
+		{/if}
+	</Card.Content>
+</Card.Root>
+{/if}
 
 {#if backupBuilt}
 <Card.Root class="mt-4">

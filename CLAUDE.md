@@ -2,10 +2,13 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-ESP32-C6 firmware (ESP-IDF v6.0.3, C with some C++ for Matter) that runs a Zigbee coordinator on
-the 802.15.4 radio, joins Wi-Fi on the same chip, bridges each room to Matter and serves a Svelte
-web UI. Target: 4 MB flash, built with `-Os`. User-facing docs are in `docs/`; `docs/development.md`
-has the source layout, the crash-decoding procedure and the shared-radio settings.
+ESP32-C6 firmware (ESP-IDF v6.0.3, C with some C++ for Matter) that runs a Zigbee coordinator and
+an OpenThread FTD Leader in parallel on the single 802.15.4 radio (via a native Multi-PAN radio
+multiplexer in `components/ieee802154`), joins Wi-Fi on the same chip, bridges each room to Matter,
+controls Matter-over-Wi-Fi and Matter-over-Thread lights and remotes (with on-demand BLE
+commissioning), and serves a Svelte web UI. Target: 4 MB flash, built with `-Os`. User-facing docs
+are in `docs/`; `docs/development.md` has the source layout, the crash-decoding procedure and the
+shared-radio settings.
 
 `node/` is a second firmware, the Light Node: a Zigbee end device for wired lights and buttons, with
 Wi-Fi only for configuration. See the section of that name below.
@@ -61,20 +64,22 @@ CI publish them as a GitHub release. The firmware version is `git describe`, so 
 
 ### Two images, one app partition
 
-`partitions.csv` has a 1 MiB `updater` (factory) and one `app` (ota_0) instead of two OTA slots. An
-update restarts into the updater (`updater/`), which writes `app` and restarts into it, and an image
-that never confirms rolls back to the updater. `cmake/zbc_updater.cmake` builds `updater/` as an
-ExternalProject. `components/partition_layout` makes the coordinator build against a derived table
-without the updater row, `build/partitions-app.csv`, generated at every configure and never
-committed. `cmake/zbc_updater.cmake`, shared with the node, then swaps the full table back into the
-flash targets. The data partitions' offsets must never move: a USB flash of a new table has to keep
-every stored setting.
+`partitions.csv` has a 704 KiB (`0xB0000`) `updater` (factory) and one 3.19 MiB (`0x330000`) `app`
+(ota_0) instead of two OTA slots. An update restarts into the updater (`updater/`), which writes `app`
+and restarts into it, and an image that never confirms rolls back to the updater. `cmake/zbc_updater.cmake`
+builds `updater/` as an ExternalProject. `components/partition_layout` makes the coordinator build
+against a derived table without the updater row, `build/partitions-app.csv`, generated at every
+configure and never committed. `cmake/zbc_updater.cmake`, shared with the node, then swaps the full
+table back into the flash targets. The data partitions' offsets and the updater's `0x20000` start
+must never move: a USB flash of a new table has to keep every stored setting, and Shelly Gen4
+in-place conversion expects `updater` at `0x20000`.
 `updater/main/convert.c` rewrites other firmwares' tables (Shelly, ESPHome) and this project's older
-one.
+ones (relocating a valid `app` downward in-place when `app` moves earlier).
 
 The updater compiles shared modules (`wifi_manager.c`, `settings.c`, `auth.c`, `ota.c`, ...) from
 `../../main` by path. Never copy them, and keep them free of Zigbee and Matter dependencies.
-`updater/main/stubs.c` stubs what it lacks.
+`updater/main/stubs.c` stubs what it lacks, and `updater/main/{httpd_mini.c,mdns_mini.c}` provide
+small drop-in subsets of `esp_http_server` and `espressif/mdns` so the updater fits in 704 KiB.
 
 ### Layers
 
@@ -89,36 +94,64 @@ The updater compiles shared modules (`wifi_manager.c`, `settings.c`, `auth.c`, `
   `zb_coordinator` knows nothing of groups or curves.
 - `zb_coordinator.c` handles the stack task, network formation, device interrogation (capabilities
   from clusters and ColorCapabilities, never a model list), reporting, the command gate, settle
-  reads, remote frames, the Zigbee OTA server and the worker task.
+  reads, remote frames, the raw ZCL Zigbee OTA server and the worker task. Because
+  `esp-zigbee-lib`'s built-in OTA server cannot answer `WAIT_FOR_DATA` (`0x97`) and calls file
+  reads synchronously in `zb_main_task`, `zcl_raw_frame_handler` intercepts client-to-server cluster
+  `0x0019` requests (returning `true` before duplicate rejection) and answers them asynchronously
+  from `zb_work_task` via `ezb_apsde_data_request`, backed by the shared RAM ring buffer in
+  `ota_stream.c` (shared by `zb_ota.c` and `thread_ota.cpp`), fed by on-demand HTTP/HTTPS `Range`
+  fetches, sequential `200 OK` TLS 1.3 streams (with a 4 KiB look-ahead window when a CDN ignores
+  `Range`, `CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y`, `CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y`,
+  `CONFIG_MBEDTLS_DYNAMIC_BUFFER=n`), or browser chunks. The ring is on the heap only while a
+  device reads it, and never during a Matter pairing: each needs most of the free heap, so
+  `ota_stream_hold` refuses a pairing while Zigbee or Thread firmware is sent, and holds streams
+  off while one runs.
 - `*_db.c` are NVS-backed registries: devices keyed by IEEE address, groups of (device, endpoint),
-  curves, buttons, wired lights, Matter lamps, Adaptive Lighting, and which device endpoints Matter
-  shows on their own (`mexp_db.c`). `device_db.c` stores a record per device, written field by
+  curves, buttons, wired lights, Matter lamps (`mlight_db.c`), Matter remotes (`mremote_db.c`,
+  synthetic IEEE `02:5A:42:43:52:00:<id>`), Adaptive Lighting, and which device endpoints Matter
+  shows on their own (`mexp_db.c`), and the level each dark lamp comes back at (`level_db.c`,
+  written by `lighting.c` after an off). `device_db.c` stores a record per device, written field by
   field, so a change rewrites that device alone; a whole table under the old key `devices` (from an
   older build, or a restore) replaces the records at boot (host-tested by `test_devrow`).
   `button_db.c` keeps every button's rules in one pool behind
   the buttons, laid out as stored, so a save writes the table in place (host-tested by
   `test_bdbpool`). `config_backup.c` saves and
   restores them, and the restore is applied at boot before any table loads.
-- `buttons.c` runs every button's rules: pins, remote keys, and motion sensors, which are buttons
-  with a third source (`ZBC_BTN_SRC_SENSOR`, events motion and clear in the first two gesture
-  slots). It also runs rules' delayed actions from its own task. The occupancy machine
+- `buttons.c` runs every button's rules: pins, remote keys (Zigbee via `remote.c` and Matter
+  Generic Switch via `matter_switch.c` -> `zb_inject_remote_event()`), and motion sensors, which
+  are buttons with a third source (`ZBC_BTN_SRC_SENSOR`, events motion and clear in the first two
+  gesture slots). It also runs rules' delayed actions from its own task. The occupancy machine
   (`motion_step`) and the delay table are host-tested (`test_motion`, `test_delayed`).
+- `components/ieee802154/` overrides ESP-IDF's `ieee802154` driver when `CONFIG_IEEE802154_RADIO_MUX`
+  is enabled (off on `node/`). OpenThread is compiled with `-include esp_ieee802154_ot_remap.h` on
+  `esp_openthread_radio.c` (`ESP_IEEE802154_MULTIPAN_0`), leaving the global `esp_ieee802154_*`
+  symbols for prebuilt `esp-zigbee-lib` (`ESP_IEEE802154_MULTIPAN_1`). The mux arbitrates TX,
+  isolates TX security registers, routes RX by `mpf_index`/PAN ID (fanning out broadcast `0xFFFF`),
+  and locks both stacks to Zigbee's channel (with safe survey and Pending Dataset migration hooks).
+  `thread_mgr.c` runs the OpenThread FTD Leader, local SRP + DNS-SD Server, and on-mesh ULA prefix.
 - Matter is C++. `matter_bridge.cpp` exposes one dimmable light per group and, where `mexp_db` asks,
   a device endpoint on its own: a lamp through the `lighting_target_*` calls a room uses, a remote
   as a bridged node with a child Generic Switch endpoint per button (`buttons.c` posts every gesture
   to it), a motion sensor as an Occupancy Sensor that follows `buttons_sensor_state`.
-  `matter_fabric.cpp`/`matter_commission.cpp`/`matter_ctl.cpp` are the controller for Wi-Fi Matter
-  lamps (`matter_priv.h` is internal and runs on the CHIP thread; `matter_ctl.h` is the C API). No
-  Thread: the radio runs Zigbee.
+  `matter_fabric.cpp`/`matter_commission.cpp`/`matter_ctl.cpp`/`matter_ble.cpp`/`matter_srp.cpp`/
+  `thread_ota.cpp` are the controller and local-Thread OTA provider (cluster `0x0029` on Endpoint 0 +
+  async BDX sender + CSA DCL client) for Wi-Fi and local Thread Matter lights and remotes
+  (`matter_priv.h` is internal and runs on the CHIP thread; `matter_ctl.h` is the C API). NimBLE is
+  quiesced right after `esp_matter::start()` and brought up only on demand during BLE commissioning,
+  then torn down before local Thread SRP resolution and CASE.
 - Leaf modules have no ESP-IDF dependencies and compile whole in host tests: `remote.c`,
-  `colorspace.c`, `sun.c`, `tz.c`, `ntc.c`, `zb_ota_file.c`, `light_math.h`, `frame_dup.h`, `btn_gesture.h`,
-  `node_proto.h`, and in
-  `node/main` `node_mode.c`, `node_fallback.c`, `node_zcl.c`. Keep them that way.
+  `matter_switch.c`, `matter_ota_file.c`, `colorspace.c`, `sun.c`, `tz.c`, `ntc.c`, `zb_ota_file.c`,
+  `light_math.h`, `frame_dup.h`, `btn_gesture.h`, `node_proto.h`, and in `node/main` `node_mode.c`,
+  `node_fallback.c`, `node_zcl.c`. Keep them that way.
 - `main/CMakeLists.txt` links several `-Wl,--wrap=` hooks: the 802.15.4 driver (`radio_ed.c`
   restarts energy scans the driver abandons, `radio_coex.c` counts frames and adjusts send
-  priority), `esp_panic_handler` (`crash_log.c`), the heap per-task hooks (`heap_watch.c`), and
-  lwIP's ICMP errors (`icmp_limit.c` sends at most ten a second, so a flood of datagrams to a
-  closed port cannot fill the Wi-Fi transmit queue with replies).
+  priority), `ChipDnssdResolve` (`matter_srp.cpp` resolves local Thread `_matter._tcp` nodes from
+  OpenThread's SRP Server before falling back to Wi-Fi mDNS), `ble_gap_disc` and `peer_init`
+  (`matter_ble.cpp`: CHIP's BLE scan ended unnoticed after 60 s and left Wi-Fi no airtime, and its
+  GATT tables kept 6 KB after a pairing), `esp_panic_handler` (`crash_log.c`),
+  the heap per-task hooks (`heap_watch.c`), and lwIP's ICMP errors (`icmp_limit.c` sends at most
+  ten a second, so a flood of datagrams to a closed port cannot fill the Wi-Fi transmit queue with
+  replies).
 - `main.c` fixes the startup order: NVS, crash log, config restore, registries, Wi-Fi, HTTP, Zigbee,
   Matter.
 
@@ -196,9 +229,11 @@ interval, so the lamp keeps moving and a lost frame is repaired by the next one.
 
 ### Remotes
 
-Everything model-specific about a remote lives in `remote.c` (decoding by model via
-`remote_model()`), and `web/src/lib/remotes.ts` mirrors its key numbers (0 on/off, 2 up, 1 down).
-Each entry must follow the frames the device actually sends or its zigbee2mqtt converter.
+Everything model-specific about a Zigbee remote lives in `remote.c` (decoding by model via
+`remote_model()`), Matter Generic Switch decoding lives in `matter_switch.c` (where each switch
+endpoint arrives as key `0` on its own Matter endpoint), and `web/src/lib/remotes.ts` mirrors both
+layouts. Each entry must follow the frames/events the device actually sends or its specification /
+zigbee2mqtt converter.
 
 ### Wired-light PWM
 
@@ -254,7 +289,7 @@ host.
   caller's `class` must never set the same property (`web/test/classes.test.ts`).
 - `src/lib/components/ui/*` were generated by shadcn-svelte and then hand-edited. Do not re-run
   `npx shadcn-svelte add` over them.
-- `pchip.ts`, `curves.ts`, `colorspace.ts`, `adaptive.ts` and `tz.ts` mirror C code. The C is the
+- `pchip.ts`, `curves.ts`, `colorspace.ts`, `adaptive.ts`, `tz.ts` and `threadota.ts` mirror C code. The C is the
   authority; change both sides together and keep the web tests matching the C host tests.
 
 ## Debugging on hardware
@@ -266,5 +301,6 @@ subtracting one from `ra` and each `stack` entry (see `docs/development.md`). A 
 fault` with `guard.sp_in_bounds` true is the stack guard's false alarm (esp-idf#14456), not an
 overflow: do not grow a stack for it. `sdkconfig.defaults` turns the guard off for that, so only
 older builds record one, and FreeRTOS's canary reports a real overflow as an abort.
-`CONFIG_ZBC_CRASH_TEST` enables a test crash via `POST /api/restart`, and `CONFIG_ZBC_HEAP_WATCH`
-records per-request heap lows.
+`CONFIG_ZBC_CRASH_TEST` enables a test crash via `POST /api/restart`, `CONFIG_ZBC_HEAP_WATCH`
+records per-request heap lows, and `CONFIG_ZBC_STACK_WATCH` each task's deepest stack use. Measure
+with it before making a task's stack smaller, or its work deeper (`docs/development.md`).

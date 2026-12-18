@@ -14,6 +14,7 @@
 #include "al_db.h"
 #include "curve_db.h"
 #include "heap_watch.h"
+#include "level_db.h"
 #include "light_db.h"
 #include "lighting.h"
 #include "local_lights.h"
@@ -197,10 +198,12 @@ static portMUX_TYPE s_al_mux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_al_task;
 
 /* Why the task was woken before the minute was up, as notification bits: to tick
- * now (a day, the place or the zone changed), or only to store the running set (a
- * start or an end, which send their own commands). */
-#define AL_WAKE_TICK  (1u << 0)
-#define AL_WAKE_STORE (1u << 1)
+ * now (a day, the place or the zone changed), only to store the running set (a
+ * start or an end, which send their own commands), or to store the levels lamps
+ * come back at (an off), which waits for the rest of the room - see al_task. */
+#define AL_WAKE_TICK   (1u << 0)
+#define AL_WAKE_STORE  (1u << 1)
+#define AL_WAKE_LEVELS (1u << 2)
 
 static void al_wake(uint32_t why)
 {
@@ -296,6 +299,21 @@ static al_reason_t group_al_reason(uint16_t id, al_group_t *copy)
         *copy = snap;
     }
     return al_reason(snap.running, al_clock_ok(), settings_location(NULL, NULL));
+}
+
+/* The shift a group's lights are showing: the one its mode last sent them, or
+ * none when the mode is not running or has sent nothing. Asked before al_end,
+ * which forgets it, by the off that ends the mode. */
+static al_shift_t al_shift_shown(uint16_t id)
+{
+    al_group_t snap;
+    group_al_reason(id, &snap);
+    if (!snap.running || snap.last_offset_k == AL_NO_OFFSET) {
+        return AL_NO_SHIFT;
+    }
+    zbc_al_profile_t prof;
+    al_db_day(id, &prof);
+    return (al_shift_t){ .offset_k = snap.last_offset_k, .base_k = prof.k_base };
 }
 
 static void al_note_sent(uint16_t id, int pct, int offset_k)
@@ -407,13 +425,16 @@ static void al_note_manual_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep
  * held here or it is simply gone. `sent_us` and `sent_off` are what the fade-in
  * decision reads - see endpoint_is_dark.
  *
- * Runtime only, and not worth persisting: after a reboot the lamp's own level
- * and its own report are as good a guess as any. */
+ * `pct` is stored after an off (level_db) and loaded at boot; the rest is
+ * runtime only. After a reboot a dark lamp's own level is no guess at all: a
+ * warm off leaves it wherever the dim had got to when the off cut it short, and
+ * a lamp brought back at that loses a little more with every restart. */
 static struct {
     bool    used;
     uint8_t ieee[ZBC_IEEE_LEN];
     uint8_t ep;
     uint8_t pct;          /* 0 until one is known - see recall_level */
+    bool    from_flash;   /* `pct` was loaded at boot and nothing has set it since */
     int64_t sent_us;      /* when we last told this endpoint anything */
     bool    sent_off;     /* ...and whether what we told it was an off */
 } s_restore[CONFIG_ZBC_MAX_DEVICES * CONFIG_ZBC_MAX_ENDPOINTS_PER_DEVICE + CONFIG_ZBC_MAX_MATTER_LIGHTS];
@@ -447,13 +468,18 @@ static int restore_slot(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, bool creat
 /* One endpoint of a device, or with ep 0 all of it. */
 static void forget_restore(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
 {
+    bool forgot = false;
     portENTER_CRITICAL(&s_restore_mux);
     for (size_t i = 0; i < sizeof(s_restore) / sizeof(s_restore[0]); i++) {
         if (s_restore[i].used && (!ep || s_restore[i].ep == ep) && memcmp(s_restore[i].ieee, ieee, ZBC_IEEE_LEN) == 0) {
             memset(&s_restore[i], 0, sizeof(s_restore[i]));
+            forgot = true;
         }
     }
     portEXIT_CRITICAL(&s_restore_mux);
+    if (forgot) {
+        al_wake(AL_WAKE_LEVELS);      /* or the next boot brings it back */
+    }
 }
 
 void lighting_forget_device(const uint8_t ieee[ZBC_IEEE_LEN])
@@ -477,22 +503,10 @@ static void remember_level(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, int pct
     portENTER_CRITICAL(&s_restore_mux);
     const int i = restore_slot(ieee, ep, true);
     if (i >= 0) {
-        s_restore[i].pct = (uint8_t)pct;
+        s_restore[i].pct        = (uint8_t)pct;
+        s_restore[i].from_flash = false;
     }
     portEXIT_CRITICAL(&s_restore_mux);
-}
-
-static int recall_level(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
-{
-    /* 0 is "nothing remembered": note_sent creates the slot too, for the lit/off
-     * belief, and leaves pct at 0, which read as a level would switch the lamp
-     * on at level 1. Nothing remembers 0: a curve output of 0 is an off and
-     * returns before remember_level. */
-    portENTER_CRITICAL(&s_restore_mux);
-    const int i   = restore_slot(ieee, ep, false);
-    const int pct = i >= 0 && s_restore[i].pct > 0 ? s_restore[i].pct : -1;
-    portEXIT_CRITICAL(&s_restore_mux);
-    return pct;
 }
 
 /* What we last told this endpoint to do. Called from the out_* transports
@@ -508,6 +522,9 @@ static void note_sent(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, bool lit)
         s_restore[i].sent_off = !lit;
     }
     portEXIT_CRITICAL(&s_restore_mux);
+    if (!lit) {
+        al_wake(AL_WAKE_LEVELS);
+    }
 }
 
 /* What note_sent recorded for this endpoint: nothing (false, at time 0) when it
@@ -593,7 +610,33 @@ static int zbc_believed_on(int reported_on, bool sent_off, int64_t sent_us, int6
     }
     return reported_on;
 }
+
+/* Whether a level to come back to, loaded at boot, is out of date. It was stored
+ * as the lamp went dark, so a lamp that is lit may have been given another level
+ * since, and what it reports wins. Not from the bottom of its range: a lamp lit
+ * there may be on its way into a warm off (PARKED_LEVEL). */
+static bool zbc_stored_level_stale(bool from_flash, int reported_on, int level)
+{
+    return from_flash && reported_on == 1 && level != ZBC_UNKNOWN && level > PARKED_LEVEL;
+}
 /* >>> end host-test region: fadein <<< */
+
+/* The level to come back to, or -1 when the lamp's own is the one to go by:
+ * nothing is remembered, or what is comes from before the restart and the lamp
+ * is lit, at a level of its own. */
+static int recall_level(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zbc_endpoint_t *e)
+{
+    /* 0 is "nothing remembered": note_sent creates the slot too, for the lit/off
+     * belief, and leaves pct at 0, which read as a level would switch the lamp
+     * on at level 1. Nothing remembers 0: a curve output of 0 is an off and
+     * returns before remember_level. */
+    portENTER_CRITICAL(&s_restore_mux);
+    const int  i          = restore_slot(ieee, ep, false);
+    const int  pct        = i >= 0 && s_restore[i].pct > 0 ? s_restore[i].pct : -1;
+    const bool from_flash = i >= 0 && s_restore[i].from_flash;
+    portEXIT_CRITICAL(&s_restore_mux);
+    return zbc_stored_level_stale(from_flash, e->on_off, e->level) ? -1 : pct;
+}
 
 static bool endpoint_is_dark(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
                              const zbc_endpoint_t *e, uint16_t transition_ds)
@@ -1084,15 +1127,18 @@ static esp_err_t out_set_xy(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16
 }
 
 /* The colour and the off as one gated command - see off_endpoint. A wired light
- * never gets here: it takes its colour while dark and needs no pairing. */
-static esp_err_t out_warm_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t mireds, bool plain_off)
+ * never gets here: it takes its colour while dark and needs no pairing.
+ * `matter_ds` is how long a Matter lamp dims and warms before its off; a Zigbee
+ * lamp is dimmed by the caller and set to the colour at once. */
+static esp_err_t out_warm_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t mireds, bool plain_off,
+                              uint16_t matter_ds)
 {
     if (stream_holds(ieee, ep)) {
         return LIGHTING_ERR_STREAMING;
     }
     uint16_t           id  = 0;
     const light_kind_t k   = light_kind(ieee, &id);
-    const esp_err_t    err = k == LIGHT_MATTER ? mctl_warm_off(id, mireds, plain_off)
+    const esp_err_t    err = k == LIGHT_MATTER ? mctl_warm_off(id, mireds, plain_off, matter_ds)
                                                : zb_warm_off(ieee, ep, mireds, plain_off);
     if (err == ESP_OK) {
         /* The one off that is not switch_endpoint's or out_fade_off's. It follows
@@ -1262,9 +1308,15 @@ static esp_err_t glide_on(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zb
 
 /* Off, gliding down from the brightness last asked for; without one to start
  * from, the plain fade out. The colour it ends in - the path's bottom - is
- * recorded as sent, since that is what the light now holds. */
+ * recorded as sent, since that is what the light now holds.
+ *
+ * `al` is the shift the light is showing, when its room ran Adaptive Lighting
+ * until this off. The way down keeps it: without, the colour spent the first
+ * third of the fade crossing from the shifted curve to the unshifted one while
+ * the light had hardly dimmed - at night, when the shift is to the warm side, a
+ * light that turned cooler, and with "full" mixing brighter, before it went out. */
 static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zbc_endpoint_t *e,
-                           uint16_t transition_ds)
+                           uint16_t transition_ds, al_shift_t al)
 {
     const int from = curve_db_input_pct(ieee, ep);
     if (from <= 0) {
@@ -1272,7 +1324,7 @@ static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const z
     }
     uint8_t  lv[GLIDE_STEPS];
     uint16_t mr[GLIDE_STEPS];
-    const bool      warmth = glide_points(ieee, ep, e, from, 0, AL_NO_SHIFT, lv, mr);
+    const bool      warmth = glide_points(ieee, ep, e, from, 0, al, lv, mr);
     const esp_err_t err    = out_glide(ieee, ep, lv, warmth ? mr : NULL, transition_ds, true);
     if (err == ESP_OK && warmth) {
         const zbc_lamp_target_t end = { .out = ZBC_OUT_CT, .kelvin = 1000000 / mr[GLIDE_STEPS - 1] };
@@ -1280,6 +1332,12 @@ static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const z
     }
     return err;
 }
+
+/* The longest a Matter lamp dims and warms as it goes off. Until it is dark it says
+ * it is lit, so its off, at the latest (mctl_off_after_us: half as long again and
+ * half a second), has to go well inside the time our own word outranks that. */
+#define WARM_FADE_MAX_DS 30
+_Static_assert(WARM_FADE_MAX_DS * 150000LL + 1000000LL < OWN_WORD_US, "a fading lamp would read as lit again");
 
 /* Switch an endpoint off, leaving it at its warmest white on the way out when
  * the setting asks for it, so that whatever switches it on next - this
@@ -1292,9 +1350,14 @@ static esp_err_t glide_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const z
  *
  * The colour and the off are one gated command (zb_warm_off), not two calls: the
  * gate drains ZBC_CH_LEVEL before ZBC_CH_COLOR, so an off queued beside a colour
- * goes out first and the colour arrives too late. */
+ * goes out first and the colour arrives too late.
+ *
+ * A Matter lamp warms as it dims, like a filament, down to the very bottom, where
+ * it switches itself off (mctl_warm_off does all of it). Set to the colour at once,
+ * as a Zigbee lamp is, an IKEA KAJPLATS showed its warmest white at 94 % before it
+ * began to dim (2026-12-18). */
 static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
-                              const zbc_endpoint_t *e, uint16_t transition_ds)
+                              const zbc_endpoint_t *e, uint16_t transition_ds, al_shift_t al)
 {
     /* Asked before anything below records this off, which would make every lamp
      * read as dark. */
@@ -1304,7 +1367,7 @@ static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
     const bool     glide  = fade && e && glides(ieee, ep, e);
 
     if (mireds == 0) {
-        return glide  ? glide_off(ieee, ep, e, transition_ds)
+        return glide  ? glide_off(ieee, ep, e, transition_ds, al)
              : fade   ? out_fade_off(ieee, ep, transition_ds)
                       : switch_endpoint(ieee, ep, ZB_ONOFF_OFF);
     }
@@ -1321,14 +1384,15 @@ static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
      * page or its local fallback, with no hub to remember the level for it. */
     esp_err_t err;
     if (zbc_light_id_from_ieee(ieee) != 0 || device_db_is_node(ieee)) {
-        err = glide  ? glide_off(ieee, ep, e, transition_ds)
+        err = glide  ? glide_off(ieee, ep, e, transition_ds, al)
             : fade   ? out_fade_off(ieee, ep, transition_ds)
                      : switch_endpoint(ieee, ep, ZB_ONOFF_OFF);
         out_set_ct(ieee, ep, mireds, transition_ds);
     } else {
-        /* Down to the bottom first - not to hide the colour change: the gate sends
-         * the colour when this frame is confirmed, one round trip in, so it lands
-         * near full brightness, and the off cuts the dim short a round trip later.
+        /* Down to the bottom first. For a Zigbee lamp that does not hide the colour
+         * change: the gate sends the colour when this frame is confirmed, one round
+         * trip in, so it lands near full brightness, and the off cuts the dim short
+         * a round trip later.
          * The dim leaves the lamp parked at PARKED_LEVEL while dark, and that is
          * load-bearing: a Hue LST002 that went dark at its old level ignores the
          * colour its next switch-on sends and stays at its warmest; parked, it
@@ -1339,10 +1403,18 @@ static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
          * Not through set_brightness_ex, which records what it sends as the level
          * to come back to - the lamp would return at 1 %. The callers have
          * already taken the restore level. */
+        uint16_t matter_ds = 0;
+        uint16_t id        = 0;
         if (fade && (e->features & ZBC_FEAT_LEVEL)) {
-            out_set_level(ieee, ep, PARKED_LEVEL, transition_ds);
+            if (light_kind(ieee, &id) == LIGHT_MATTER) {
+                matter_ds = transition_ds < WARM_FADE_MAX_DS ? transition_ds : WARM_FADE_MAX_DS;
+            } else {
+                out_set_level(ieee, ep, PARKED_LEVEL, transition_ds);
+            }
         }
-        err = out_warm_off(ieee, ep, mireds, !fade);
+        /* A lamp that has faded already gets a plain Off: OffWithEffect would hold
+         * it at the bottom for another 0.8 s. */
+        err = out_warm_off(ieee, ep, mireds, !fade || matter_ds > 0, matter_ds);
         if (err == ZB_ERR_UNREACHABLE || err == LIGHTING_ERR_STREAMING) {
             return err;           /* nothing to fall back to: it is not there, or not ours */
         }
@@ -1414,7 +1486,7 @@ static esp_err_t set_switch_point(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
 static void remember_reported_level(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
                                     const zbc_endpoint_t *e)
 {
-    if (recall_level(ieee, ep) < 0 &&
+    if (recall_level(ieee, ep, e) < 0 &&
         e->level != ZBC_UNKNOWN && e->level > 1 && e->on_off != 0) {
         remember_level(ieee, ep, zbc_level_to_pct(e->level));
     }
@@ -1611,7 +1683,7 @@ static esp_err_t set_brightness_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
              * path below. The last non-zero request already recorded itself. */
             remember_reported_level(ieee, ep, e);
             /* Fade out rather than cut, for the same reason as above. */
-            err = off_endpoint(ieee, ep, e, transition_ds);
+            err = off_endpoint(ieee, ep, e, transition_ds, al);
         }
         /* Only latched once it went out, as in set_switch_point: latched for a
          * lamp that was not answering, the next request below its threshold
@@ -1685,8 +1757,9 @@ esp_err_t lighting_set_brightness(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
  * is OffWithEffect (zb_fade_off), which fades and switches off in one command.
  *
  * Without the hand on a stream, for a stream switching the lights of its room
- * that cannot take part; lighting_set_onoff is this and the hand. */
-static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
+ * that cannot take part; lighting_set_onoff is this and the hand. `al` is the
+ * shift an off glides down with - see glide_off; an on takes none. */
+static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd, al_shift_t al)
 {
     const uint16_t ds = settings_transition_ds();
 
@@ -1719,14 +1792,14 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
          * the lamp's decision, and this must not run on a lamp coming on. It
          * leaves no belief behind either, for the same reason: only the lamp
          * knows which way it went, and its report is the way to hear of it. */
-        err = cmd == ZB_ONOFF_OFF ? off_endpoint(ieee, ep, e, 0)
+        err = cmd == ZB_ONOFF_OFF ? off_endpoint(ieee, ep, e, 0, al)
                                   : switch_endpoint(ieee, ep, cmd);
         /* An On comes back at the lamp's own level, which is what the colour
          * curve is to be read at - as the fade below does. Unresolved after a
          * restart, the colour would never be restored, and a lamp warmed while
          * off would stay warm. */
         if (cmd == ZB_ONOFF_ON && input_pct <= 0 && e) {
-            int pct = recall_level(ieee, ep);
+            int pct = recall_level(ieee, ep, e);
             if (pct < 0 && e->level != ZBC_UNKNOWN && e->level > PARKED_LEVEL) {
                 pct = zbc_level_to_pct(e->level);
             }
@@ -1740,15 +1813,16 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
          * level, the next off would record that in turn. So the commanded value
          * wins: it is what the user chose, and `lighting_set_brightness` has
          * already recorded it. The lamp's report is only a fallback for a level
-         * nobody set through here, as after a restart. */
+         * nobody has set through here since the restart. */
         remember_reported_level(ieee, ep, e);
-        err = off_endpoint(ieee, ep, e, ds);
+        err = off_endpoint(ieee, ep, e, ds, al);
     } else {
-        int pct = recall_level(ieee, ep);
+        int        pct        = recall_level(ieee, ep, e);
+        const bool remembered = pct > 0;
         if (pct < 0) {
-            /* Nothing commanded since the restart (this table does not survive one),
-             * so the lamp's own level - unless switching off has already
-             * flattened it, in which case come back at full.
+            /* Nothing commanded and nothing stored, so the lamp's own level -
+             * unless switching off has already flattened it, in which case come
+             * back at full.
              *
              * "Flattened" is the whole bottom of the range, not just level 1:
              * off_endpoint parks the lamp at PARKED_LEVEL before a warm off, and a
@@ -1780,6 +1854,11 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
             err = from_dark ? out_fade_in(ieee, ep, zbc_pct_to_level(pct), ds)
                             : out_set_level(ieee, ep, zbc_pct_to_level(pct), ds);
         }
+        /* One loaded at boot is commanded from here on, or an off during this
+         * ramp would take the lamp's report of it, half way up, for the level. */
+        if (err == ESP_OK && remembered) {
+            remember_level(ieee, ep, pct);
+        }
     }
 
     /* Before the bookkeeping: this reads the input pct that note_sent rewrites. */
@@ -1793,11 +1872,12 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
 }
 
 /* One light as a member of its room: the room's own call, which leaves its
- * Adaptive Lighting to the room. */
-static esp_err_t member_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
+ * Adaptive Lighting to the room. `al` is as for set_onoff_ex. */
+static esp_err_t member_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd,
+                                  al_shift_t al)
 {
     stream_hand_endpoint(ieee, ep);
-    return set_onoff_ex(ieee, ep, cmd);
+    return set_onoff_ex(ieee, ep, cmd, al);
 }
 
 /* One light on its own is a hand on it, as a brightness or a colour is: its
@@ -1806,7 +1886,7 @@ static esp_err_t member_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, 
 esp_err_t lighting_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd)
 {
     al_note_manual_endpoint(ieee, ep, "switched");
-    return member_set_onoff(ieee, ep, cmd);
+    return member_set_onoff(ieee, ep, cmd, AL_NO_SHIFT);
 }
 
 bool lighting_group_any_on(const zbc_group_t *g)
@@ -1844,7 +1924,7 @@ static esp_err_t group_brightness(uint16_t group_id, int input_pct, uint16_t tra
              * and "the rest keep following its on/off" is precisely this call:
              * skipping it here would leave it dark every time the group came
              * back on, while the off path switches it off. */
-            err = member_set_onoff(g.members[m].ieee, g.members[m].ep, ZB_ONOFF_ON);
+            err = member_set_onoff(g.members[m].ieee, g.members[m].ep, ZB_ONOFF_ON, AL_NO_SHIFT);
         }
         if (err == ESP_ERR_NOT_SUPPORTED || err == ESP_ERR_NOT_FOUND) {
             continue;
@@ -1908,6 +1988,7 @@ esp_err_t lighting_group_set_onoff(uint16_t group_id, zb_onoff_cmd_t cmd, uint16
      * starts it nor uses the sun's values: that is what the mode's own button is
      * for, and a switch that sometimes came on at the sun's brightness would be a
      * switch nobody could predict. */
+    const al_shift_t shown = cmd == ZB_ONOFF_OFF ? al_shift_shown(group_id) : AL_NO_SHIFT;
     if (cmd == ZB_ONOFF_OFF && al_end(group_id)) {
         ESP_LOGI(TAG, "Adaptive Lighting ended for group %u: switched off", group_id);
     }
@@ -1923,7 +2004,7 @@ esp_err_t lighting_group_set_onoff(uint16_t group_id, zb_onoff_cmd_t cmd, uint16
     for (int m = 0; m < g.member_count; m++) {
         /* Through the per-light path so members fade the same way they would
          * on their own; it also keeps the curve bookkeeping in one place. */
-        if (member_set_onoff(g.members[m].ieee, g.members[m].ep, cmd) == ESP_OK) {
+        if (member_set_onoff(g.members[m].ieee, g.members[m].ep, cmd, shown) == ESP_OK) {
             sent++;
         }
     }
@@ -2006,9 +2087,11 @@ esp_err_t lighting_target_nudge(const lighting_target_t *t, int delta_pct,
     }
 
     int base;
-    if (!on) {
+    if (!on && (pct <= 0 || lighting_target_known_off(t))) {
         /* A step up from dark starts at the bottom, so holding a button
-         * brings it up gently rather than restoring whatever it held last. */
+         * brings it up gently rather than restoring whatever it held last. Not
+         * known is not dark, though: a step down must still do something then, and
+         * the level last asked for is known - as run_hold (buttons.c) reads it. */
         base = 0;
     } else if (pct >= 0) {
         base = pct;
@@ -2130,11 +2213,12 @@ bool lighting_target_state(const lighting_target_t *t, bool *on, int *pct)
      * a lamp's report lags a ramp, and a sweep that started from it would jump.
      * curve_db holds it for a light with a curve, and survives an off; the
      * restore level holds it for one without, where what was asked for is what
-     * the lamp was told. After a restart neither knows, and the lamp's own
-     * level is the best guess, read back through the curve like the rest. */
+     * the lamp was told, and knows it across a restart for a lamp that is dark.
+     * Failing both, the lamp's own level is the best guess, read back through
+     * the curve like the rest. */
     int p = curve_db_input_pct(t->ieee, t->ep);
     if (p <= 0) {
-        const int restore = recall_level(t->ieee, t->ep);
+        const int restore = recall_level(t->ieee, t->ep, e);
         if (restore > 0) {
             p = curve_db_input_for(t->ieee, t->ep, restore);
         } else if (lit && e->level != ZBC_UNKNOWN && e->level > 0) {
@@ -2375,7 +2459,7 @@ static void stream_restore_lamp(const stream_lamp_t *l, int al_pct, al_shift_t a
     }
     const uint16_t ds = settings_transition_ds();
     if (l->was_on != 1) {
-        off_endpoint(l->ieee, l->ep, e, ds);
+        off_endpoint(l->ieee, l->ep, e, ds, AL_NO_SHIFT);
         return;
     }
     zbc_curveset_t cs;
@@ -2425,7 +2509,7 @@ static __attribute__((noinline)) uint8_t stream_darken(uint16_t group_id, const 
             continue;
         }
         const int lit = endpoint_lit(ieee, ep, e);
-        if (lit == 0 || set_onoff_ex(ieee, ep, ZB_ONOFF_OFF) != ESP_OK) {
+        if (lit == 0 || set_onoff_ex(ieee, ep, ZB_ONOFF_OFF, AL_NO_SHIFT) != ESP_OK) {
             continue;
         }
         memcpy(out[k].ieee, ieee, ZBC_IEEE_LEN);
@@ -2455,7 +2539,7 @@ static void stream_relight(const stream_dark_t *l, int al_pct, al_shift_t al)
     /* A switch-only light with no curve has no brightness to follow, as in
      * group_brightness. */
     if (err == ESP_ERR_NOT_SUPPORTED) {
-        set_onoff_ex(l->ieee, l->ep, ZB_ONOFF_ON);
+        set_onoff_ex(l->ieee, l->ep, ZB_ONOFF_ON, AL_NO_SHIFT);
     }
 }
 
@@ -2470,9 +2554,8 @@ typedef enum {
  * and their deadbands forgotten, so whatever comes next is sent in full. */
 static void stream_end_locked(lighting_stream_end_t why, stream_after_t after)
 {
-    stream_lamp_t lamps[ZB_ENT_MAX_LAMPS];
-    uint8_t       n;
-    uint16_t      group;
+    uint8_t  n;
+    uint16_t group;
     portENTER_CRITICAL(&s_stream_mux);
     if (!s_stream.active) {
         portEXIT_CRITICAL(&s_stream_mux);
@@ -2481,11 +2564,17 @@ static void stream_end_locked(lighting_stream_end_t why, stream_after_t after)
     s_stream.active      = false;
     n                    = s_stream.n;
     group                = s_stream.group_id;
-    memcpy(lamps, s_stream.lamp, sizeof(lamps));
     s_stream.st.active   = false;
     s_stream.st.ended_us = esp_timer_get_time();
     s_stream.st.last_end = why;
     portEXIT_CRITICAL(&s_stream_mux);
+
+    /* Both sets are read in place rather than copied: nothing changes them once
+     * the stream is marked ended - a hand only takes from a running one, and a
+     * new stream starts under s_stream_lock, which is held here. A copy would
+     * cost 240 bytes of stack under every hand command, which comes through
+     * here on the buttons', the bridge's and Adaptive Lighting's tasks. */
+    const stream_lamp_t *const lamps = s_stream.lamp;
 
     zb_ent_end(true);
     for (int i = 0; i < n; i++) {
@@ -2511,9 +2600,6 @@ static void stream_end_locked(lighting_stream_end_t why, stream_after_t after)
         for (int i = 0; i < n; i++) {
             stream_restore_lamp(&lamps[i], al_on ? al_pct : 0, al);
         }
-        /* Read in place rather than copied: nothing changes the set once the
-         * stream is marked ended - a hand only takes from a running one, and a
-         * new stream starts under s_stream_lock, which is held here. */
         for (int i = 0; i < s_stream.n_dark; i++) {
             stream_relight(&s_stream.dark[i], al_on ? al_pct : 0, al);
         }
@@ -2599,9 +2685,11 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t timeout_us)
     if (n == 0) {
         return ESP_ERR_NOT_FOUND;
     }
-    stream_lamp_t snap[ZB_ENT_MAX_LAMPS];
+    /* Straight into the set, and the room's other lights below: nothing reads
+     * either while no stream is active, and starts are serialised by
+     * s_stream_lock, held here. */
     for (size_t i = 0; i < n; i++) {
-        stream_snapshot(&lamps[i], &snap[i]);
+        stream_snapshot(&lamps[i], &s_stream.lamp[i]);
     }
 
     esp_err_t err = zb_ent_begin(lamps, (uint8_t)n);
@@ -2615,9 +2703,7 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t timeout_us)
     }
 
     /* The room's other lights, before the stream is published: from then on the
-     * transports refuse them, as they refuse its lamps. Listed in place: nothing
-     * reads the set while no stream is active, and starts are serialised by
-     * s_stream_lock, held here. */
+     * transports refuse them, as they refuse its lamps. */
     const uint8_t n_dark = settings_wled_others_off() ? stream_darken(group_id, lamps, n, s_stream.dark) : 0;
 
     const int64_t now_us = esp_timer_get_time();
@@ -2626,7 +2712,6 @@ static esp_err_t stream_begin_locked(uint16_t group_id, int64_t timeout_us)
     s_stream.gen++;
     s_stream.group_id   = group_id;
     s_stream.n          = (uint8_t)n;
-    memcpy(s_stream.lamp, snap, sizeof(snap[0]) * n);
     s_stream.n_dark     = n_dark;
     memset(s_stream.rgb, 0, sizeof(s_stream.rgb));
     s_stream.last_rx_us = now_us;
@@ -2877,19 +2962,96 @@ static void al_store_running(void)
     }
 }
 
+/* A light that keeps its own level, where a copy here could only be older: a
+ * wired one (light_db), and a Light Node's, which its own page dims too. */
+static bool keeps_own_level(const uint8_t ieee[ZBC_IEEE_LEN])
+{
+    return zbc_light_id_from_ieee(ieee) != 0 || device_db_is_node(ieee);
+}
+
+/* Stores the levels lamps come back at, if any has changed. From the Adaptive
+ * Lighting task alone, like the running set. */
+static void levels_store(void)
+{
+    zbc_level_row_t *rows = malloc(sizeof(s_restore) / sizeof(s_restore[0]) * sizeof(*rows));
+    if (!rows) {
+        return;                  /* the next off tries again */
+    }
+    size_t have = 0, n = 0;
+    portENTER_CRITICAL(&s_restore_mux);
+    for (size_t i = 0; i < sizeof(s_restore) / sizeof(s_restore[0]); i++) {
+        if (s_restore[i].used && s_restore[i].pct > 0) {
+            memcpy(rows[have].ieee, s_restore[i].ieee, ZBC_IEEE_LEN);
+            rows[have].ep    = s_restore[i].ep;
+            rows[have++].pct = s_restore[i].pct;
+        }
+    }
+    portEXIT_CRITICAL(&s_restore_mux);
+    for (size_t i = 0; i < have; i++) {
+        if (!keeps_own_level(rows[i].ieee)) {
+            rows[n++] = rows[i];
+        }
+    }
+    const esp_err_t err = level_db_store(rows, n);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not store the levels lamps come back at: %s", esp_err_to_name(err));
+    }
+    free(rows);
+}
+
+void lighting_levels_load(void)
+{
+    const size_t     max  = sizeof(s_restore) / sizeof(s_restore[0]);
+    zbc_level_row_t *rows = malloc(max * sizeof(*rows));
+    if (!rows) {
+        return;
+    }
+    const size_t n = level_db_load(rows, max);
+    for (size_t r = 0; r < n; r++) {
+        portENTER_CRITICAL(&s_restore_mux);
+        const int i = restore_slot(rows[r].ieee, rows[r].ep, true);
+        if (i >= 0 && s_restore[i].pct == 0) {      /* a button may have been first */
+            s_restore[i].pct        = rows[r].pct;
+            s_restore[i].from_flash = true;
+        }
+        portEXIT_CRITICAL(&s_restore_mux);
+    }
+    free(rows);
+}
+
+/* How long after an off the levels are stored: a room's lamps go dark one after
+ * the other, and they are one write. */
+#define LEVELS_STORE_US 2000000LL
+
 /* A task, not an esp_timer callback: a tick goes through the stack lock, and
  * nothing that takes it may run on the timer task (see CLAUDE.md). */
 static void al_task(void *arg)
 {
     (void)arg;
-    uint32_t why = AL_WAKE_TICK;
+    uint32_t why       = AL_WAKE_TICK;
+    int64_t  tick_at   = 0;
+    int64_t  levels_at = 0;      /* 0: nothing waiting to be stored */
     for (;;) {
-        if (why & AL_WAKE_TICK) {
+        int64_t now = esp_timer_get_time();
+        if ((why & AL_WAKE_TICK) || now >= tick_at) {
             al_tick();
+            tick_at = now + AL_TICK_MS * 1000LL;
         }
         al_store_running();
-        if (xTaskNotifyWait(0, UINT32_MAX, &why, pdMS_TO_TICKS(AL_TICK_MS)) != pdTRUE) {
-            why = AL_WAKE_TICK;  /* the minute is up */
+        if (levels_at && now >= levels_at) {
+            levels_store();
+            levels_at = 0;
+        }
+        if ((why & AL_WAKE_LEVELS) && !levels_at) {
+            levels_at = now + LEVELS_STORE_US;
+        }
+        const int64_t until = levels_at && levels_at < tick_at ? levels_at : tick_at;
+        now = esp_timer_get_time();
+        /* One tick more than the rounded-down wait, or the last one is spent
+         * waking again and again just short of the time. */
+        const TickType_t wait = until > now ? pdMS_TO_TICKS((until - now) / 1000) + 1 : 0;
+        if (xTaskNotifyWait(0, UINT32_MAX, &why, wait) != pdTRUE) {
+            why = 0;             /* a time is up, and the clock says which */
         }
     }
 }
@@ -2912,7 +3074,8 @@ esp_err_t lighting_al_start(void)
     if (s_al_task) {
         return ESP_OK;
     }
-    return xTaskCreate(al_task, "adaptive", 6144, NULL, 3, &s_al_task) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    /* 1.4 KB used; the longest path through a room's command is under 4 KB. */
+    return xTaskCreate(al_task, "adaptive", 4096, NULL, 3, &s_al_task) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 void lighting_al_wake(void)

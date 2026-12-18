@@ -14,10 +14,7 @@
  *
  * Which remote sent a frame matters, and the caller says (remote_model()). The
  * same command means different things on different devices: a Level Step is a
- * Hue Smart Button's hold and an E1744's double press, and IKEA's Scenes "arrow"
- * is a rocker's side button and a BILRESA's double click. Decoded by command
- * alone, those double and triple presses would be filed as clicks of the turn
- * keys. */
+ * Hue Smart Button's hold and an E1744's double press. */
 #pragma once
 
 #include <stdbool.h>
@@ -40,10 +37,9 @@ typedef enum {
      * unsupported. */
     ZB_REMOTE_IGNORED,
     /* A hold that has no Stop of its own: each frame of a stream keeps it alive
-     * and silence ends it. An IKEA BILRESA wheel streams absolute levels while
-     * it turns and never says when it has stopped. Deliberately not the same as
-     * HOLD - an Aqara sends nothing at all between its hold and its release, so a
-     * quiet timeout on every hold would cut those short. */
+     * and silence ends it (used by Tuya ZG-101ZL holds). Deliberately not the same
+     * as HOLD - an Aqara sends nothing at all between its hold and its release, so
+     * a quiet timeout on every hold would cut those short. */
     ZB_REMOTE_HOLD_TICK,
     /* One press from a remote that counts its own presses, so no second one
      * will follow to make it a double: it fires at once, whatever double rules
@@ -55,6 +51,8 @@ typedef enum {
      * NODE_BTN_SECOND). A double on a key that wants one, and otherwise a press of
      * its own, so two quick taps on a plain toggle still toggle twice. */
     ZB_REMOTE_AGAIN,
+    /* A wheel that counts its notches turned by some: how many comes beside it. */
+    ZB_REMOTE_TURN,
 } zb_remote_ev_t;
 
 /* The remotes whose frames need to be told apart from another remote's same
@@ -62,7 +60,6 @@ typedef enum {
 typedef enum {
     ZB_REMOTE_MODEL_OTHER = 0,
     ZB_REMOTE_MODEL_E1744,     /* IKEA SYMFONISK sound controller */
-    ZB_REMOTE_MODEL_E2490,     /* IKEA BILRESA scroll wheel, Zigbee mode */
     ZB_REMOTE_MODEL_AQARA,     /* lumi.sensor_switch.aq2, lumi.remote.b1acn01 */
     /* Philips Hue dimmer switch gen 1 (RWL020, RWL021): four buttons, and its On
      * and Off are two of them - on every other remote they are one key. Once
@@ -116,37 +113,6 @@ zb_remote_ev_t remote_decode_cmd(zb_remote_model_t model, uint16_t cluster_id, u
  * follows each one about 200 ms later with Toggle (single), On (double) or Off
  * (hold); decoded too, a double would switch off and straight back on. */
 bool remote_is_echo(uint16_t cluster_id, uint8_t cmd_id, int64_t since_action_us);
-
-/* A scroll wheel that sends absolute levels rather than presses - the IKEA
- * BILRESA (E2490) in Zigbee mode, one MoveToLevel every 310-330 ms while it
- * turns and about one a second against the top of its range. The direction is
- * the difference from the previous level, so the state lives with the caller,
- * one per endpoint; these functions only ever touch the struct they are given.
- * Zeroed is the initial state. */
-typedef struct {
-    uint8_t last;          /* the last level acted on, valid when `have` */
-    uint8_t have;
-    int8_t  dir;           /* +1 up, -1 down, 0 not known yet */
-    uint8_t zero_pending;  /* a level-0 frame waiting to see whether a click follows */
-    int64_t zero_at;
-    int64_t quiet_until;   /* level frames up to here are the restore after a click */
-} zb_wheel_t;
-
-/* True, with the level, when this frame is a wheel's MoveToLevel. The BILRESA's
- * is malformed - no option fields, and 255 where lamps stop at 254 - so only the
- * level byte is required, and 255 comes back as 254. */
-bool remote_wheel_frame(uint16_t cluster_id, uint8_t cmd_id, const uint8_t *payload, uint16_t len,
-                        uint8_t *level);
-
-/* One level frame. Returns ZB_REMOTE_HOLD_TICK with key 2 (up) or 1 (down) while
- * the wheel is turning, and ZB_REMOTE_IGNORED for a frame that is part of a turn
- * but says nothing yet - the first after a boot, or one being held back. */
-zb_remote_ev_t remote_wheel_level(zb_wheel_t *st, uint8_t level, int64_t now_us, uint8_t *key);
-
-/* An On/Off command from the same endpoint. A wheel click is preceded by a
- * level-0 frame about 1 ms earlier and followed by a restore about 100 ms later;
- * this is what tells that zero apart from a turn that really reached the bottom. */
-void remote_wheel_note_onoff(zb_wheel_t *st, int64_t now_us);
 
 /* For logs and for the API. Never NULL. */
 const char *remote_event_name(zb_remote_ev_t ev);

@@ -1,6 +1,6 @@
 # The coordinator is built against partitions.csv with the updater row removed.
 #
-# partitions.csv puts a 1 MiB updater (app, factory) in front of the app
+# partitions.csv puts a 704 KiB updater (app, factory) in front of the app
 # (app, ota_0). Two things in ESP-IDF assume every app partition can hold the
 # app, and against the real table both would break this project:
 #

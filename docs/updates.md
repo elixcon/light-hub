@@ -79,23 +79,55 @@ partitions keep their offsets and sizes on purpose, so the paired devices, their
 the curves, the keys and the Wi-Fi credentials all survive a flash. It writes the bootloader, the
 table, the updater and the coordinator. `idf.py updater-flash` writes only the updater.
 
-A coordinator on the previous table, from before 512 KiB was taken off the end of `app` for Zigbee
-device firmware, gets the current one without a cable, in three steps:
+Earlier versions kept a 1 MiB `updater` (putting `app` at `0x120000`) and/or a `zb_ota` partition
+behind `app` for Zigbee device firmware. Zigbee OTA is streamed through RAM now and the updater fits
+in 704 KiB (`0xB0000`), so `app` starts at `0xD0000` and has 3.19 MiB (3,264 KiB).
 
-1. Install the new coordinator as usual. It runs on the old table, and `/api/status` says `"layout":
-   "old"`.
+| On the flash | Versions | To the current table |
+|---|---|---|
+| 512 KiB `zb_ota`, 1 MiB `updater` | v0.3.0 to v0.6.1 | without a cable, by way of v0.6.1: [From v0.6.1 or older](#from-v061-or-older) |
+| 32 KiB `zb_ota`, 1 MiB `updater` | development builds after v0.6.0 | without a cable, in the three steps below |
+| 1 MiB `updater`, no `zb_ota` | development builds before the 704 KiB updater shrink | without a cable, in the three steps below |
+
+1. Install the new coordinator as usual (if it still fits your old `app` partition). It runs on the
+   old table as on the new one, and `/api/status` says `"layout": "old"` with `"layout_reclaim_kb"`
+   showing how much `app` gains.
 2. Replace the updater with `elixcon_light_hub_updater.bin` from the same build: *Settings →
-   Firmware → Replace updater*, or `curl -H 'Expect:' -F
+   Firmware → Replace updater…*, or `curl -H 'Expect:' -F
    'file=@build/updater/elixcon_light_hub_updater.bin' http://<box>/api/updater/image`. The
    coordinator keeps running while it writes and checks the image. A connection lost halfway leaves
    `"updater_valid": false`, and the coordinator then refuses to hand any update to that updater
    until it is uploaded again. The same happens with an updater from a build with a different
    partition table, which would not recognise the flash; `updater_problem` says which.
-3. *Settings → Zigbee device firmware → Restart through the updater*, or `POST /api/updater/run`.
-   The updater recognises the old table as this project's own with a longer `app`, writes the new
-   table and starts the coordinator, which comes back with `"layout": "current"`. Writing the table
-   is one flash sector, and it is the only step a power cut could turn into a cable job.
+3. *Settings → Firmware → Restart through the updater*, or `POST /api/updater/run`.
+   The updater recognises the old table as this project's own, relocates the installed `app`
+   downward in-place to `0xD0000` when `app` moves earlier, verifies it, writes the new table at
+   `0x8000` and starts the coordinator, which comes back with `"layout": "current"`. Writing the
+   table is one flash sector, and it is the only step a power cut could turn into a cable job
+   (a power cut during the app relocation leaves the updater intact and reachable on Wi-Fi for a
+   fresh upload).
 
-The updater only ever rewrites a table whose other rows are all unchanged and whose new rows lie in
-the space `app` gave up (`cv_relayout_check`, host-tested). It leaves anything else alone. If the
-installed coordinator is larger than the new `app`, the updater keeps the old table.
+The updater only ever rewrites a table whose data partitions and `updater` offset match the new one,
+with `updater` equal or smaller and `app` contiguous behind it (`cv_relayout_plan`, host-tested).
+It leaves anything else alone.
+
+### From v0.6.1 or older
+
+The coordinator since v0.7.0 is larger than the `app` of every release from v0.3.0 to v0.6.1, and
+those before v0.6.1 hand over to no updater with another table. v0.6.1 is v0.6.0 plus the trust in the
+new table, and gets a hub across without a cable:
+
+1. Download a backup, and install `elixcon_light_hub-v0.6.1.bin` as usual.
+2. Replace the updater with `elixcon_light_hub_updater-v0.7.0.bin`, as in step 2 above.
+3. Restart through the updater, as in step 3 above. v0.6.1 comes back with `"layout": "current"`.
+4. Install `elixcon_light_hub-v0.7.0.bin` as usual.
+
+Keep to the order. A coordinator before v0.6.1 does write a v0.7.0 updater, but then hands nothing to
+it until its own is back. And its updater notices only after writing over the coordinator that v0.7.0
+does not fit: the lights stay off until v0.6.1 is uploaded to the updater, which stays reachable over
+Wi-Fi. v0.6.1 refuses such a file before anything is written.
+
+A USB flash with the release's USB zip does the same in one step, and keeps everything stored as well.
+A Light Node needs neither: its v0.7.0 fits the old table, and the three steps above reclaim the rest.
+
+This was run on an ESP32-C6 from the published v0.6.0, with every stored setting the same afterwards.

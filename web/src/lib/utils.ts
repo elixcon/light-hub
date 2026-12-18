@@ -9,6 +9,8 @@ import type { Device } from "$lib/types.ts";
  * keeps it that way, and tailwind-merge is 7 KB of the gzip budget. */
 export const cn = (...inputs: ClassValue[]) => clsx(inputs);
 
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /* A Light Node's clusters say so, on its control endpoint. */
 export const isNode = (d: Device) => d.endpoints.some((e) => e.features.includes("node"));
 

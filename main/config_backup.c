@@ -19,8 +19,10 @@
 #include "device_db.h"
 #include "group_db.h"
 #include "light_db.h"
+#include "level_db.h"
 #include "mexp_db.h"
 #include "mlight_db.h"
+#include "mremote_db.h"
 #include "settings.h"
 #include "zb_coordinator.h"
 
@@ -63,8 +65,8 @@ typedef struct {
  * - zb_chan, zb_upd_id: the Zigbee network's, not the configuration's.
  *   Restored onto a live network, channel_restore() would move the coordinator
  *   alone and leave every lamp behind on the old channel.
- * - al_running, lstate<id>, light<id>: runtime state.
- * - crash, zota_len, zota_crc, upd_wait, wifi_setup1: diagnostics and one-shots.
+ * - al_running, levels, lstate<id>, light<id>: runtime state.
+ * - crash, upd_wait, wifi_setup1: diagnostics and one-shots.
  * A new setting or table belongs here, or a backup silently leaves it out. */
 static const cb_entry_t CB_ENTRIES[] = {
     { "name",        CB_STR,  CB_SECT_SETTINGS },
@@ -93,6 +95,7 @@ static const cb_entry_t CB_ENTRIES[] = {
     { "buttons",     CB_BLOB, CB_SECT_TABLES },
     { "lights",      CB_BLOB, CB_SECT_TABLES },
     { "mlights",     CB_BLOB, CB_SECT_TABLES },
+    { "mremotes",    CB_BLOB, CB_SECT_TABLES },
     { "adaptive",    CB_BLOB, CB_SECT_TABLES },
     { "al_days",     CB_BLOB, CB_SECT_TABLES },
     { "matter_dev",  CB_BLOB, CB_SECT_TABLES },
@@ -202,6 +205,9 @@ static bool blob_ok(const char *key, const void *blob, size_t len)
     if (strcmp(key, "mlights") == 0) {
         return mlight_db_blob_ok(blob, len);
     }
+    if (strcmp(key, "mremotes") == 0) {
+        return mremote_db_blob_ok(blob, len);
+    }
     if (strcmp(key, "adaptive") == 0) {
         return al_db_blob_ok(blob, len);
     }
@@ -223,6 +229,7 @@ static const char *blob_what(const char *key)
     static const struct { const char *key, *what; } NAMES[] = {
         { "devices", "devices" },   { "groups", "rooms" },          { "curves", "curves" },
         { "buttons", "buttons" },   { "lights", "wired lights" },   { "mlights", "Matter lamps" },
+        { "mremotes", "Matter remotes" },
         { "adaptive", "Adaptive Lighting settings" }, { "al_days", "rooms' Adaptive Lighting days" },
         { "matter_dev", "devices shown in Matter" }, { "auth", "access keys" },
     };
@@ -861,11 +868,13 @@ static esp_err_t copy_entry(nvs_handle_t from, nvs_handle_t to, const cb_entry_t
     return err == ESP_OK ? set_scalar(to, e, v) : err;
 }
 
-/* The ids in a restored table are the file's: a saved state, or a running
- * Adaptive Lighting set, would now describe some other light or room. */
+/* The ids in a restored table are the file's: a saved state, a level to come back
+ * at, or a running Adaptive Lighting set, would now describe some other light or
+ * room. */
 static void forget_runtime_keys(nvs_handle_t live)
 {
     nvs_erase_key(live, "al_running");
+    nvs_erase_key(live, LEVEL_DB_NVS_KEY);
     char        keys[2 * CONFIG_ZBC_MAX_LIGHTS + 8][NVS_KEY_NAME_MAX_SIZE];
     size_t      n  = 0;
     nvs_iterator_t it = NULL;

@@ -7,11 +7,15 @@
 	import ListHeading from "$lib/components/ListHeading.svelte";
 	import LevelSlider from "$lib/components/LevelSlider.svelte";
 	import MatterPairDialog from "$lib/components/MatterPairDialog.svelte";
-	import { app, data, pending, key, value, epPct, isRemoteEp, setOnOff, setLevel, seenIeee, openPairing } from "$lib/state.svelte.ts";
+	import { app, data, pending, key, value, epPct, isRemoteEp, setOnOff, setLevel, seenIeee, openPairing, refresh } from "$lib/state.svelte.ts";
+	import { del } from "$lib/api.ts";
+	import { toast } from "$lib/toast.svelte.ts";
+	import { confirm } from "$lib/confirm.svelte.ts";
 	import { navigate } from "$lib/router.svelte.ts";
 	import { stateLabel } from "$lib/format.ts";
 	import { lightColour, lampAttrs } from "$lib/glow.ts";
 	import { isSensorEp } from "$lib/sensors.ts";
+	import type { Device } from "$lib/types.ts";
 
 	/* A device that arrived while the page was open is "just joined" until the
 	 * page is next loaded; the poll fills the set on its first pass. */
@@ -24,13 +28,22 @@
 	const lights = $derived(data.devices
 		.map((d) => ({ ...d, endpoints: d.endpoints.filter((e) => !isRemoteEp(e) && !isSensorEp(e)) }))
 		.filter((d, i) => d.endpoints.length || !data.devices[i].endpoints.length));
+
+	/* A device with no endpoints has no page of its own to be removed from. */
+	async function remove(d: Device) {
+		if (!(await confirm(`Remove ${d.name}? It is asked to leave the network. If it is off or asleep it cannot hear that, and may come back until it is reset.`,
+			{ confirmLabel: "Remove", destructive: true }))) return;
+		try { await del(`/api/devices/${d.ieee}`); seenIeee.delete(d.ieee); }
+		catch (err: any) { toast(err.message); }
+		refresh();
+	}
 </script>
 
 <!-- Three ways a light arrives, behind the one button, each with a line on
      which one is for what. -->
 <ListHeading title="Lights" items={[
 	{ title: "Pair a light", text: "A Zigbee bulb, plug or relay, put into pairing mode.", disabled: app.pairing, run: openPairing },
-	{ title: "Add a Matter lamp", text: "A lamp you already have in Apple Home or another app.", run: () => { matterOpen = true; } },
+	{ title: "Add a Matter light", text: "A factory-new Thread light (such as IKEA KAJPLATS) or a Matter lamp already in another app.", run: () => { matterOpen = true; } },
 	{ title: "Add a wired light", text: "A lamp or relay wired to a pin of this board.", placeholder: "Name this light", path: "/api/lights",
 		to: (l) => `/lights/${l.ieee}/${l.ep}` },
 ]} />
@@ -41,16 +54,23 @@
 		<p class="text-foreground text-base font-medium">No lights paired yet</p>
 		<p class="mt-2">Press <b>+</b> and <b>Pair a light</b>, then put the light into pairing mode — for most bulbs that means a power-cycle sequence, or a reset with the remote that came with it.</p>
 		<p class="mt-2">A lamp or relay wired to a pin of the board works too: press <b>+</b> and <b>Add a wired light</b>, and pick the pin.</p>
-		<p class="mt-2">A Matter lamp you already have in Apple Home or another app: press <b>+</b> and <b>Add a Matter lamp</b>.</p>
+		<p class="mt-2">A Matter-over-Thread light or a Matter lamp already in another app: press <b>+</b> and <b>Add a Matter light</b>.</p>
 	</div>
 {:else}
 	<div class="mt-4 grid gap-3 md:grid-cols-2">
 		{#each lights as d (d.ieee)}
 			{@const multi = d.endpoints.length > 1}
 			{#if !d.endpoints.length}
-				<Card.Root><Card.Content>
-					<div class="text-base font-semibold">{d.name}</div>
-					<div class="text-muted-foreground mt-1 text-xs">Still discovering what this device can do…</div>
+				<Card.Root><Card.Content class="flex items-start gap-2">
+					<div class="min-w-0 flex-1">
+						<div class="flex flex-wrap items-center gap-2">
+							<span class="truncate text-base font-semibold">{d.name}</span>
+							{#if !d.online}<Badge variant="outline">offline</Badge>{/if}
+						</div>
+						<div class="text-muted-foreground mt-0.5 truncate text-xs">{d.ieee}</div>
+						<div class="text-muted-foreground mt-1 text-xs">{d.online ? "Still discovering what this device can do…" : "Not identified yet, and not answering."}</div>
+					</div>
+					<Button variant="ghost" size="sm" onclick={() => remove(d)}>Remove</Button>
 				</Card.Content></Card.Root>
 			{/if}
 			{#each d.endpoints as e (e.ep)}
