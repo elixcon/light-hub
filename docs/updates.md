@@ -85,7 +85,7 @@ in 704 KiB (`0xB0000`), so `app` starts at `0xD0000` and has 3.19 MiB (3,264 KiB
 
 | On the flash | Versions | To the current table |
 |---|---|---|
-| 512 KiB `zb_ota`, 1 MiB `updater` | every release up to v0.6.0 | USB flash. The current coordinator is larger than the `app` of that table, and those releases hand over to no updater with another table |
+| 512 KiB `zb_ota`, 1 MiB `updater` | v0.3.0 to v0.6.1 | without a cable, by way of v0.6.1: [From v0.6.1 or older](#from-v061-or-older) |
 | 32 KiB `zb_ota`, 1 MiB `updater` | development builds after v0.6.0 | without a cable, in the three steps below |
 | 1 MiB `updater`, no `zb_ota` | development builds before the 704 KiB updater shrink | without a cable, in the three steps below |
 
@@ -110,3 +110,24 @@ in 704 KiB (`0xB0000`), so `app` starts at `0xD0000` and has 3.19 MiB (3,264 KiB
 The updater only ever rewrites a table whose data partitions and `updater` offset match the new one,
 with `updater` equal or smaller and `app` contiguous behind it (`cv_relayout_plan`, host-tested).
 It leaves anything else alone.
+
+### From v0.6.1 or older
+
+The coordinator since v0.7.0 is larger than the `app` of every release from v0.3.0 to v0.6.1, and
+those before v0.6.1 hand over to no updater with another table. v0.6.1 is v0.6.0 plus the trust in the
+new table, and gets a hub across without a cable:
+
+1. Download a backup, and install `elixcon_light_hub-v0.6.1.bin` as usual.
+2. Replace the updater with `elixcon_light_hub_updater-v0.7.0.bin`, as in step 2 above.
+3. Restart through the updater, as in step 3 above. v0.6.1 comes back with `"layout": "current"`.
+4. Install `elixcon_light_hub-v0.7.0.bin` as usual.
+
+Keep to the order. A coordinator before v0.6.1 does write a v0.7.0 updater, but then hands nothing to
+it until its own is back. And its updater notices only after writing over the coordinator that v0.7.0
+does not fit: the lights stay off until v0.6.1 is uploaded to the updater, which stays reachable over
+Wi-Fi. v0.6.1 refuses such a file before anything is written.
+
+A USB flash with the release's USB zip does the same in one step, and keeps everything stored as well.
+A Light Node needs neither: its v0.7.0 fits the old table, and the three steps above reclaim the rest.
+
+This was run on an ESP32-C6 from the published v0.6.0, with every stored setting the same afterwards.
