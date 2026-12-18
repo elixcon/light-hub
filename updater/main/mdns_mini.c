@@ -424,6 +424,10 @@ static void mdns_task(void *arg)
     static uint8_t req[MDNS_MAX_PKT];
     static uint8_t rsp[MDNS_MAX_PKT];
 
+    /* Nothing to say before the name and the service are set: the first packet
+     * is an announcement of both. */
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
         ESP_LOGE(TAG, "Cannot create mDNS socket (errno %d)", errno);
@@ -458,14 +462,12 @@ static void mdns_task(void *arg)
         .sin_addr.s_addr = htonl(MDNS_MCAST_ADDR),
     };
 
-    /* Let mdns_hostname_set/mdns_service_add right after mdns_init finish first. */
-    vTaskDelay(pdMS_TO_TICKS(150));
-
     struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    uint32_t joined_ip = 0;
-    int      announces = 2;
+    uint32_t   joined_ip = 0;
+    int        announces = 0;
+    TickType_t announced = 0;
 
     for (;;) {
         uint32_t ip = current_sta_ip();
@@ -474,7 +476,9 @@ static void mdns_task(void *arg)
             joined_ip = ip;
             announces = 2;
         }
-        if (ip && announces > 0) {
+        /* Twice, in case one is lost, and a second apart (RFC 6762, 8.3): any
+         * packet heard comes round here sooner than that. */
+        if (ip && (announces == 2 || (announces == 1 && xTaskGetTickCount() - announced >= pdMS_TO_TICKS(1000)))) {
             mdns_mini_cfg_t cfg;
             portENTER_CRITICAL(&s_cfg_mux);
             cfg = s_cfg;
@@ -483,6 +487,7 @@ static void mdns_task(void *arg)
             if (n > 0) {
                 sendto(sock, rsp, n, 0, (struct sockaddr *)&mcast_dst, sizeof(mcast_dst));
             }
+            announced = xTaskGetTickCount();
             announces--;
         }
 
@@ -545,6 +550,7 @@ esp_err_t mdns_instance_name_set(const char *instance_name)
     return ESP_OK;
 }
 
+/* The last step of setting up: the task starts answering and announcing. */
 esp_err_t mdns_service_add(const char *instance_name, const char *service_type,
                            const char *proto, uint16_t port,
                            mdns_txt_item_t txt[], size_t num_items)
@@ -562,5 +568,8 @@ esp_err_t mdns_service_add(const char *instance_name, const char *service_type,
     strlcpy(s_cfg.proto, proto, sizeof(s_cfg.proto));
     s_cfg.port = port;
     portEXIT_CRITICAL(&s_cfg_mux);
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
     return ESP_OK;
 }
