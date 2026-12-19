@@ -76,7 +76,8 @@ local Thread network — each switch endpoint arrives as key `0` on its own endp
   `dim_down` rule moves the light by its `value` in percent for each one (*Set up* starts with 3), so
   the light ends up where the wheel was turned to, however fast. The first notch acts at once. The
   wheel passes the rest on in bursts up to half a second apart, and each command fades over 0.6 s
-  to bridge them. Counting follows
+  to bridge them. While it turns, a light's colour follows its curve only in large steps; a second
+  after the last notch it gets the exact one. Counting follows
   [ha-ikea-bilresa](https://github.com/Vituhlos/ha-ikea-bilresa). *Set up* creates channel 1's three buttons; additional wheel channels can be
   added with *Add a button*.
 

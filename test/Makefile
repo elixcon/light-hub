@@ -51,10 +51,10 @@ TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant t
            test_unlock test_btnstep test_authkey test_switchpoint test_prewarm test_lightaddr test_cwww test_ramp test_updater test_convert test_mdns_mini test_httpd_mini \
            test_sun test_tz test_ntc test_alstate test_linkgap test_reach test_zbota test_fadein \
            test_mctl_gate test_mctl_disc test_clause test_parent test_crash test_ent test_stream test_wled \
-           test_config_backup test_idfver test_motion test_delayed test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch \
+           test_config_backup test_idfver test_motion test_delayed test_nudged test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch \
            test_thread_ota test_thread_dnssd \
            test_gradient test_huegrad test_strip test_ledmix test_effects
-REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed levels matter slug \
+REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed nudged levels matter slug \
            authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
            bdb-types bdb-table dev-types devrow radio-mux srp-txt tota-admit thread-dnssd \
@@ -81,6 +81,7 @@ FROM_zremote      = $(SRC_BTN)
 FROM_btnstep      = ../main/btn_gesture.c
 FROM_motion       = $(SRC_BTN)
 FROM_delayed      = $(SRC_BTN)
+FROM_nudged       = $(SRC_BTN)
 FROM_levels       = ../main/light_math.h
 FROM_matter       = $(SRC_MATTER)
 FROM_slug         = $(SRC_SET)
@@ -186,6 +187,9 @@ test_motion: test_motion.c motion.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_delayed: test_delayed.c delayed.inc bdb-types.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_nudged: test_nudged.c nudged.inc bdb-types.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 # The button types come from the header's region, so the stored records and the

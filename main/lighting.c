@@ -2401,6 +2401,50 @@ esp_err_t lighting_target_stop_ramp(const lighting_target_t *t, int ended_pct)
     return lighting_set_brightness(t->ieee, t->ep, ended_pct, 2);
 }
 
+/* Past the deadbands: the colour goes out even where the last one sent is close
+ * enough. A level command that follows a colour takes over its settle reads, so
+ * after a run of nudges nobody has checked that the lamp took the colour, and
+ * /api/devices shows the one from before until the five-minute re-read. This
+ * command is the last of the run, and is read back and corrected like any other. */
+static void settle_color(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t transition_ds)
+{
+    zbc_device_t dev;
+    if (!lighting_get_device(ieee, &dev)) {
+        return;
+    }
+    const zbc_endpoint_t *e = lighting_find_endpoint(&dev, ep);
+    zbc_curveset_t        cs;
+    const int             input_pct = curve_db_input_pct(ieee, ep);
+    if (!e || endpoint_lit(ieee, ep, e) != 1 || input_pct <= 0 || !curve_db_get(ieee, ep, &cs)) {
+        return;
+    }
+    zbc_lamp_target_t t;
+    curve_db_eval(ieee, ep, input_pct, &t);
+    cs.sent_mode = ZBC_OUT_NONE;
+    if (send_curve_color(ieee, ep, e, &t, &cs, true, transition_ds, false)) {
+        curve_db_note_color_sent(ieee, ep, &t);
+    }
+}
+
+void lighting_target_settle_color(const lighting_target_t *t, uint16_t transition_ds)
+{
+    if (t->ep != 0) {
+        settle_color(t->ieee, t->ep, transition_ds);
+        return;
+    }
+    portENTER_CRITICAL(&s_al_mux);
+    const al_group_t *al      = al_slot_locked(t->group_id, false);
+    const bool        running = al && al->running;
+    portEXIT_CRITICAL(&s_al_mux);
+    zbc_group_t g;
+    if (running || !group_db_get(t->group_id, &g)) {
+        return;
+    }
+    for (int m = 0; m < g.member_count; m++) {
+        settle_color(g.members[m].ieee, g.members[m].ep, transition_ds);
+    }
+}
+
 esp_err_t lighting_set_color_temp(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t mireds,
                                   uint16_t transition_ds)
 {

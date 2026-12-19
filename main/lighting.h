@@ -199,6 +199,11 @@ esp_err_t lighting_target_nudge(const lighting_target_t *t, int delta_pct, uint1
 esp_err_t lighting_target_effect(const lighting_target_t *t, int effect, uint8_t speed);
 esp_err_t lighting_target_ramp_to(const lighting_target_t *t, int input_pct, uint16_t transition_ds);
 esp_err_t lighting_target_stop_ramp(const lighting_target_t *t, int ended_pct);
+/* After a run of coarse nudges, which nothing ends the way lighting_target_stop_ramp
+ * ends a sweep: sends each lit light the colour its curve gives for the brightness it
+ * was last asked for. The colour alone, so that a light switched off since stays off,
+ * and not for a room whose Adaptive Lighting has been started since. */
+void      lighting_target_settle_color(const lighting_target_t *t, uint16_t transition_ds);
 
 /* ---------------------------------------------------------- Adaptive Lighting
  *
