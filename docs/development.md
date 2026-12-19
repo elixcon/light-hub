@@ -220,6 +220,7 @@ main/
   zb_coordinator.c   stack task, signals, device interrogation, the command gate and
                      settle reads, remote frames, the Zigbee OTA server
   thread_mgr.c       OpenThread FTD Leader, local SRP + DNS-SD server (including hub self-advertisement), channel sync
+  antenna.c          powers the antenna switch of a board that has one (a setting)
   radio_ed.c         restarts an energy scan the 802.15.4 driver never finishes
   radio_coex.c       frame-level 802.15.4 counters and TX/TX_AT coexistence priority
   settings.c         global preferences, persisted in NVS

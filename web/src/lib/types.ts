@@ -639,6 +639,9 @@ export interface RoomDay {
   now: { pct: number; offset_k: number } | null;
 }
 
+/* The board's antenna switch (main/antenna.h). */
+export type Antenna = "none" | "xiao" | "xiao_external";
+
 export interface Settings {
   /* The build has /api/backup and /api/restore (CONFIG_ZBC_CONFIG_BACKUP);
    * absent from firmware older than them. */
@@ -650,6 +653,8 @@ export interface Settings {
   /* A light is left at its warmest white while it is switched off, so it does
    * not come back on cold. */
   warm_off?: boolean;
+  /* Absent from firmware older than it. */
+  antenna?: Antenna;
   /* The channel the Zigbee network is on; posting another moves it there. */
   zigbee_channel?: number;
   name: string;

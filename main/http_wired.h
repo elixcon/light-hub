@@ -44,6 +44,14 @@ bool curve_from_json(const cJSON *obj, zbc_curve_t *out);
 /* Why a button cannot read this pin, or NULL when it can. */
 const char *button_pin_problem(int pin);
 
+/* The board's antenna switch, as both firmwares' /api/settings spell it: "none",
+ * "xiao" or "xiao_external". The second returns NULL, or why not with the status
+ * to refuse it with: a switch whose pins something else uses is a conflict.
+ * `thermal_gpio` is the overheat sensor's pin as it will be once the body is
+ * stored, -1 for none. */
+const char *antenna_name(void);
+const char *antenna_from_json(const cJSON *v, int thermal_gpio, uint8_t *out, const char **status);
+
 /* A pin button's wiring, as both firmwares' routes write and read it: gpio, inverted,
  * pull and input. The second says what is wrong with a body, or NULL. Whether another
  * button or a light has the pin is the caller's to ask. */

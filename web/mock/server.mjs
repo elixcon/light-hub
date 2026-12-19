@@ -248,8 +248,9 @@ function mergeDay(b, zone) {
   adaptive = next;
   return null;
 }
+let antenna = "none";
 const settings = () => { const a = adaptiveNow(); return { backup: true, transition_ms: 800, transition_max_ms: 10000, name: "Living Room Hub",
-  hostname: "living-room-hub", name_max_len: 31, thermal: thermalCfg, zigbee_channel: zbChannel, location, time_utc: a.time_utc,
+  hostname: "living-room-hub", name_max_len: 31, antenna, thermal: thermalCfg, zigbee_channel: zbChannel, location, time_utc: a.time_utc,
   sun: a.sun, time_zone: a.time_zone }; };
 
 const json = (res, code, body) => { res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(body)); };
@@ -275,6 +276,11 @@ http.createServer(async (req, res) => {
       const st = moveNow().state;
       if (st === "announced" || st === "moving" || (zbSurvey && Date.now() - zbSurvey < 12000)) return json(res, 409, { error: "a channel move or survey is in progress" });
       if (b.zigbee_channel !== zbChannel) zbMove = { at: Date.now(), from: zbChannel, to: b.zigbee_channel };
+    }
+    if (b.antenna !== undefined) {
+      if (!["none", "xiao", "xiao_external"].includes(b.antenna)) return json(res, 400, { error: "antenna must be none, xiao or xiao_external" });
+      if (b.antenna !== "none" && thermalCfg.gpio === 3) return json(res, 409, { error: "the overheat sensor is on GPIO 3, which this board's antenna switch needs" });
+      antenna = b.antenna;
     }
     if (b.time_zone !== undefined) timeZone = b.time_zone;
     if (b.location !== undefined) location = b.location;

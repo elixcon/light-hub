@@ -13,6 +13,7 @@ idf_component_register(
         "node_zcl.c"
         "node_state_rev.c"
         "node_http.c"
+        "${app_dir}/antenna.c"
         "${app_dir}/btn_gesture.c"
         "${app_dir}/wifi_manager.c"
         "${app_dir}/captive_dns.c"

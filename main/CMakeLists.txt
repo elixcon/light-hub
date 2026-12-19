@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.c"
+        "antenna.c"
         "wifi_manager.c"
         "captive_dns.c"
         "ieee_str.c"

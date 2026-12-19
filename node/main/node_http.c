@@ -14,6 +14,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 
+#include "antenna.h"
 #include "auth_http.h"
 #include "button_db.h"
 #include "crash_log.h"
@@ -535,6 +536,7 @@ static esp_err_t settings_get_(httpd_req_t *req)
     cJSON_AddStringToObject(o, "name", settings_name());
     cJSON_AddStringToObject(o, "hostname", settings_hostname());
     cJSON_AddBoolToObject(o, "wifi_sleep", settings_wifi_sleep());
+    cJSON_AddStringToObject(o, "antenna", antenna_name());
     return send_json(req, o, "200 OK");
 }
 
@@ -563,6 +565,19 @@ static esp_err_t settings_post_(httpd_req_t *req)
     if (!json) {
         return ESP_FAIL;
     }
+    const cJSON *antj        = cJSON_GetObjectItem(json, "antenna");
+    const bool   set_antenna = antj != NULL;   /* `antj` goes with the body too */
+    uint8_t      antenna     = ZBC_ANTENNA_NONE;
+    if (set_antenna) {
+        zbc_thermal_cfg_t th;
+        settings_thermal(&th);
+        const char *status;
+        const char *why = antenna_from_json(antj, th.gpio, &antenna, &status);
+        if (why) {
+            cJSON_Delete(json);
+            return send_error(req, status, why);
+        }
+    }
     const char *name    = name_from_json(json);
     const bool  renamed = name != NULL;   /* `name` goes with the body */
     esp_err_t   err     = ESP_OK;
@@ -572,6 +587,12 @@ static esp_err_t settings_post_(httpd_req_t *req)
     cJSON_Delete(json);
     if (err != ESP_OK) {
         return send_error(req, "400 Bad Request", "that name cannot be used");
+    }
+    if (set_antenna) {
+        if (settings_set_antenna(antenna) != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "could not store the antenna switch");
+        }
+        antenna_apply();
     }
     if (renamed) {
         /* The hostname comes from it, read once at boot. Back on Wi-Fi: this page is open. */

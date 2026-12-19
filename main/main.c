@@ -11,6 +11,7 @@
 #include "nvs_flash.h"
 
 #include "al_db.h"
+#include "antenna.h"
 #include "auth.h"
 #include "button_db.h"
 #include "buttons.h"
@@ -76,6 +77,7 @@ void app_main(void)
         ESP_LOGW(TAG, "heap_watch: %s", esp_err_to_name(err));
     }
     ESP_ERROR_CHECK(settings_init());
+    antenna_apply();   /* before either radio */
     ESP_ERROR_CHECK(device_db_init());
     ESP_ERROR_CHECK(group_db_init());
     ESP_ERROR_CHECK(al_db_init());

@@ -22,6 +22,7 @@
 #include "nvs.h"
 
 #include "al_db.h"
+#include "antenna.h"
 #include "auth.h"
 #include "auth_http.h"
 #include "button_db.h"
@@ -3235,6 +3236,7 @@ static esp_err_t settings_get(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "transition_max_ms", ZBC_TRANSITION_DS_MAX * 100);
     cJSON_AddBoolToObject(root, "wifi_sleep", settings_wifi_sleep());
     cJSON_AddBoolToObject(root, "warm_off", settings_warm_off());
+    cJSON_AddStringToObject(root, "antenna", antenna_name());
 #if CONFIG_ZBC_WLED
     /* Absent from a build without the interface: the page shows its card only
      * when this is here. */
@@ -3404,11 +3406,12 @@ static esp_err_t settings_post(httpd_req_t *req)
     cJSON *zch  = cJSON_GetObjectItem(json, "zigbee_channel");
     cJSON *wlj  = cJSON_GetObjectItem(json, "wled");
     cJSON *tzj  = cJSON_GetObjectItem(json, "time_zone");
-    if (!ms && !name && !loc && !wsl && !warm && !thj && !zch && !wlj && !tzj) {
+    cJSON *antj = cJSON_GetObjectItem(json, "antenna");
+    if (!ms && !name && !loc && !wsl && !warm && !thj && !zch && !wlj && !tzj && !antj) {
         cJSON_Delete(json);
         return send_error(req, "400 Bad Request",
-                          "transition_ms, name, location, time_zone, wifi_sleep, warm_off, thermal, zigbee_channel "
-                          "or wled is required (a room's Adaptive Lighting day is /api/groups/{id}/day)");
+                          "transition_ms, name, location, time_zone, wifi_sleep, warm_off, thermal, antenna, "
+                          "zigbee_channel or wled is required (a room's Adaptive Lighting day is /api/groups/{id}/day)");
     }
 #if CONFIG_ZBC_WLED
     /* The WLED interface: {"enabled": bool, "room": id | null, "others_off": bool},
@@ -3467,6 +3470,15 @@ static esp_err_t settings_post(httpd_req_t *req)
         if (why) {
             cJSON_Delete(json);
             return send_error(req, "400 Bad Request", why);
+        }
+    }
+    uint8_t antenna = settings_antenna();
+    if (antj) {
+        const char *status;
+        const char *why = antenna_from_json(antj, th.gpio, &antenna, &status);
+        if (why) {
+            cJSON_Delete(json);
+            return send_error(req, status, why);
         }
     }
     if (wsl && !cJSON_IsBool(wsl)) {
@@ -3566,6 +3578,13 @@ static esp_err_t settings_post(httpd_req_t *req)
             return send_error(req, "500 Internal Server Error", "could not store the overheat settings");
         }
         thermal_reload();
+    }
+    if (antj) {
+        if (settings_set_antenna(antenna) != ESP_OK) {
+            cJSON_Delete(json);
+            return send_error(req, "500 Internal Server Error", "could not store the antenna switch");
+        }
+        antenna_apply();
     }
 
     /* Renaming restarts the box, so only do it when something actually changed -

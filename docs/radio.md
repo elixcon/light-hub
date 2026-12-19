@@ -162,6 +162,23 @@ All of these are counts, not rates. Sample twice and divide by the uptime in bet
 climbs after moving a lamp, changing the channel or changing a radio setting is the measurement
 worth having, and it does not need the serial port, which resets the board.
 
+## Antenna switch
+
+Seeed's XIAO ESP32-C6 has a switch between the chip and its two antennas, and the switch has no power
+until the firmware pulls GPIO 3 low. Without that the radio works through what leaks across it. On one
+board the setup hotspot came in at -37 dBm at a desk, and at -23 dBm with the switch powered. Wi-Fi
+and Zigbee use the same antenna, so both gain.
+
+For this board, set *Settings → Wi-Fi → Antenna switch*, or on a Light Node *Antenna switch* on its
+*Settings* page, to the antenna on the board or to one plugged into its U.FL socket. The setup hotspot's
+page has it too, for a board that cannot join Wi-Fi without it. From a script it is `antenna` in
+`/api/settings`: `none`, `xiao` or `xiao_external`. It takes effect at once, is kept over restarts and
+updates, and the updater uses it as well.
+
+GPIO 3 and 14 then belong to the switch and cannot be a light, a button or the overheat sensor; the
+setting is refused while one of them is. Neither pin is on the XIAO's headers. Leave it at *None* on any
+other board: a Shelly has its overheat sensor on GPIO 3. It cannot be told from the chip which board it is.
+
 ## Wi-Fi joining
 
 If a wrong Wi-Fi password is saved from *Settings*, the coordinator reopens its setup hotspot after

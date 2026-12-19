@@ -49,6 +49,8 @@ idf.py -C node build
 idf.py -C node -p /dev/cu.usbmodem* flash
 ```
 
+On a Seeed XIAO ESP32-C6, set its [antenna switch](radio.md#antenna-switch) on the node's *Settings* page first.
+
 Its release files are named `elixcon_light_node-<version>`. On a board that is already a hub, its stored
 lights and Wi-Fi network are kept and its Zigbee network is forgotten, so the first boot starts unpaired.
 The light table keeps its first 3 lights: **take a configuration backup first if the board has more.**

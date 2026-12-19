@@ -17,6 +17,7 @@
 #include "esp_timer.h"
 #include "nvs_flash.h"
 
+#include "antenna.h"
 #include "auth.h"
 #include "button_db.h"
 #include "crash_log.h"
@@ -174,6 +175,7 @@ void app_main(void)
     ota_set_own_table(own_table_start, (size_t)(own_table_end - own_table_start));
 
     ESP_ERROR_CHECK(settings_init());
+    antenna_apply();   /* before either radio */
     ESP_ERROR_CHECK(light_db_init());
     ESP_ERROR_CHECK(button_db_init());
     ESP_ERROR_CHECK(auth_init());

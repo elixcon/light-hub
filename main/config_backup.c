@@ -86,6 +86,7 @@ static const cb_entry_t CB_ENTRIES[] = {
     { "wled_on",     CB_U8,   CB_SECT_SETTINGS },
     { "wled_room",   CB_U16,  CB_SECT_SETTINGS },
     { "wled_others", CB_U8,   CB_SECT_SETTINGS },
+    { "antenna",     CB_U8,   CB_SECT_SETTINGS },
     { "wifi_ssid",   CB_STR,  CB_SECT_WIFI },
     { "wifi_pass",   CB_STR,  CB_SECT_WIFI },
     { "auth",        CB_BLOB, CB_SECT_AUTH },

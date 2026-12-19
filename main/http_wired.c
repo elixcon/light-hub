@@ -244,6 +244,41 @@ const char *button_pin_problem(int pin)
     return NULL;
 }
 
+static const char *const ANTENNA_NAMES[] = { "none", "xiao", "xiao_external" };
+_Static_assert(sizeof(ANTENNA_NAMES) / sizeof(ANTENNA_NAMES[0]) == ZBC_ANTENNA_COUNT, "a name per antenna");
+
+const char *antenna_name(void)
+{
+    return ANTENNA_NAMES[settings_antenna()];
+}
+
+const char *antenna_from_json(const cJSON *v, int thermal_gpio, uint8_t *out, const char **status)
+{
+    *status     = "400 Bad Request";
+    const int a = name_index(ANTENNA_NAMES, ZBC_ANTENNA_COUNT, v);
+    if (a < 0) {
+        return "antenna must be none, xiao or xiao_external";
+    }
+    *out = (uint8_t)a;
+    if (a == ZBC_ANTENNA_NONE) {
+        return NULL;
+    }
+    *status = "409 Conflict";
+    const int pins[] = { ZBC_ANTENNA_POWER_GPIO, ZBC_ANTENNA_SELECT_GPIO };
+    for (int i = 0; i < 2; i++) {
+        if (light_db_pin_taken(pins[i], 0)) {
+            return "a wired light uses GPIO 3 or 14, which this board's antenna switch needs";
+        }
+        if (button_db_pin_taken(pins[i], 0)) {
+            return "a button uses GPIO 3 or 14, which this board's antenna switch needs";
+        }
+        if (pins[i] == thermal_gpio) {
+            return "the overheat sensor is on GPIO 3, which this board's antenna switch needs";
+        }
+    }
+    return NULL;
+}
+
 static const char *const PULL_NAMES[]  = { "none", "up", "down" };
 static const char *const INPUT_NAMES[] = { "button", "switch" };
 
