@@ -2,6 +2,7 @@
 
 #if CONFIG_ZBC_LED_STRIP
 
+#include <stdatomic.h>
 #include <stdlib.h>
 
 #include "driver/rmt_encoder.h"
@@ -64,7 +65,19 @@ static size_t ws_encode(const void *data, size_t data_size, size_t symbols_writt
 struct led_strip_out {
     rmt_channel_handle_t chan;
     rmt_encoder_handle_t enc;
+    atomic_bool          sending;     /* set as a frame goes out, cleared by the driver's interrupt */
 };
+
+/* Kept here rather than asked of the driver: its only question is
+ * rmt_tx_wait_all_done, which with no time to wait logs an error each time the
+ * answer is "not yet" - at every step of a long strip's fade. */
+static bool sent(rmt_channel_handle_t chan, const rmt_tx_done_event_data_t *ev, void *arg)
+{
+    (void)chan;
+    (void)ev;
+    atomic_store(&((led_strip_out_t *)arg)->sending, false);
+    return false;
+}
 
 esp_err_t led_strip_out_new(int gpio, bool invert, int symbols, led_strip_out_t **out)
 {
@@ -86,6 +99,10 @@ esp_err_t led_strip_out_new(int gpio, bool invert, int symbols, led_strip_out_t 
     if (err == ESP_OK) {
         const rmt_simple_encoder_config_t ec = { .callback = ws_encode, .min_chunk_size = WS_BYTE_SYMS };
         err = rmt_new_simple_encoder(&ec, &s->enc);
+    }
+    if (err == ESP_OK) {
+        const rmt_tx_event_callbacks_t cbs = { .on_trans_done = sent };
+        err = rmt_tx_register_event_callbacks(s->chan, &cbs, s);
     }
     if (err == ESP_OK) {
         err = rmt_enable(s->chan);
@@ -119,7 +136,7 @@ void led_strip_out_del(led_strip_out_t *s)
 
 bool led_strip_out_busy(led_strip_out_t *s)
 {
-    return rmt_tx_wait_all_done(s->chan, 0) != ESP_OK;
+    return atomic_load(&s->sending);
 }
 
 esp_err_t led_strip_out_send(led_strip_out_t *s, const uint8_t *data, size_t len)
@@ -128,7 +145,12 @@ esp_err_t led_strip_out_send(led_strip_out_t *s, const uint8_t *data, size_t len
         return ESP_ERR_INVALID_STATE;
     }
     const rmt_transmit_config_t tc = { .loop_count = 0, .flags = { .queue_nonblocking = 1 } };
-    return rmt_transmit(s->chan, s->enc, data, len, &tc);
+    atomic_store(&s->sending, true);  /* before: a short frame can be out before rmt_transmit returns */
+    const esp_err_t err = rmt_transmit(s->chan, s->enc, data, len, &tc);
+    if (err != ESP_OK) {
+        atomic_store(&s->sending, false);
+    }
+    return err;
 }
 
 #endif
