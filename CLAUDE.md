@@ -277,10 +277,11 @@ endpoint digest covers the range, so a change on the node reaches the hub at its
 
 While a light shows a gradient, colour sent by policy (curves, Adaptive Lighting, Warm while off) is
 refused quietly (`gradient_holds`, `LIGHTING_ERR_GRADIENT`); a colour set by hand ends it. During an
-effect policy colour goes through and becomes the effect's colour. None of this has run on
-hardware: `test_gradient`, `test_huegrad`, `test_strip`, `test_ledmix`, `test_effects` and
-`test_nodezcl` stand in for the lamp, the strip and the node. The Philips format is from Bifrost
-and zigbee2mqtt.
+effect policy colour goes through and becomes the effect's colour. Strips, gradients and effects
+have run on a Light Node with a ring of 16 SK6812 RGBW LEDs, from its own API. A hub
+sending them to a node or a Hue lamp has not, nor a strip wired to a hub: `test_gradient`,
+`test_huegrad` and `test_nodezcl` stand in for those. The Philips format is from Bifrost and
+zigbee2mqtt.
 
 ### Wired-light PWM
 

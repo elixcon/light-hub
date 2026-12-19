@@ -143,9 +143,10 @@ From a node on a test board, under a hub on the same desk:
 
 Open:
 
-- **LED strips, gradients and effects have not run on a node.** The frames between hub and node are checked against
-  each other in the host tests (`test/test_nodezcl.c`). Whether the Zigbee stack hands a node the frames of Philips'
-  cluster, and acknowledges them, is first seen on a board.
+- **Gradients and effects have not been sent to a node by a hub.** On a node with a ring of 16 SK6812 RGBW LEDs they run
+  from its own API. The frames between hub and node are checked against each other in the host tests
+  (`test/test_nodezcl.c`). Whether the Zigbee stack hands a node the frames of Philips' cluster, and acknowledges them,
+  is first seen with a node that is paired.
 
 - **Slow and lost commands come and go, and the cause is not known.** Through a TS011F plug, 32 % of 40 on/off commands
   had their acknowledgement delayed by about 1.6 s in one run, which holds that endpoint's next command back. In about a
