@@ -48,6 +48,40 @@ esp_err_t lighting_set_color_hs(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, ui
 esp_err_t lighting_set_color_xy(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t x, uint16_t y,
                                 uint16_t transition_ds);
 
+/* A gradient for a light that may show one (ZBC_FEAT_GRADIENT): one to
+ * ZBC_GRADIENT_MAX colours along its length - a Hue gradient lamp, a Light
+ * Node's LED strip or a wired one. One colour is lighting_set_color_xy.
+ *
+ * It is the light's colour from then on: colour that policy would send by itself
+ * - a warmth curve's, Adaptive Lighting's, Warm while off's - is held back from
+ * a light showing a gradient, and its brightness moves as ever. One of the three
+ * calls above, a colour chosen by hand, ends it. ESP_ERR_NOT_SUPPORTED for a
+ * light that takes none. */
+esp_err_t lighting_set_gradient(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zbc_gradient_t *g,
+                                uint16_t transition_ds);
+/* The gradient a light shows or has been sent, two colours or more, and how
+ * far that has got (zb_coordinator.h; a wired strip's is always shown). False
+ * when it has none. */
+bool      lighting_get_gradient(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zbc_gradient_t *out,
+                                zb_gradient_state_t *state);
+/* An effect (gradient.h) on a light that may run one - a wired LED strip, a
+ * Light Node's, or a lamp with Philips' cluster (ZBC_FEAT_EFFECTS) - at
+ * `speed`, or ZBC_EFFECT_NONE to end it. The light's colour and brightness go
+ * on as they were and become the effect's, colour sent by policy included: a
+ * candle warms through the evening with Adaptive Lighting. A Matter lamp runs
+ * none. ESP_ERR_NOT_SUPPORTED for a light that does not offer the effect. */
+esp_err_t lighting_set_effect(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, int effect, uint8_t speed);
+/* The effects a light offers, by ZBC_EFFECT_BIT; 0 for one that runs none. */
+uint32_t  lighting_effects_offered(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep);
+/* The effect a light runs or has been sent, its speed, and how far that has got
+ * (zb_effect_get; a wired strip's is always shown). False when it runs none and
+ * none is asked for. Any pointer may be NULL. */
+bool      lighting_get_effect(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t *effect, uint8_t *speed,
+                              zb_gradient_state_t *state);
+/* What colour sent by policy answers for a light showing a gradient. Quiet, like
+ * LIGHTING_ERR_STREAMING below: nothing warns and nothing is recorded as sent. */
+#define LIGHTING_ERR_GRADIENT ((esp_err_t)0x5A0003)
+
 /* input_pct is what the user asked for, 1-100; what the lamp is told depends on
  * its curve. Returns ESP_ERR_NOT_FOUND for an unknown endpoint and
  * ESP_ERR_NOT_SUPPORTED for one that cannot dim. */
@@ -159,6 +193,10 @@ esp_err_t lighting_target_switch_on_to(const lighting_target_t *t, int input_pct
                                        uint16_t transition_ds);
 esp_err_t lighting_target_nudge(const lighting_target_t *t, int delta_pct, uint16_t transition_ds,
                                 bool coarse, int *landed_pct);
+/* An effect on a light, or on each light of a room that offers it, the others
+ * left as they are; ZBC_EFFECT_NONE ends it on each that runs effects at all.
+ * ESP_ERR_NOT_SUPPORTED when no light took it. */
+esp_err_t lighting_target_effect(const lighting_target_t *t, int effect, uint8_t speed);
 esp_err_t lighting_target_ramp_to(const lighting_target_t *t, int input_pct, uint16_t transition_ds);
 esp_err_t lighting_target_stop_ramp(const lighting_target_t *t, int ended_pct);
 

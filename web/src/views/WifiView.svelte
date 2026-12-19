@@ -2,6 +2,7 @@
 	import * as Card from "$lib/components/ui/card";
 	import { Switch } from "$lib/components/ui/switch";
 	import { Label } from "$lib/components/ui/label";
+	import AntennaCard from "$lib/components/AntennaCard.svelte";
 	import ViewHeader from "$lib/components/ViewHeader.svelte";
 	import WifiForm from "$lib/components/WifiForm.svelte";
 	import { app } from "$lib/state.svelte.ts";
@@ -40,3 +41,5 @@
 		<div class="text-muted-foreground text-xs">Wi-Fi and Zigbee share one radio, and Zigbee can only listen while Wi-Fi is not. Dozing hands the radio to Zigbee between the access point's beacons, which is what lets a remote's press be heard — a press is one frame, and a remote does not say it again. Turning this off makes the page answer a few tens of milliseconds sooner and remotes miss presses. Devices show what arrived and what did not under Link.</div>
 	</Card.Content>
 </Card.Root>
+
+<AntennaCard />

@@ -4,9 +4,11 @@
 	 * case ("otherwise"), or more of the same case ("and"), which has no
 	 * condition of its own. */
 	import X from "@lucide/svelte/icons/x";
-	import { WHENS, ACTIONS, DELAYS, MAX_DELAY_S, takesValue, isDimAction, canWait, delayLabel, lightChoices, lightKey, isLightRule } from "$lib/buttons.ts";
+	import { WHENS, ACTIONS, DELAYS, MAX_DELAY_S, takesValue, isDimAction, canWait, delayLabel, lightChoices, lightKey, isLightRule,
+		ruleEffects } from "$lib/buttons.ts";
+	import { effectLabel, ruleSpeed, EFFECT_SPEED_DEFAULT } from "$lib/effects.ts";
 	import { data } from "$lib/state.svelte.ts";
-	import type { Rule, Action, When } from "$lib/types.ts";
+	import type { Rule, Action, When, EffectName } from "$lib/types.ts";
 	import { WHEEL_STEP } from "$lib/remotes.ts";
 	/* `sensor` for a motion sensor's rules, which are never held and so never dim;
 	 * `wheel` for the turning of a wheel that counts its notches. */
@@ -16,7 +18,10 @@
 	const light = $derived(isLightRule(rule) ? lights.find((l) => l.k === lightKey(rule.ieee!, rule.ep!)) : undefined);
 	/* A light has no Adaptive Lighting - that is a room's mode - and one that
 	 * only switches has no brightness to set or dim. */
-	const actions = $derived(ACTIONS.filter(([v]) => (!sensor || !isDimAction(v)) && (!isLightRule(rule) ||
+	/* An effect, where the light - or a light of the room - runs one. */
+	const effects = $derived(ruleEffects(rule, data.groups, data.devices));
+	const actions = $derived(ACTIONS.filter(([v]) => (!sensor || !isDimAction(v)) &&
+		(v !== "effect" || effects.length > 0 || rule.do === "effect") && (!isLightRule(rule) ||
 		(v !== "adaptive" && (!light || light.dims || (v !== "set" && !isDimAction(v)))))));
 	const joined = $derived(!first && !!rule.and);
 	const needsArg = $derived(showWhen && !joined && (rule.when === "below" || rule.when === "above"));
@@ -29,6 +34,10 @@
 		if (isDimAction(v) && !wasDim) rule.value = wheel ? WHEEL_STEP : 6;
 		if (v === "set" && (wasDim || !(rule.value >= 1))) rule.value = 60;
 		if (!canWait(v)) rule.delay = 0;
+		if (v === "effect") {
+			rule.effect ??= effects[0] ?? "none";
+			rule.speed ??= ruleSpeed(EFFECT_SPEED_DEFAULT);
+		}
 	}
 	/* The offered delays, and a number of minutes for any other. A stored delay
 	 * that is not one of them opens as that number. */
@@ -47,7 +56,8 @@
 			if (!l) return;
 			rule.group = 0; rule.ieee = l.ieee; rule.ep = l.ep;
 			/* What the light cannot do is not left selected. */
-			if (rule.do === "adaptive" || (!l.dims && (rule.do === "set" || isDimAction(rule.do)))) rule.do = "toggle";
+			if (rule.do === "adaptive" || (!l.dims && (rule.do === "set" || isDimAction(rule.do))) ||
+				(rule.do === "effect" && !l.effects.length)) rule.do = "toggle";
 		} else {
 			rule.group = v.startsWith("g:") ? Number(v.slice(2)) : 0; rule.ieee = null; rule.ep = null;
 		}
@@ -87,6 +97,18 @@
 	<select class="sel" aria-label="Action" value={rule.do} onchange={(e) => setDo(e.currentTarget.value as Action)}>
 		{#each actions as [v, l] (v)}<option value={v}>{l}</option>{/each}
 	</select>
+	{#if rule.do === "effect"}
+		<select class="sel" aria-label="Which effect" value={rule.effect ?? "none"} onchange={(e) => (rule.effect = e.currentTarget.value as EffectName | "none")}>
+			{#if rule.effect && rule.effect !== "none" && !effects.includes(rule.effect)}<option value={rule.effect}>{effectLabel(rule.effect)} (not offered)</option>{/if}
+			{#each effects as fx (fx)}<option value={fx}>{effectLabel(fx, effects)}</option>{/each}
+			<option value="none">None — end it</option>
+		</select>
+		{#if rule.effect && rule.effect !== "none"}
+			<input class="speed accent-curve" type="range" min="0" max="255" step="17" value={rule.speed ?? EFFECT_SPEED_DEFAULT}
+				aria-label="Speed of the effect, slow to fast" title="Speed: slow to fast"
+				oninput={(e) => (rule.speed = ruleSpeed(Number(e.currentTarget.value)))} />
+		{/if}
+	{/if}
 	{#if takesValue(rule.do)}
 		<input class="num" type="number" min="1" max="100" value={rule.value} aria-label="Amount" oninput={(e) => (rule.value = clamp(e.currentTarget.value))} />
 		<span class="text-muted-foreground text-xs">{rule.do === "set" ? "%" : wheel ? "% per notch" : "% steps"}</span>
@@ -110,4 +132,5 @@
 	/* Both are app.css's `.sel`, a little lower. */
 	.sel, .num { height: 2.25rem; }
 	.num { width: 4.5rem; }
+	.speed { width: 7rem; }
 </style>

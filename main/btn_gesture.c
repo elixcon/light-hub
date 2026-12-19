@@ -5,6 +5,7 @@
 #include "sdkconfig.h"
 #include "soc/soc_caps.h"
 
+#include "antenna.h"
 #include "button_db.h"
 
 /* ------------------------------------------------------------ the gesture machine */
@@ -146,6 +147,9 @@ const char *buttons_pin_problem(int gpio)
         return "GPIO 24-30 are wired to the flash chip";
     }
 #endif
+    if (antenna_pin(gpio)) {
+        return "GPIO 3 and 14 drive this board's antenna switch";
+    }
     return NULL;
 }
 

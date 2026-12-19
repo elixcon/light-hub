@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanRules, eventText, rowsUsed, blankRule, lightChoices, delayLabel } from "../src/lib/buttons.ts";
+import { cleanRules, eventText, rowsUsed, blankRule, lightChoices, delayLabel, ruleEffects } from "../src/lib/buttons.ts";
 import { sensorCards, sensorState } from "../src/lib/sensors.ts";
 import type { ButtonDef, Device, Group, Rule } from "../src/lib/types.ts";
 
@@ -137,4 +137,32 @@ test("a sensor's state counts down between polls", () => {
   assert.equal(sensorState(b, 20000), "Motion · no-motion rules in 1:00");
   assert.equal(sensorState({ occupied: false, clear_in_ms: null } as unknown as ButtonDef), "No motion");
   assert.equal(sensorState({ occupied: null, clear_in_ms: 5000 } as unknown as ButtonDef), "Not heard since the coordinator started · no-motion rules in 0:05");
+});
+
+test("an effect rule reads as its effect, and keeps a speed the hub can store", () => {
+  assert.equal(eventText([room(1, { do: "effect", effect: "aurora", speed: 128 })], groups, devices), "Kitchen with Aurora");
+  assert.equal(eventText([room(1, { do: "effect", effect: "none" })], groups, devices), "End the effect on Kitchen");
+  assert.equal(eventText([room(1, { do: "effect", effect: "candle", delay: 60 })], groups, devices),
+    "Kitchen with Candle after 1 min");
+  const [r] = cleanRules([room(1, { do: "effect", effect: "sparkle", speed: 130, value: 60 })]);
+  assert.equal(r.effect, "sparkle");
+  assert.equal(r.speed, 119, "sixteen steps of 17, rounded down as button_db.h packs it");
+  assert.equal(r.value, 0, "an effect has no percentage");
+  const [plain] = cleanRules([room(1, { do: "set", value: 60 })]);
+  assert.equal("effect" in plain, false, "and other rules carry no effect");
+});
+
+test("a rule offers the effects its light runs, or any light of its room", () => {
+  const lit = [
+    { ieee: "0x0000000000000A01", name: "Ring",
+      endpoints: [{ ep: 1, features: ["onoff", "brightness", "effects"], effects: ["rainbow", "aurora"], curves: { level: false, chroma: false } }] },
+    { ieee: "0x0000000000000A02", name: "Hue bulb",
+      endpoints: [{ ep: 11, features: ["onoff", "brightness", "effects"], effects: ["rainbow", "candle", "opal"], curves: { level: false, chroma: false } }] },
+    ...devices,
+  ] as unknown as Device[];
+  const rooms = [{ id: 1, name: "Kitchen", members: [{ ieee: "0x0000000000000A01", ep: 1 }, { ieee: "0x0000000000000A02", ep: 11 }] },
+    { id: 2, name: "Hall", members: [{ ieee: "0x0011223344556677", ep: 11 }] }] as unknown as Group[];
+  assert.deepEqual(ruleEffects(room(1), rooms, lit), ["rainbow", "aurora", "candle", "opal"]);
+  assert.deepEqual(ruleEffects(room(2), rooms, lit), []);
+  assert.deepEqual(ruleEffects({ ...blankRule(), ieee: "0x0000000000000A01", ep: 1 }, rooms, lit), ["rainbow", "aurora"]);
 });

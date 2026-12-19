@@ -28,6 +28,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include "antenna.h"
 #include "auth.h"
 #include "convert.h"
 #include "ota.h"
@@ -326,6 +327,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     settings_init();
+    antenna_apply();   /* before Wi-Fi */
     auth_init();
     ESP_ERROR_CHECK(wifi_manager_start());
     /* Not optional, although nothing here uses 802.15.4. Without it Wi-Fi hears

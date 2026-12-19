@@ -3,7 +3,12 @@
 
 import type { MixCurvesJson } from "./mix.ts";
 
-export type Feature = "onoff" | "brightness" | "color_temp" | "color" | "switch" | "scroll" | "hue_buttons" | "motion" | "node";
+export type Feature = "onoff" | "brightness" | "color_temp" | "color" | "switch" | "scroll" | "hue_buttons" | "motion" | "node" | "gradient"
+  | "effects";
+
+/* gradient.h's effects, by their API names. */
+export type EffectName = "rainbow" | "aurora" | "candle" | "fireplace" | "sparkle" | "opal" | "glisten" | "underwater"
+  | "cosmos" | "sunbeam" | "enchant";
 
 export interface Endpoint {
   ep: number;
@@ -21,6 +26,17 @@ export interface Endpoint {
   sat: number | null;
   color_mode: "color_temp" | "color" | null;
   curves: { level: boolean; chroma: boolean };
+  /* A strip that may show a gradient (feature "gradient"): its colours from its
+   * start to its end, two or more, and whether the lamp has said it shows them -
+   * "not_taken" is one that was sent it and reports none. Null while it shows
+   * one colour. */
+  gradient?: { colors: { hue: number; sat: number }[]; state: "pending" | "shown" | "not_taken" } | null;
+  /* A light that may run effects (feature "effects"): the ones it offers, and
+   * the one it runs or has been sent, its speed 0-255 and - on the hub -
+   * whether the lamp has said it runs it. A pending "none" is one being ended.
+   * Null while it runs none. */
+  effects?: EffectName[];
+  effect?: { name: EffectName | "none"; speed: number; state?: "pending" | "shown" | "not_taken" } | null;
   input_pct: number | null;
   /* A motion sensor: whether it has been heard saying "unoccupied" itself,
    * which decides what its no-motion time is counted from. */
@@ -105,6 +121,21 @@ export interface Device {
   /* Mix "custom": one curve per channel over the light's colour temperatures
    * (lib/mix.ts); null for a channel with none. Kept whatever the mix. */
   mix_curves?: MixCurvesJson;
+  /* An LED strip (kind "strip"): how many pixels, the order each takes its
+   * colours in, whether it has a white LED, and whether a gradient's first
+   * colour is at its far end. */
+  pixels?: number;
+  order?: StripOrder;
+  rgbw?: boolean;
+  reversed?: boolean;
+  /* How a strip's colours lie along it: end to end, round a ring, or round a
+   * ring both ways from the first LED; where on a ring the first colour is; its
+   * white LED's colour temperature (RGBW); and the calibration of its red,
+   * green and blue against that white, per cent. */
+  layout?: StripLayout;
+  first_led?: number;
+  white_kelvin?: number;
+  calibration?: { red: number; green: number; blue: number };
   /* A wired light held off by the overheat protection: switching on is refused. */
   held?: boolean;
   /* A Matter lamp: the device it is on (a hex string - it does not fit a JS
@@ -174,7 +205,9 @@ export interface ZbOtaStatus {
 }
 
 export type PowerOn = "off" | "on" | "last";
-export type LightKind = "onoff" | "dim" | "cwww" | "cwnwww";
+export type LightKind = "onoff" | "dim" | "cwww" | "cwnwww" | "strip";
+export type StripOrder = "grb" | "rgb" | "brg" | "rbg" | "gbr" | "bgr";
+export type StripLayout = "line" | "loop" | "mirrored";
 export type LightMix = "constant" | "full" | "custom";
 
 export interface GroupMember {
@@ -218,7 +251,7 @@ export type Gesture = "short" | "long" | "double" | "triple";
 /* A motion sensor's two events, where a button has gestures. */
 export type SensorEvent = "motion" | "clear";
 export type When = "always" | "off" | "on" | "below" | "above" | "sun_down";
-export type Action = "none" | "on" | "off" | "toggle" | "set" | "dim_up" | "dim_down" | "dim_cycle" | "adaptive";
+export type Action = "none" | "on" | "off" | "toggle" | "set" | "dim_up" | "dim_down" | "dim_cycle" | "adaptive" | "effect";
 export type Pull = "none" | "up" | "down";
 /* A push button springs back; a switch stays put, and every flip is one short press. */
 export type InputKind = "button" | "switch";
@@ -237,6 +270,10 @@ export interface Rule {
   value: number;
   /* Seconds after the event; 0 or absent runs it at once. */
   delay?: number;
+  /* do "effect": which, "none" to end one, and its speed 0-255, kept in
+   * sixteen steps of 17. */
+  effect?: EffectName | "none";
+  speed?: number;
 }
 
 export type ButtonSource = "gpio" | "zigbee" | "sensor";
@@ -602,6 +639,9 @@ export interface RoomDay {
   now: { pct: number; offset_k: number } | null;
 }
 
+/* The board's antenna switch (main/antenna.h). */
+export type Antenna = "none" | "xiao" | "xiao_external";
+
 export interface Settings {
   /* The build has /api/backup and /api/restore (CONFIG_ZBC_CONFIG_BACKUP);
    * absent from firmware older than them. */
@@ -613,6 +653,8 @@ export interface Settings {
   /* A light is left at its warmest white while it is switched off, so it does
    * not come back on cold. */
   warm_off?: boolean;
+  /* Absent from firmware older than it. */
+  antenna?: Antenna;
   /* The channel the Zigbee network is on; posting another moves it there. */
   zigbee_channel?: number;
   name: string;

@@ -1,0 +1,25 @@
+# What runs each time a strip's channel memory is half empty stays in RAM: the
+# refill has 30 us when two strips share the memory, and a late one garbles the
+# frame. ESP-IDF's option for this (CONFIG_RMT_TX_ISR_HANDLER_IN_IRAM, off in
+# sdkconfig.defaults) would add the start and the end of a frame and the driver's
+# loop mode, 1.2 KB that can wait for flash, and does not know ws_encode.
+# rmt_encode_simple is placed by CONFIG_RMT_ENCODER_FUNC_IN_IRAM, left on.
+#
+# Measured on a Light Node (80 MHz), strips of 16 and 150 LEDs running an effect
+# while its page was loaded and settings were written without a break. Refills of
+# the first strip that came too late: 21 of 33,280 with all of the driver in
+# flash, 0 of 190,740 as here, 11 of 187,860 (two frames) with all of it in RAM
+# and ws_encode in flash. One strip has four times the memory, and was never late.
+[mapping:strip_rmt_driver]
+archive: libesp_driver_rmt.a
+entries:
+    if ZBC_LED_STRIP = y:
+        rmt_tx: rmt_tx_default_isr (noflash)
+        rmt_tx: rmt_isr_handle_tx_threshold (noflash)
+        rmt_tx: rmt_encode_check_result (noflash)
+
+[mapping:strip_rmt_encode]
+archive: libmain.a
+entries:
+    if ZBC_LED_STRIP = y:
+        led_strip_out: ws_encode (noflash)

@@ -4,6 +4,7 @@
 	import { Input } from "$lib/components/ui/input";
 	import { Label } from "$lib/components/ui/label";
 	import Upload from "@lucide/svelte/icons/upload";
+	import AntennaCard from "$lib/components/AntennaCard.svelte";
 	import OtaProgress from "$lib/components/OtaProgress.svelte";
 	import WifiForm from "$lib/components/WifiForm.svelte";
 	import { app, refresh } from "$lib/state.svelte.ts";
@@ -101,6 +102,8 @@
 		<div><Button variant="outline" onclick={close}>Close Wi-Fi now</Button></div>
 	</Card.Content>
 </Card.Root>
+
+<AntennaCard />
 
 <Card.Root class="mt-4">
 	<Card.Header><Card.Title>Firmware</Card.Title><Card.Description>Version {s?.version ?? "unknown"}, updater {s?.ota?.updater ?? "unknown"}. Upload the node's own elixcon_light_node.bin. It restarts into its updater to install it, and comes back on Wi-Fi.</Card.Description></Card.Header>

@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -21,10 +22,12 @@
 #include "nvs.h"
 
 #include "al_db.h"
+#include "antenna.h"
 #include "auth.h"
 #include "auth_http.h"
 #include "button_db.h"
 #include "buttons.h"
+#include "colorspace.h"
 #include "config_backup.h"
 #include "crash_log.h"
 #include "curve_db.h"
@@ -594,6 +597,12 @@ static cJSON *endpoint_to_json(const zbc_device_t *dev, const zbc_endpoint_t *sr
     if (src->features & ZBC_FEAT_ANY_COLOR) {
         cJSON_AddItemToArray(feat, cJSON_CreateString("color"));
     }
+    if (src->features & ZBC_FEAT_GRADIENT) {
+        cJSON_AddItemToArray(feat, cJSON_CreateString("gradient"));
+    }
+    if (src->features & ZBC_FEAT_EFFECTS) {
+        cJSON_AddItemToArray(feat, cJSON_CreateString("effects"));
+    }
     /* A remote, not a lamp. It shares the endpoint list because it is a
      * paired device like any other, and a client has to be able to tell
      * the two apart - the older Aqara switch carries "onoff" as well,
@@ -666,6 +675,33 @@ static cJSON *endpoint_to_json(const zbc_device_t *dev, const zbc_endpoint_t *sr
     } else {
         cJSON_AddStringToObject(ep, "color_mode",
                                 src->color_mode == 2 ? "color_temp" : "color");
+    }
+
+    /* The gradient a strip shows or has been sent: its colours from its start to
+     * its end, and whether the lamp has said it shows them. Only where there
+     * could be one. */
+    if (src->features & ZBC_FEAT_GRADIENT) {
+        zbc_gradient_t      g;
+        zb_gradient_state_t gs = ZB_GRADIENT_NONE;
+        if (lighting_get_gradient(dev->ieee, src->ep, &g, &gs)) {
+            gradient_to_json(ep, &g, gs == ZB_GRADIENT_SHOWN ? "shown"
+                                     : gs == ZB_GRADIENT_NOT_TAKEN ? "not_taken" : "pending");
+        } else {
+            cJSON_AddNullToObject(ep, "gradient");
+        }
+    }
+
+    /* The effects it offers, and the one it runs or has been sent, with
+     * whether it has said it runs it. A pending "none" is one being ended. */
+    if (src->features & ZBC_FEAT_EFFECTS) {
+        uint8_t             fx = ZBC_EFFECT_NONE, speed = 0;
+        zb_gradient_state_t fs = ZB_GRADIENT_NONE;
+        const bool          have = lighting_get_effect(dev->ieee, src->ep, &fx, &speed, &fs);
+        effects_to_json(ep, lighting_effects_offered(dev->ieee, src->ep), have ? fx : ZBC_EFFECT_NONE, speed,
+                        !have                            ? NULL
+                        : fs == ZB_GRADIENT_SHOWN        ? "shown"
+                        : fs == ZB_GRADIENT_NOT_TAKEN    ? "not_taken"
+                                                         : "pending");
     }
 
     /* Which response curves this endpoint has, and the brightness that
@@ -1035,6 +1071,50 @@ static esp_err_t device_color_post(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE
     cJSON_Delete(json);
 
     return send_command_result(req, ieee, lighting_set_color_hs(ieee, ep, zcl_hue, zcl_sat, dsec));
+}
+
+/* POST /api/devices/{ieee}/ep/{ep}/gradient
+ *   {"colors": [{"hue": 0-359, "sat": 0-100} | {"kelvin": 1000-10000}, ...]}
+ *
+ * One to five colours along a strip, the first at its start. One is a plain
+ * colour, which every colour lamp takes; more need a light that shows gradients. */
+static esp_err_t device_gradient_post(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
+{
+    cJSON *json = read_json_body(req);
+    if (!json) {
+        return ESP_FAIL;
+    }
+    zbc_gradient_t g;
+    const char    *bad  = gradient_from_json(json, &g);
+    const uint16_t dsec = transition_ds_from_json(json);
+    cJSON_Delete(json);
+    if (bad) {
+        return send_error(req, "400 Bad Request", bad);
+    }
+    return send_command_result(req, ieee, lighting_set_gradient(ieee, ep, &g, dsec));
+}
+
+/* POST /api/devices/{ieee}/ep/{ep}/effect  {"effect": "aurora", "speed": 0-255}
+ * | {"effect": "none"}: an effect the light offers (its "effects"), over its
+ * colours. 409 for one it does not. */
+static esp_err_t device_effect_post(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
+{
+    cJSON *json = read_json_body(req);
+    if (!json) {
+        return ESP_FAIL;
+    }
+    int         effect = ZBC_EFFECT_NONE;
+    uint8_t     speed  = 0;
+    const char *bad    = effect_from_json(json, &effect, &speed);
+    cJSON_Delete(json);
+    if (bad) {
+        return send_error(req, "400 Bad Request", bad);
+    }
+    const esp_err_t err = lighting_set_effect(ieee, ep, effect, speed);
+    if (err == ESP_ERR_NOT_SUPPORTED) {
+        return send_error(req, "409 Conflict", "this light does not run that effect");
+    }
+    return send_command_result(req, ieee, err);
 }
 
 /* POST /api/devices/{ieee}/ep/{ep}/matter  {"expose": true|false}
@@ -1435,6 +1515,12 @@ static esp_err_t device_dispatch(httpd_req_t *req)
         if (strcmp(tail, "color") == 0) {
             return device_color_post(req, ieee, (uint8_t)ep);
         }
+        if (strcmp(tail, "gradient") == 0) {
+            return device_gradient_post(req, ieee, (uint8_t)ep);
+        }
+        if (strcmp(tail, "effect") == 0) {
+            return device_effect_post(req, ieee, (uint8_t)ep);
+        }
         if (strcmp(tail, "curves") == 0) {
             return device_curves_post(req, ieee, (uint8_t)ep);
         }
@@ -1605,7 +1691,9 @@ static const char *const COND_NAMES[]   = { "always", "off", "on", "below", "abo
 _Static_assert(sizeof(COND_NAMES) / sizeof(COND_NAMES[0]) == ZBC_COND_COUNT,
                "one JSON name per condition, in button_db.h order");
 static const char *const ACTION_NAMES[] = { "none", "on", "off", "toggle", "set",
-                                            "dim_up", "dim_down", "dim_cycle", "adaptive" };
+                                            "dim_up", "dim_down", "dim_cycle", "adaptive", "effect" };
+_Static_assert(sizeof(ACTION_NAMES) / sizeof(ACTION_NAMES[0]) == ZBC_ACT_COUNT,
+               "one JSON name per action, in button_db.h order");
 static const char *const EVENT_NAMES[]  = { "short", "long", "double", "triple" };
 _Static_assert(sizeof(EVENT_NAMES) / sizeof(EVENT_NAMES[0]) == ZBC_EV_COUNT,
                "one JSON name per gesture, in button_db.h order");
@@ -1724,7 +1812,15 @@ static cJSON *button_to_json(const zbc_button_t *b)
             cJSON_AddStringToObject(ro, "when", COND_NAMES[rule->cond]);
             cJSON_AddNumberToObject(ro, "arg", rule->cond_arg);
             cJSON_AddStringToObject(ro, "do", ACTION_NAMES[rule->action]);
-            cJSON_AddNumberToObject(ro, "value", rule->action_arg);
+            if (rule->action == ZBC_ACT_EFFECT) {
+                /* Its argument is no percentage: the effect and its speed. */
+                const char *fx = zbc_effect_name(zbc_act_effect_of(rule->action_arg));
+                cJSON_AddNumberToObject(ro, "value", 0);
+                cJSON_AddStringToObject(ro, "effect", fx ? fx : "none");
+                cJSON_AddNumberToObject(ro, "speed", zbc_act_effect_speed(rule->action_arg));
+            } else {
+                cJSON_AddNumberToObject(ro, "value", rule->action_arg);
+            }
             cJSON_AddNumberToObject(ro, "delay", rule->delay_s);
             cJSON_AddItemToArray(rules, ro);
         }
@@ -1854,7 +1950,7 @@ static const char *rule_from_json(const cJSON *item, zbc_btn_rule_t *r, bool fir
         return "when must be always, on, off, below, above or sun_down";
     }
     if (act < 0) {
-        return "do must be one of none, on, off, toggle, set, dim_up, dim_down, dim_cycle, adaptive";
+        return "do must be one of none, on, off, toggle, set, dim_up, dim_down, dim_cycle, adaptive, effect";
     }
     r->cond   = (uint8_t)cond;
     r->action = (uint8_t)act;
@@ -1875,6 +1971,17 @@ static const char *rule_from_json(const cJSON *item, zbc_btn_rule_t *r, bool fir
     }
     r->cond_arg   = (uint8_t)argv;
     r->action_arg = (uint8_t)valv;
+    int fx = ZBC_EFFECT_NONE;
+    if (act == ZBC_ACT_EFFECT) {
+        /* {"do": "effect", "effect": "aurora", "speed": 0-255}, the speed kept
+         * in sixteen steps. */
+        uint8_t     speed = 0;
+        const char *why   = effect_from_json(item, &fx, &speed);
+        if (why) {
+            return why;
+        }
+        r->action_arg = zbc_act_effect_arg((uint8_t)fx, speed);
+    }
 
     const bool   dim   = zbc_act_is_dim((uint8_t)act);
     const cJSON *delay = cJSON_GetObjectItem(item, "delay");
@@ -1906,6 +2013,11 @@ static const char *rule_from_json(const cJSON *item, zbc_btn_rule_t *r, bool fir
         }
         if (r->action == ZBC_ACT_ADAPTIVE) {
             return "Adaptive Lighting is a mode of a room, not of one light";
+        }
+        const uint32_t offered = lighting_effects_offered(r->ieee, r->ep);
+        if (r->action == ZBC_ACT_EFFECT &&
+            (!offered || (fx != ZBC_EFFECT_NONE && !(offered & ZBC_EFFECT_BIT(fx))))) {
+            return "that light does not run that effect";
         }
     }
     return NULL;
@@ -3124,6 +3236,7 @@ static esp_err_t settings_get(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "transition_max_ms", ZBC_TRANSITION_DS_MAX * 100);
     cJSON_AddBoolToObject(root, "wifi_sleep", settings_wifi_sleep());
     cJSON_AddBoolToObject(root, "warm_off", settings_warm_off());
+    cJSON_AddStringToObject(root, "antenna", antenna_name());
 #if CONFIG_ZBC_WLED
     /* Absent from a build without the interface: the page shows its card only
      * when this is here. */
@@ -3293,11 +3406,12 @@ static esp_err_t settings_post(httpd_req_t *req)
     cJSON *zch  = cJSON_GetObjectItem(json, "zigbee_channel");
     cJSON *wlj  = cJSON_GetObjectItem(json, "wled");
     cJSON *tzj  = cJSON_GetObjectItem(json, "time_zone");
-    if (!ms && !name && !loc && !wsl && !warm && !thj && !zch && !wlj && !tzj) {
+    cJSON *antj = cJSON_GetObjectItem(json, "antenna");
+    if (!ms && !name && !loc && !wsl && !warm && !thj && !zch && !wlj && !tzj && !antj) {
         cJSON_Delete(json);
         return send_error(req, "400 Bad Request",
-                          "transition_ms, name, location, time_zone, wifi_sleep, warm_off, thermal, zigbee_channel "
-                          "or wled is required (a room's Adaptive Lighting day is /api/groups/{id}/day)");
+                          "transition_ms, name, location, time_zone, wifi_sleep, warm_off, thermal, antenna, "
+                          "zigbee_channel or wled is required (a room's Adaptive Lighting day is /api/groups/{id}/day)");
     }
 #if CONFIG_ZBC_WLED
     /* The WLED interface: {"enabled": bool, "room": id | null, "others_off": bool},
@@ -3356,6 +3470,15 @@ static esp_err_t settings_post(httpd_req_t *req)
         if (why) {
             cJSON_Delete(json);
             return send_error(req, "400 Bad Request", why);
+        }
+    }
+    uint8_t antenna = settings_antenna();
+    if (antj) {
+        const char *status;
+        const char *why = antenna_from_json(antj, th.gpio, &antenna, &status);
+        if (why) {
+            cJSON_Delete(json);
+            return send_error(req, status, why);
         }
     }
     if (wsl && !cJSON_IsBool(wsl)) {
@@ -3455,6 +3578,13 @@ static esp_err_t settings_post(httpd_req_t *req)
             return send_error(req, "500 Internal Server Error", "could not store the overheat settings");
         }
         thermal_reload();
+    }
+    if (antj) {
+        if (settings_set_antenna(antenna) != ESP_OK) {
+            cJSON_Delete(json);
+            return send_error(req, "500 Internal Server Error", "could not store the antenna switch");
+        }
+        antenna_apply();
     }
 
     /* Renaming restarts the box, so only do it when something actually changed -

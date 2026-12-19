@@ -110,6 +110,17 @@ bool      settings_location(int32_t *lat_udeg, int32_t *lon_udeg);
 /* `set` false forgets the location. */
 esp_err_t settings_set_location(bool set, int32_t lat_udeg, int32_t lon_udeg);
 
+/* The board's antenna switch (antenna.h): none, the default, or a Seeed XIAO
+ * ESP32-C6's, set to the antenna on the board or to its U.FL socket. Stored as
+ * the number, so these keep theirs. */
+enum { ZBC_ANTENNA_NONE, ZBC_ANTENNA_XIAO_ONBOARD, ZBC_ANTENNA_XIAO_EXTERNAL, ZBC_ANTENNA_COUNT };
+#define ZBC_ANTENNA_POWER_GPIO  3     /* low: the switch has power */
+#define ZBC_ANTENNA_SELECT_GPIO 14    /* low: the board's antenna, high: the socket */
+uint8_t   settings_antenna(void);
+/* ESP_ERR_INVALID_ARG for a number that is none of them. Whether its pins are
+ * free is checked by the caller, as for the overheat sensor below. */
+esp_err_t settings_set_antenna(uint8_t antenna);
+
 /* Overheat protection: an NTC thermistor on an ADC pin (thermal.c, ntc.h). While
  * it reads too hot, or reads as broken, every wired light is held off. `gpio` -1
  * is off, the default; the rest defaults to a converted Shelly Gen3/Gen4 (NTC on

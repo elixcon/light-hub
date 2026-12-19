@@ -56,17 +56,23 @@ function pairingNow() {
 /* A light on a pin: listed as a device under a made-up address, wired through /api/lights. */
 const wiredEp = () => ({ ep: 1, device_id: 0, features: ["onoff"], on: false, brightness_pct: null, kelvin: null, min_kelvin: null, max_kelvin: null, hue: null, sat: null, color_mode: null, curves: { level: false, chroma: false }, input_pct: null });
 const wired = (id, name, gpio) => refreshWired({ ieee: `0x025a42434c00${id.toString(16).padStart(4, "0")}`, short_addr: 0, name, manufacturer: "", model: "", online: false, last_seen_s_ago: 0, lqa: null,
-  source: "gpio", id, kind: "onoff", gpio, gpio_warm: null, active_low: false, power_on: "off", pwm_hz: 4882, pwm_phase: null, cold_kelvin: 6500, warm_kelvin: 2700, gpio_neutral: null, neutral_kelvin: 4000, mix: "constant", mix_curves: { cold: null, neutral: null, warm: null }, endpoints: [wiredEp()] });
+  source: "gpio", id, kind: "onoff", gpio, gpio_warm: null, active_low: false, power_on: "off", pwm_hz: 4882, pwm_phase: null, cold_kelvin: 6500, warm_kelvin: 2700, gpio_neutral: null, neutral_kelvin: 4000, mix: "constant", mix_curves: { cold: null, neutral: null, warm: null }, pixels: 30, order: "grb", rgbw: false, reversed: false,
+  layout: "line", first_led: 0, white_kelvin: 4000, calibration: { red: 100, green: 100, blue: 100 }, endpoints: [wiredEp()] });
+/* gradient.h's sets: what a strip of ours runs, and what a Hue lamp is offered. */
+const STRIP_EFFECTS = ["rainbow", "aurora", "candle", "fireplace", "sparkle"];
+const HUE_EFFECTS = ["rainbow", "candle", "fireplace", "sparkle", "opal", "glisten", "underwater", "cosmos", "sunbeam", "enchant"];
 /* What http_server.c derives from the wiring: the model line and, for tunable white, the abilities. */
 function refreshWired(d) {
-  const e = d.endpoints[0], three = d.kind === "cwnwww", cwww = d.kind === "cwww" || three, dims = cwww || d.kind === "dim";
+  const e = d.endpoints[0], three = d.kind === "cwnwww", strip = d.kind === "strip", cwww = d.kind === "cwww" || three, dims = cwww || d.kind === "dim" || strip;
   d.online = d.gpio != null && (!cwww || d.gpio_warm != null) && (!three || d.gpio_neutral != null);
-  d.model = !d.online ? "" : three ? `GPIO ${d.gpio} + ${d.gpio_neutral} + ${d.gpio_warm}` : cwww ? `GPIO ${d.gpio} + ${d.gpio_warm}` : `GPIO ${d.gpio}`;
-  e.features = cwww ? ["onoff", "brightness", "color_temp"] : dims ? ["onoff", "brightness"] : ["onoff"];
-  e.min_kelvin = cwww ? d.warm_kelvin : null; e.max_kelvin = cwww ? d.cold_kelvin : null;
-  e.color_mode = cwww ? "color_temp" : null;
+  d.model = !d.online ? "" : strip ? `GPIO ${d.gpio}, ${d.pixels ?? 30} LEDs` : three ? `GPIO ${d.gpio} + ${d.gpio_neutral} + ${d.gpio_warm}` : cwww ? `GPIO ${d.gpio} + ${d.gpio_warm}` : `GPIO ${d.gpio}`;
+  e.features = strip ? ["onoff", "brightness", "color_temp", "color", "gradient", "effects"] : cwww ? ["onoff", "brightness", "color_temp"] : dims ? ["onoff", "brightness"] : ["onoff"];
+  e.min_kelvin = strip || cwww ? d.warm_kelvin : null; e.max_kelvin = strip || cwww ? d.cold_kelvin : null;
+  e.color_mode = strip ? e.color_mode ?? "color_temp" : cwww ? "color_temp" : null;
   e.brightness_pct = dims ? e.brightness_pct ?? 60 : null;
-  e.kelvin = cwww ? e.kelvin ?? 4000 : null;
+  e.kelvin = cwww || strip ? e.kelvin ?? 4000 : null;
+  if (strip) e.gradient ??= null; else delete e.gradient;
+  if (strip) { e.effects = d.online ? STRIP_EFFECTS : []; e.effect ??= null; } else { delete e.effects; delete e.effect; }
   return d;
 }
 /* What each device's OTA client said. The PAR16 and the Hue button run versions
@@ -106,6 +112,18 @@ devices.push({ ieee: "0x404ccafffe42c504", short_addr: 0xc5a2, name: "Porch node
     { ep: 1, device_id: 0x0102, features: ["onoff", "brightness", "color_temp"], on: false, brightness_pct: 40, kelvin: 3000, min_kelvin: 2700, max_kelvin: 6500, hue: null, sat: null, color_mode: "color_temp", curves: { level: false, chroma: false }, input_pct: null },
     { ep: 200, device_id: 0x0005, features: ["switch", "node"], on: null, brightness_pct: null, kelvin: null, min_kelvin: null, max_kelvin: null, hue: null, sat: null, color_mode: null, curves: { level: false, chroma: false }, input_pct: null, node_wifi: "off", node_ip: null },
   ] });
+devices.push(Object.assign(wired(5, "Counter LEDs", 5), { kind: "strip", pixels: 60 }));
+refreshWired(devices[devices.length - 1]);
+/* An SK6812 RGBW ring: 2700 K white LED, 1800-4000 K, closed loop. */
+devices.push(Object.assign(wired(6, "Ceiling ring", 6), { kind: "strip", pixels: 24, rgbw: true, layout: "loop", first_led: 6,
+  white_kelvin: 2700, warm_kelvin: 1800, cold_kelvin: 4000, calibration: { red: 100, green: 92, blue: 105 } }));
+refreshWired(devices[devices.length - 1]);
+/* A Hue gradient strip, and an ordinary Hue bulb that lists the same cluster. */
+const hueEp = (extra) => ({ ep: 11, device_id: 0x010d, features: ["onoff", "brightness", "color_temp", "color", "gradient", "effects"], on: true, brightness_pct: 70, kelvin: 2700, min_kelvin: 2000, max_kelvin: 6500, hue: 30, sat: 60, color_mode: "color_temp", curves: { level: false, chroma: false }, input_pct: null, effects: HUE_EFFECTS, effect: null, ...extra });
+devices.push({ ieee: "0x001788010c5d6e7f", short_addr: 0x5a11, name: "TV gradient strip", manufacturer: "Signify Netherlands B.V.", model: "LCX004", online: true, last_seen_s_ago: 4, lqa: 190,
+  endpoints: [hueEp({ gradient: { colors: [{ hue: 20, sat: 90 }, { hue: 300, sat: 70 }, { hue: 220, sat: 85 }], state: "shown" } })], ota: null });
+devices.push({ ieee: "0x001788010c5d6e80", short_addr: 0x5a12, name: "Reading lamp", manufacturer: "Signify Netherlands B.V.", model: "LCA001", online: true, last_seen_s_ago: 9, lqa: 170,
+  endpoints: [hueEp({ gradient: null, no_gradient: true })], ota: null });
 /* How a room offers Adaptive Lighting, and whether it runs; pct and offset_k are filled in by syncGroup. */
 const alOff = () => ({ expose: "off", active: false, reason: "off", pct: null, offset_k: null });
 const groups = [
@@ -230,8 +248,9 @@ function mergeDay(b, zone) {
   adaptive = next;
   return null;
 }
+let antenna = "none";
 const settings = () => { const a = adaptiveNow(); return { backup: true, transition_ms: 800, transition_max_ms: 10000, name: "Living Room Hub",
-  hostname: "living-room-hub", name_max_len: 31, thermal: thermalCfg, zigbee_channel: zbChannel, location, time_utc: a.time_utc,
+  hostname: "living-room-hub", name_max_len: 31, antenna, thermal: thermalCfg, zigbee_channel: zbChannel, location, time_utc: a.time_utc,
   sun: a.sun, time_zone: a.time_zone }; };
 
 const json = (res, code, body) => { res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(body)); };
@@ -257,6 +276,11 @@ http.createServer(async (req, res) => {
       const st = moveNow().state;
       if (st === "announced" || st === "moving" || (zbSurvey && Date.now() - zbSurvey < 12000)) return json(res, 409, { error: "a channel move or survey is in progress" });
       if (b.zigbee_channel !== zbChannel) zbMove = { at: Date.now(), from: zbChannel, to: b.zigbee_channel };
+    }
+    if (b.antenna !== undefined) {
+      if (!["none", "xiao", "xiao_external"].includes(b.antenna)) return json(res, 400, { error: "antenna must be none, xiao or xiao_external" });
+      if (b.antenna !== "none" && thermalCfg.gpio === 3) return json(res, 409, { error: "the overheat sensor is on GPIO 3, which this board's antenna switch needs" });
+      antenna = b.antenna;
     }
     if (b.time_zone !== undefined) timeZone = b.time_zone;
     if (b.location !== undefined) location = b.location;
@@ -324,8 +348,30 @@ http.createServer(async (req, res) => {
       const b = await body(req);
       if (p[5] === "onoff") e.on = b.state === "toggle" ? !e.on : b.state === "on";
       if (p[5] === "level") { e.on = true; if (e.curves.level) { e.input_pct = b.pct; e.brightness_pct = Math.round(b.pct * 0.6); } else e.brightness_pct = b.pct; }
-      if (p[5] === "color_temp") { e.kelvin = b.kelvin; e.color_mode = "color_temp"; }
-      if (p[5] === "color") { e.hue = b.hue; e.sat = b.sat; e.color_mode = "color"; }
+      if (p[5] === "color_temp") { e.kelvin = b.kelvin; e.color_mode = "color_temp"; if ("gradient" in e) e.gradient = null; }
+      if (p[5] === "color") { e.hue = b.hue; e.sat = b.sat; e.color_mode = "color"; if ("gradient" in e) e.gradient = null; }
+      if (p[5] === "gradient") {
+        /* As zb_coordinator.c has it: pending until the lamp is read back, then shown -
+         * or, for a lamp that only lists the cluster, not taken. One colour is a colour. */
+        if (!Array.isArray(b.colors) || b.colors.length < 1 || b.colors.length > 5) return json(res, 400, { error: "colors must be a list of 1 to 5 colours" });
+        if (!e.features.includes("gradient") && b.colors.length > 1) return json(res, 409, { error: "this light does not support that" });
+        e.hue = b.colors[0].hue; e.sat = b.colors[0].sat; e.color_mode = "color";
+        if (b.colors.length === 1) e.gradient = null;
+        else {
+          const g = e.gradient = { colors: b.colors, state: devices.find((x) => x.ieee === ieee)?.source === "gpio" ? "shown" : "pending" };
+          if (g.state === "pending") setTimeout(() => { if (e.gradient === g) g.state = e.no_gradient ? "not_taken" : "shown"; }, 1500);
+        }
+      }
+      if (p[5] === "effect") {
+        /* As zb_coordinator.c reads it back: a strip of ours runs it at once, a Hue lamp
+         * says so after a read; the bulb that lists the cluster runs a candle and no aurora. */
+        if (!e.effects?.length || (b.effect !== "none" && !e.effects.includes(b.effect))) return json(res, 409, { error: "this light does not run that effect" });
+        const wiredStrip = devices.find((x) => x.ieee === ieee)?.source === "gpio";
+        if (b.effect === "none") e.effect = wiredStrip ? null : { name: "none", speed: 0, state: "pending" };
+        else e.effect = { name: b.effect, speed: b.speed ?? 128, ...(wiredStrip ? {} : { state: "pending" }) };
+        const fx = e.effect;
+        if (fx?.state === "pending") setTimeout(() => { if (e.effect === fx) e.effect = fx.name === "none" ? null : { ...fx, state: "shown" }; }, 1500);
+      }
       return json(res, 202, { ok: true });
     }
     if (m === "PATCH") { const d = devices.find((x) => x.ieee === ieee); const b = await body(req); if (d && b.name !== undefined) d.name = b.name; return json(res, 200, { ok: true }); }
@@ -361,6 +407,11 @@ http.createServer(async (req, res) => {
   if (p[0] === "api" && p[1] === "lights") {
     if (!p[2] && m === "POST") { const id = Math.max(0, ...devices.filter((d) => d.source === "gpio").map((d) => d.id)) + 1; const d = wired(id, (await body(req)).name, null); devices.push(d); return json(res, 201, { id, ieee: d.ieee, ep: 1 }); }
     const d = devices.find((x) => x.source === "gpio" && x.id === Number(p[2])); if (!d) return json(res, 404, { error: "unknown light" });
+    if (p[3] === "compare" && m === "POST") {
+      await body(req);
+      if (d.kind !== "strip" || !d.rgbw) return json(res, 409, { error: "only an RGBW LED strip is calibrated" });
+      return json(res, 202, { ok: true });
+    }
     if (m === "PATCH") {
       const b = await body(req);
       if (b.gpio === 9) return json(res, 400, { error: "that pin is watched for the failsafe unlock, so it cannot drive a light" });
@@ -368,6 +419,8 @@ http.createServer(async (req, res) => {
       if (b.pwm_hz != null && (b.pwm_hz < 100 || b.pwm_hz > 19531)) return json(res, 400, { error: "pwm_hz must be 100-19531" });
       const next = { ...d, ...b };
       if (next.warm_kelvin >= next.cold_kelvin) return json(res, 400, { error: "the warm white has to be warmer - fewer kelvin - than the cold white" });
+      if (b.first_led != null && (b.first_led < 0 || b.first_led >= next.pixels)) return json(res, 400, { error: "first_led must be one of the strip's LEDs, from 0" });
+      if (b.calibration) b.calibration = { ...d.calibration, ...b.calibration };
       if ((next.kind === "cwww" || next.kind === "cwnwww") && next.gpio != null && next.gpio === next.gpio_warm) return json(res, 400, { error: "the cold and warm white need two different pins" });
       if (next.kind === "cwnwww" && (next.neutral_kelvin <= next.warm_kelvin || next.neutral_kelvin >= next.cold_kelvin)) return json(res, 400, { error: "the neutral white has to lie between the warm and the cold white" });
       if (b.mix_curves) b.mix_curves = { ...d.mix_curves, ...b.mix_curves };

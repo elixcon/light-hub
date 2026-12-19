@@ -41,6 +41,7 @@ static const char *TAG = "settings";
 #define KEY_WLED_ON            "wled_on"
 #define KEY_WLED_ROOM          "wled_room"
 #define KEY_WLED_OTHERS_OFF    "wled_others"
+#define KEY_ANTENNA            "antenna"
 
 static uint16_t s_transition_ds = ZBC_TRANSITION_DS_DEFAULT;
 static bool     s_wifi_sleep    = true;
@@ -54,6 +55,8 @@ static bool     s_wled_on;
 static uint16_t s_wled_room;       /* 0: none chosen */
 /* Off by default: the room's other lights were always left as they are. */
 static bool     s_wled_others_off;
+
+static uint8_t  s_antenna = ZBC_ANTENNA_NONE;
 
 /* No zone until the page sends one: Adaptive Lighting's limits wait for it. */
 static char s_tz[ZBC_TZ_MAX_LEN + 1];
@@ -219,6 +222,10 @@ esp_err_t settings_init(void)
     uint8_t others = 0;
     if (nvs_get_u8(nvs, KEY_WLED_OTHERS_OFF, &others) == ESP_OK) {
         s_wled_others_off = others != 0;
+    }
+    uint8_t ant = ZBC_ANTENNA_NONE;
+    if (nvs_get_u8(nvs, KEY_ANTENNA, &ant) == ESP_OK && ant < ZBC_ANTENNA_COUNT) {
+        s_antenna = ant;
     }
 
     char tz[ZBC_TZ_MAX_LEN + 1];
@@ -581,6 +588,32 @@ esp_err_t settings_set_location(bool set, int32_t lat_udeg, int32_t lon_udeg)
         s_lat_udeg = set ? lat_udeg : 0;
         s_lon_udeg = set ? lon_udeg : 0;
         portEXIT_CRITICAL(&s_cfg_mux);
+    }
+    return err;
+}
+
+uint8_t settings_antenna(void)
+{
+    return s_antenna;
+}
+
+esp_err_t settings_set_antenna(uint8_t antenna)
+{
+    if (antenna >= ZBC_ANTENNA_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(SETTINGS_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(nvs, KEY_ANTENNA, antenna);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    if (err == ESP_OK) {
+        s_antenna = antenna;
     }
     return err;
 }

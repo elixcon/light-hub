@@ -11,6 +11,7 @@
 #include "esp_err.h"
 #include "sdkconfig.h"
 #include "device_db.h"
+#include "gradient.h"
 #include "remote.h"
 
 #ifdef __cplusplus
@@ -337,6 +338,47 @@ esp_err_t zb_set_color_xy(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t
 esp_err_t zb_set_color_hs(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t hue, uint8_t saturation,
                           uint16_t transition_ds);
 esp_err_t zb_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_onoff_cmd_t cmd);
+
+/* A gradient on a lamp that may take one (ZBC_FEAT_GRADIENT): two to
+ * ZBC_GRADIENT_MAX colours along its length, as Philips' gradient lamps and a
+ * Light Node's strip take them. One colour is zb_set_color_xy's business, and
+ * any plain colour command ends the gradient.
+ *
+ * Whether the lamp took it is its own word, read back after the frame is
+ * delivered: `pending` until it has said, `shown` once it reports the colours,
+ * `not taken` when it was told three times and reports none - an ordinary Hue
+ * bulb, which lists the same cluster. */
+typedef enum {
+    ZB_GRADIENT_NONE = 0,
+    ZB_GRADIENT_PENDING,
+    ZB_GRADIENT_SHOWN,
+    ZB_GRADIENT_NOT_TAKEN,
+} zb_gradient_state_t;
+esp_err_t zb_set_gradient(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zbc_gradient_t *g,
+                          uint16_t transition_ds);
+/* What the endpoint's gradient is: the colours it reports while shown, the ones
+ * asked for otherwise. False when it has none. `out` and `state` may be NULL. */
+bool      zb_gradient_get(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zbc_gradient_t *out,
+                          zb_gradient_state_t *state);
+
+/* An effect on a lamp that may run one (ZBC_FEAT_EFFECTS, gradient.h), at
+ * `speed`, or ZBC_EFFECT_NONE to end the one it runs. The lamp keeps its
+ * colours, and a colour sent while it runs becomes the effect's.
+ *
+ * Read back as a gradient is, with a state of its own: a Hue bulb may run a
+ * candle and show no gradient. ESP_ERR_NOT_SUPPORTED for a lamp that does not
+ * offer it (zb_effects_offered). */
+esp_err_t zb_set_effect(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, int effect, uint8_t speed);
+/* The effect the endpoint runs, as it reports it while shown and as asked
+ * otherwise, with its speed. False when it runs none and none is asked for.
+ * `pending` with ZBC_EFFECT_NONE is an effect being ended. Any pointer may be
+ * NULL. */
+bool      zb_effect_get(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint8_t *effect, uint8_t *speed,
+                        zb_gradient_state_t *state);
+/* The effects a lamp is offered, by ZBC_EFFECT_BIT: a Light Node's strip the
+ * strip's (ZBC_EFFECTS_STRIP), any other lamp with Philips' cluster Hue's
+ * (ZBC_EFFECTS_HUE), and 0 for the rest. */
+uint32_t  zb_effects_offered(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep);
 /* Fades the lamp out and switches it off, as one command the lamp carries out
  * itself - see the note in zb_coordinator.c for why two commands will not do. */
 esp_err_t zb_fade_off(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep);

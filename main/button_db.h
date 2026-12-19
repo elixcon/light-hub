@@ -143,8 +143,27 @@ typedef enum {
      * since the mode belongs to a group. Appended, so the stored rules keep
      * their values. */
     ZBC_ACT_ADAPTIVE,
+    /* Starts an effect (gradient.h) on the light, or on each light of the room
+     * that offers it, or with ZBC_EFFECT_NONE ends it. action_arg holds the
+     * effect and its speed (zbc_act_effect_arg). Appended likewise. */
+    ZBC_ACT_EFFECT,
     ZBC_ACT_COUNT,
 } zbc_btn_action_t;
+
+/* An effect rule's action_arg: the effect in the high nibble, and its speed in
+ * sixteen steps of 17 in the low one, so no stored field changes. */
+static inline uint8_t zbc_act_effect_arg(uint8_t effect, uint8_t speed)
+{
+    return (uint8_t)(((effect & 0x0Fu) << 4) | (speed / 17u));
+}
+static inline uint8_t zbc_act_effect_of(uint8_t arg)
+{
+    return (uint8_t)(arg >> 4);
+}
+static inline uint8_t zbc_act_effect_speed(uint8_t arg)
+{
+    return (uint8_t)((arg & 0x0Fu) * 17u);
+}
 
 /* The actions that move while a button is held. */
 static inline bool zbc_act_is_dim(uint8_t action)
@@ -168,7 +187,7 @@ typedef struct {
     uint8_t  cond;        /* zbc_btn_cond_t */
     uint8_t  cond_arg;    /* percent, for BELOW / ABOVE */
     uint8_t  action;      /* zbc_btn_action_t */
-    uint8_t  action_arg;  /* percent for SET, step size for the DIM_* actions */
+    uint8_t  action_arg;  /* percent for SET, step size for the DIM_* actions, the effect for EFFECT */
     uint8_t  flags;       /* ZBC_RULE_AND */
     uint8_t  ep;          /* the light's endpoint; 0 when the target is a room */
     uint8_t  ieee[ZBC_BTN_IEEE_LEN];  /* the light; zero when the target is a room */

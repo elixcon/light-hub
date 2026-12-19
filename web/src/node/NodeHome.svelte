@@ -29,7 +29,9 @@
 			<Card.Root><Card.Content class="flex items-center justify-between gap-3">
 				<a class="min-w-0 flex-1" href="#/lights/{d.ieee}/{e.ep}">
 					<div class="truncate font-medium">{d.name}</div>
-					<div class="text-muted-foreground text-xs">{d.gpio == null ? "no pin yet" : `GPIO ${d.gpio}${d.gpio_warm != null ? ` + ${d.gpio_warm}` : ""}`}</div>
+					<div class="text-muted-foreground text-xs">{d.gpio == null ? "no pin yet"
+						: d.kind === "strip" ? `GPIO ${d.gpio} · ${d.pixels ?? 30} ${d.rgbw ? "RGBW " : ""}LEDs${d.layout && d.layout !== "line" ? " in a ring" : ""}`
+						: `GPIO ${d.gpio}${d.gpio_warm != null ? ` + ${d.gpio_warm}` : ""}`}</div>
 				</a>
 				<PowerSwitch on={value(d.ieee, e.ep, "on", e.on)} pending={pending.has(key(d.ieee, e.ep, "on"))} label="Power"
 					onchange={(v) => setOnOff(d.ieee, e.ep, v)} />

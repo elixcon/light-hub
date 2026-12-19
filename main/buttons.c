@@ -1411,6 +1411,10 @@ static void run_action(const zbc_btn_rule_t *rule, zb_onoff_cmd_t toggle, uint16
             lighting_group_start_adaptive(rule->group_id, ds);
         }
         break;
+    /* Over the lights' colours and brightness, which it leaves alone. */
+    case ZBC_ACT_EFFECT:
+        lighting_target_effect(&t, zbc_act_effect_of(rule->action_arg), zbc_act_effect_speed(rule->action_arg));
+        break;
     default: break;
     }
 }

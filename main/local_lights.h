@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "gradient.h"
 #include "zb_coordinator.h"
 
 #ifdef __cplusplus
@@ -21,7 +22,8 @@ extern "C" {
 
 /* What a wired light is showing, in the units a Zigbee lamp reports: level
  * 0-254 (the level it comes back to while it is off, as a lamp switched off with
- * OffWithEffect keeps its CurrentLevel), mireds; -1 where it does not apply. */
+ * OffWithEffect keeps its CurrentLevel), mireds; -1 where it does not apply - an
+ * LED strip showing a colour or a gradient has no mireds. */
 typedef struct {
     int8_t  on;
     int16_t level;
@@ -85,6 +87,31 @@ esp_err_t local_light_glide(uint16_t id, const uint8_t *level, const uint16_t *m
 /* Clamped to the light's own two colour temperatures. Sent while a switch-on or
  * switch-off is fading, it travels with that fade rather than on its own. */
 esp_err_t local_light_set_ct(uint16_t id, uint16_t mireds, uint16_t transition_ds);
+/* An LED strip's colour: a gradient of one to ZBC_GRADIENT_MAX colours along
+ * it, or one colour as CIE xy in 65536ths. The strip cross-fades to it over
+ * transition_ds from whatever it shows. ESP_ERR_NOT_SUPPORTED for any light
+ * but a strip. A colour temperature (local_light_set_ct) ends it. */
+esp_err_t local_light_set_gradient(uint16_t id, const zbc_gradient_t *g, uint16_t transition_ds);
+esp_err_t local_light_set_xy(uint16_t id, uint16_t x, uint16_t y, uint16_t transition_ds);
+/* The colours a strip was last given, one or more. False for a strip showing a
+ * colour temperature, and for any other light. `out` may be NULL. */
+bool      local_light_gradient(uint16_t id, zbc_gradient_t *out);
+/* An effect on a strip (gradient.h), over its colours and at its level, which
+ * go on as they were: a colour sent while one runs becomes its colour, and off
+ * is dark until on again brings it back. ZBC_EFFECT_NONE ends it. Stored, so
+ * a power-on that brings the light back brings its effect. ESP_ERR_NOT_SUPPORTED
+ * for any light but a strip, and for an effect a strip does not run
+ * (ZBC_EFFECTS_STRIP). */
+esp_err_t local_light_set_effect(uint16_t id, int effect, uint8_t speed);
+/* The effect a strip runs, ZBC_EFFECT_NONE for none. False for any other
+ * light. Either pointer may be NULL. */
+bool      local_light_effect(uint16_t id, uint8_t *effect, uint8_t *speed);
+/* Calibrating an RGBW strip (led_mix.h): the first half of it shows the white
+ * LED alone and the rest the same light from red, green and blue at
+ * `gain_pct` (percent, 0 is 100), whatever it showed, until this is called
+ * with `on` false, five minutes pass, the light is saved or any command
+ * reaches it. ESP_ERR_NOT_SUPPORTED for a light that is not an RGBW strip. */
+esp_err_t local_light_compare(uint16_t id, const uint8_t gain_pct[3], bool on);
 /* Ends a level ramp where it has got to. A fade out is left to finish. */
 esp_err_t local_light_stop(uint16_t id);
 

@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.c"
+        "antenna.c"
         "wifi_manager.c"
         "captive_dns.c"
         "ieee_str.c"
@@ -20,6 +21,9 @@ idf_component_register(
         "ntc.c"
         "thermal.c"
         "colorspace.c"
+        "gradient.c"
+        "led_mix.c"
+        "led_strip_out.c"
         "remote.c"
         "pchip.c"
         "curve_db.c"
@@ -56,6 +60,7 @@ idf_component_register(
         "icmp_limit.c"
         "wled.c"
     INCLUDE_DIRS "."
+    LDFRAGMENTS "strip_rmt.lf"
 )
 
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/zbc_app.cmake")

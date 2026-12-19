@@ -414,8 +414,26 @@ static void test_blob_max(void)
        "a full table here");
 }
 
+/* An effect rule keeps its effect and speed in action_arg (button_db.h), so no
+ * stored field changes: every effect, and the speed to a step of 17. */
+static void test_effect_arg(void)
+{
+    for (int e = 0; e < 12; e++) {
+        for (int sp = 0; sp <= 255; sp++) {
+            const uint8_t arg = zbc_act_effect_arg((uint8_t)e, (uint8_t)sp);
+            ok(zbc_act_effect_of(arg) == e, "an effect rule keeps its effect");
+            const int back = zbc_act_effect_speed(arg);
+            ok(back <= sp && sp - back < 17, "and its speed, to a step");
+            ok(zbc_act_effect_arg((uint8_t)e, (uint8_t)back) == arg, "which packs back the same");
+        }
+    }
+    ok(zbc_act_effect_speed(zbc_act_effect_arg(1, 255)) == 255 && zbc_act_effect_speed(zbc_act_effect_arg(1, 0)) == 0,
+       "the slowest and the fastest are kept exactly");
+}
+
 int main(void)
 {
+    test_effect_arg();
     test_a_v6_table_converts_whole();
     test_a_full_v6_button();
     test_a_v6_record_with_too_many();

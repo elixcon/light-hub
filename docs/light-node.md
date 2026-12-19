@@ -9,7 +9,7 @@ of its own, because the hub has them.
 
 | | |
 |---|---|
-| Lights | Up to 3 wired lights: on/off, dimmable, or tunable white with two or three channels. The same PWM code as a hub's [wired lights](wired-lights.md), and the same overheat hold |
+| Lights | Up to 3 wired lights: on/off, dimmable, tunable white with two or three channels, or an [LED strip](wired-lights.md#led-strips) (two of those at most). The same code as a hub's [wired lights](wired-lights.md), and the same overheat hold |
 | Buttons | Up to 8 wired buttons or switches. Each is a key on the hub's Remotes page, set up with the hub's rules |
 | Without the hub | A button can toggle one of the node's own lights while the hub cannot be reached |
 | Wi-Fi | Off in normal running. It comes on only to configure the node |
@@ -17,6 +17,17 @@ of its own, because the hub has them.
 
 A tunable white light fades up from dark as a filament does: warm at first, reaching its colour as it reaches its
 brightness. So one set cold last time does not start cold when it next comes on warm.
+
+An LED strip on a node is a colour lamp to the hub, and takes a [gradient](lighting.md#gradients) and an
+[effect](lighting.md#effects) from it in the format a Hue gradient lamp takes them. The hub reads both back the same
+way, so the strip's page there says when the node shows them. The node's own page has the *Gradient* card too, and
+a colour temperature slider and the effects in *Try it*, for trying the strip while it is being set up.
+
+A ring of SK6812 RGBW LEDs, for example: kind *LED strip*, its data pin and LED count, order GRB, *RGBW*, the white
+LED's kelvin from its label (2700 K for warm white), and a range of 1800 to 4000 K. Its shape is *Ring, closed loop*,
+and *First colour at LED* turns it to where a gradient should start. See [rings](wired-lights.md#rings) and
+[calibration](wired-lights.md#calibration). The hub learns a light's colour temperature range, and whether it is a
+strip, when the node next starts on Zigbee, which it does when its Wi-Fi closes.
 
 The limit of 3 lights is the hub's: it stores four endpoints per device, and the buttons take one.
 
@@ -37,6 +48,8 @@ Build it, then flash it over USB like a hub:
 idf.py -C node build
 idf.py -C node -p /dev/cu.usbmodem* flash
 ```
+
+On a Seeed XIAO ESP32-C6, set its [antenna switch](radio.md#antenna-switch) on the node's *Settings* page first.
 
 Its release files are named `elixcon_light_node-<version>`. On a board that is already a hub, its stored
 lights and Wi-Fi network are kept and its Zigbee network is forgotten, so the first boot starts unpaired.
@@ -129,6 +142,11 @@ From a node on a test board, under a hub on the same desk:
 - A quick double press on real switches: the hub heard the second press 117 and 207 ms after the first click.
 
 Open:
+
+- **Gradients and effects have not been sent to a node by a hub.** On a node with a ring of 16 SK6812 RGBW LEDs they run
+  from its own API. The frames between hub and node are checked against each other in the host tests
+  (`test/test_nodezcl.c`). Whether the Zigbee stack hands a node the frames of Philips' cluster, and acknowledges them,
+  is first seen with a node that is paired.
 
 - **Slow and lost commands come and go, and the cause is not known.** Through a TS011F plug, 32 % of 40 on/off commands
   had their acknowledgement delayed by about 1.6 s in one run, which holds that endpoint's next command back. In about a
