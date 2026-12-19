@@ -1255,6 +1255,94 @@ static void run_release(int slot, int64_t now)
 }
 /* >>> end host-test region: sweep <<< */
 
+/* >>> host-test region: nudged <<< */
+/* What a stream of nudges dimmed last, so that its colour can be put right.
+ *
+ * Every nudge after the first goes out with the wide colour deadbands of a sweep,
+ * and can leave a lamp with a warmth curve up to 800 K from the colour its
+ * brightness calls for. A held button puts that right as it is let go
+ * (run_release). A wheel being turned and a remote repeating a Step never sweep and
+ * say nothing when they stop, so it is done a moment after the last nudge.
+ *
+ * By target rather than by button: a wheel's two ways are two buttons, and they
+ * dim the same room. Only the buttons task touches the table. */
+#define BTN_SETTLE_US  (900 * 1000)    /* past the gap between two steps of either; early only costs a frame */
+#define BTN_SETTLE_DS  5
+#define BTN_NUDGED_MAX (2 * ZBC_BTN_MAX_SWEEPS)
+
+typedef struct {
+    int64_t           due;             /* 0 = free */
+    lighting_target_t target;
+} btn_nudged_t;
+
+static bool same_target(const lighting_target_t *a, const lighting_target_t *b)
+{
+    if (a->ep != b->ep) {
+        return false;
+    }
+    return a->ep == 0 ? a->group_id == b->group_id
+                      : memcmp(a->ieee, b->ieee, sizeof(a->ieee)) == 0;
+}
+
+/* Before a nudge of `t` is sent. Returns whether its colour may be coarse: never
+ * when the table has no room to have it put right afterwards. */
+static bool nudged_note(btn_nudged_t tab[BTN_NUDGED_MAX], const lighting_target_t *t, bool coarse,
+                        int64_t now)
+{
+    int spare = -1;
+    for (int i = 0; i < BTN_NUDGED_MAX; i++) {
+        if (tab[i].due == 0) {
+            spare = spare < 0 ? i : spare;
+        } else if (same_target(&tab[i].target, t)) {
+            tab[i].due = now + BTN_SETTLE_US;
+            return coarse;
+        }
+    }
+    if (!coarse || spare < 0) {
+        return false;
+    }
+    tab[spare] = (btn_nudged_t){ .due = now + BTN_SETTLE_US, .target = *t };
+    return true;
+}
+
+/* When the next one is due, or 0 for none. */
+static int64_t nudged_next_due(const btn_nudged_t tab[BTN_NUDGED_MAX])
+{
+    int64_t due = 0;
+    for (int i = 0; i < BTN_NUDGED_MAX; i++) {
+        if (tab[i].due != 0 && (due == 0 || tab[i].due < due)) {
+            due = tab[i].due;
+        }
+    }
+    return due;
+}
+
+static bool nudged_take_due(btn_nudged_t tab[BTN_NUDGED_MAX], int64_t now, lighting_target_t *out)
+{
+    for (int i = 0; i < BTN_NUDGED_MAX; i++) {
+        if (tab[i].due != 0 && tab[i].due <= now) {
+            *out       = tab[i].target;
+            tab[i].due = 0;
+            return true;
+        }
+    }
+    return false;
+}
+/* >>> end host-test region: nudged <<< */
+
+static btn_nudged_t s_nudged[BTN_NUDGED_MAX];
+
+static void run_settles(void)
+{
+    const int64_t     now = esp_timer_get_time();
+    lighting_target_t t;
+    while (nudged_take_due(s_nudged, now, &t)) {
+        if (zb_is_running()) {
+            lighting_target_settle_color(&t, BTN_SETTLE_DS);
+        }
+    }
+}
+
 /* A dim nudge must not use the global fade time.
  *
  * That is the time a lamp takes to fade on or off. A remote that dims by
@@ -1270,7 +1358,8 @@ static void run_release(int slot, int64_t now)
  *
  * The same test decides the colour deadbands, for the reason lighting.h gives:
  * a sweep at the ordinary ones puts a colour command beside almost every level
- * command on a lamp with a warmth curve. */
+ * command on a lamp with a warmth curve. What that leaves is put right after the
+ * last nudge, see nudged_note. */
 #define BTN_NUDGE_STREAM_US (2500 * 1000)  /* a gap longer than this is a fresh press */
 #define BTN_NUDGE_MIN_DS    1              /* 100 ms: brisk, but not a snap */
 #define BTN_NUDGE_MAX_DS    15             /* a lost step must not leave the lamp crawling */
@@ -1344,7 +1433,7 @@ static void run_nudges(int slot, const zbc_btn_rule_t *rules, int n, int notches
         const lighting_target_t t = rule_target(rule);
         int landed = -1;
         const int step = (rule->action_arg ? rule->action_arg : 6) * (notches ? notches : 1);
-        lighting_target_nudge(&t, dir * step, tds, sweeping, &landed);
+        lighting_target_nudge(&t, dir * step, tds, nudged_note(s_nudged, &t, sweeping, now), &landed);
         if (rule->action == ZBC_ACT_DIM_CYCLE && !turned && landed >= 0) {
             turned = true;
             portENTER_CRITICAL(&s_live_mux);
@@ -1643,13 +1732,18 @@ static void dispatch(const btn_msg_t *msg)
     run_case(slot, msg->id, &rules[head], end - head, msg->emit, esp_timer_get_time());
 }
 
-/* How long the task may sleep before the first waiting action is due: never
- * past it, and never more than a minute, so a tick count cannot overflow. */
-static TickType_t delayed_wait(void)
+/* How long the task may sleep before the first waiting action, or the colour after
+ * a stream of nudges, is due: never past it, and never more than a minute, so a tick
+ * count cannot overflow. */
+static TickType_t task_wait(void)
 {
     portENTER_CRITICAL(&s_live_mux);
-    const int64_t due = delayed_next_due(&s_delayed);
+    int64_t due = delayed_next_due(&s_delayed);
     portEXIT_CRITICAL(&s_live_mux);
+    const int64_t settle = nudged_next_due(s_nudged);
+    if (settle != 0 && (due == 0 || settle < due)) {
+        due = settle;
+    }
     if (due == 0) {
         return portMAX_DELAY;
     }
@@ -1666,8 +1760,9 @@ static void buttons_task(void *arg)
     (void)arg;
     btn_msg_t msg;
     for (;;) {
-        const bool got = xQueueReceive(s_queue, &msg, delayed_wait()) == pdTRUE;
+        const bool got = xQueueReceive(s_queue, &msg, task_wait()) == pdTRUE;
         run_delayed();
+        run_settles();
         if (!got) {
             continue;
         }
