@@ -128,9 +128,11 @@ What to know about them:
   frame goes out every 20 ms anyway.
 - **A frame of 300 RGB pixels takes 9 ms**, one step of a fade. Longer RGBW strips fade at half the
   rate.
-- **Not tested on a strip.** The frames and the pulse timing are checked against the WS2812B and
-  SK6812 datasheets in the host tests (`test/test_strip.c`), the colour mixes in `test_ledmix.c`
-  and the effects in `test_effects.c`. No strip has been wired to a board yet.
+- **Tested on one ring so far.** 16 SK6812 RGBW LEDs on a [Light Node](light-node.md). Set to 150 and
+  300 LEDs it stayed in time, but no more than 16 were connected. Not tried: a WS2812B, a strip
+  wired to a hub, and two strips at once. The host tests check the frames and the pulse timing
+  against both datasheets (`test/test_strip.c`), the colour mixes (`test_ledmix.c`) and the effects
+  (`test_effects.c`).
 
 The driver is a build option, `CONFIG_ZBC_LED_STRIP`, on by default.
 

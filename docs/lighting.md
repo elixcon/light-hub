@@ -275,10 +275,10 @@ curl -X POST http://zigbee.local/api/devices/0x00124b0001abcdef/ep/1/effect \
 curl -X POST http://zigbee.local/api/devices/0x00124b0001abcdef/ep/1/effect -d '{"effect":"none"}'
 ```
 
-**Untested on hardware.** The frames a strip shows are checked in the host tests (`test_effects`),
-and the Hue codes are the ones Bifrost has worked out of Philips' format. Until a Hue lamp has run
-one with this firmware it is not known whether it reports its effect in its state, nor whether it
-keeps the effect when Adaptive Lighting, a curve or *Warm while off* sends it a colour temperature.
+**Untested on a Hue lamp.** The five effects have run on an LED ring on a Light Node. The Hue codes
+are the ones Bifrost has worked out of Philips' format. Until a Hue lamp has run one with this
+firmware it is not known whether it reports its effect in its state, nor whether it keeps the effect
+when Adaptive Lighting, a curve or *Warm while off* sends it a colour temperature.
 
 ## Adaptive Lighting
 
