@@ -2584,7 +2584,7 @@ esp_err_t local_lights_start(void)
      * /api/status). A tick is a few
      * hundred microseconds of LEDC writes, only while something moves; Wi-Fi
      * and lwIP stay above it. */
-    if (xTaskCreate(fade_task, "lights", CONFIG_ZBC_LED_STRIP ? 4096 : 2560, NULL, 6, &s_task) != pdPASS) {
+    if (xTaskCreate(fade_task, "lights", 2560, NULL, 6, &s_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     local_lights_reload();

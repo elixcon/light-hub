@@ -114,6 +114,12 @@ CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_ESP_WIFI_SLP_IRAM_OPT=n
 
 #
+# LED strip driver in IRAM
+#
+# Only what refills a strip's buffer has to be: main/strip_rmt.lf picks that out.
+CONFIG_RMT_TX_ISR_HANDLER_IN_IRAM=n
+
+#
 # Flash driver from the chip's ROM
 #
 # IDF's own copy has to be in IRAM, 10.5 KB that is heap with the ROM's. The ROM

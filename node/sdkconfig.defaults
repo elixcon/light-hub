@@ -28,6 +28,9 @@ CONFIG_LWIP_LOCAL_HOSTNAME="light-node"
 # frequency scaling: going below 80 MHz could stop the PLL that clocks the PWM.
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_80=y
 
+# The strip driver's refill alone stays in IRAM, as on the hub (main/strip_rmt.lf).
+CONFIG_RMT_TX_ISR_HANDLER_IN_IRAM=n
+
 # Less on a serial port nobody reads, which is both time and code.
 CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 

@@ -60,6 +60,7 @@ idf_component_register(
         "icmp_limit.c"
         "wled.c"
     INCLUDE_DIRS "."
+    LDFRAGMENTS "strip_rmt.lf"
 )
 
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/zbc_app.cmake")

@@ -144,7 +144,7 @@ counted. Measured on an ESP32-C6 with Zigbee and Matter-over-Thread devices, in 
 | `adaptive` | 4096 | 1392 | a room's command |
 | `buttons` | 4096 | 2384 | a button's rules |
 | `mdns`, `esp_timer` | 3072 | 1204, 544 | |
-| `lights`, `thermal` | 2560 | 1284, 820 | storing a light's state |
+| `lights`, `thermal` | 2560 | 1284, 820 | storing a light's state; 1432 with two LED strips, on a Light Node |
 | `i154_mux` | 2048 | 420 | |
 
 `CHIP` (8192, 5248 used), `httpd` (6144, 3696 used) and `zigbee_main` (6144, 2160 used) are larger

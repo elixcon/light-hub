@@ -38,6 +38,7 @@ idf_component_register(
         "${app_dir}/ntc.c"
         "${app_dir}/radio_coex.c"
     INCLUDE_DIRS "." "${app_dir}"
+    LDFRAGMENTS "${app_dir}/strip_rmt.lf"
     PRIV_REQUIRES
         app_update bootloader_support esp_app_format esp_bootloader_format esp_adc esp_coex esp_driver_gpio esp_driver_ledc esp_driver_mcpwm esp_driver_rmt esp_event
         esp_http_server esp_netif esp_system esp_timer esp_wifi ieee802154 esp_hal_ieee802154 lwip mbedtls nvs_flash spi_flash)
