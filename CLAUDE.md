@@ -314,10 +314,10 @@ calls it too). Leave the 802.15.4 coexistence priorities at their defaults, and 
 
 ### Zigbee SDK
 
-The build uses esp-zigbee-lib 2.0.5, whose API is `ezb_*`. Most online examples use the 1.x
+The build uses esp-zigbee-lib 2.1.1, whose API is `ezb_*`. Most online examples use the 1.x
 `esp_zb_*` API, which does not apply here. The reference is
-`managed_components/espressif__esp-zigbee-lib/include/ezbee/`. esp_matter is pinned to 1.6.1
-(the release built against IDF 6.0.2).
+`managed_components/espressif__esp-zigbee-lib/include/ezbee/`. esp_matter is pinned to 1.6.1~1
+(1.6.1, the release built against IDF 6.0.2, with fixes).
 
 ### Host-test regions
 
