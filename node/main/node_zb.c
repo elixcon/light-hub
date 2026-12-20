@@ -87,7 +87,6 @@ static bool               s_started;
 static volatile int64_t   s_joined_at;
 static uint32_t           s_endpoints_digest;
 
-static uint8_t  s_stack_floor;      /* the stack's own minimum join LQI */
 static uint8_t  s_join_floor;       /* what this boot's rejoin was held to; 0 for nothing */
 static unsigned s_rejoins_failed;
 
@@ -625,7 +624,7 @@ static void on_network(const char *how)
     s_joined_at = esp_timer_get_time();
     /* Only a restart's choice is this fussy. A rejoin the stack starts by itself has
      * lost its parent, and any parent is better than none. */
-    ezb_nwk_set_min_join_lqi(s_stack_floor);
+    ezb_nwk_set_min_join_lqi(0);
     /* A short flash write, in the stack's callback: this happens once per boot. */
     if (!node_store_paired()) {
         node_store_set_paired(true);
@@ -662,7 +661,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
             const uint8_t was = s_join_floor;
             s_rejoins_failed++;
             s_join_floor = node_parent_floor(s_rejoins_failed);
-            ezb_nwk_set_min_join_lqi(s_join_floor ? s_join_floor : s_stack_floor);
+            ezb_nwk_set_min_join_lqi(s_join_floor);
             schedule_commission(EZB_BDB_MODE_INITIALIZATION, was ? REJOIN_STEP_US : REJOIN_RETRY_US);
         } else if (status != EZB_BDB_STATUS_SUCCESS) {
             schedule_commission(EZB_BDB_MODE_INITIALIZATION, INIT_RETRY_US);
@@ -863,12 +862,10 @@ static void zb_main_task(void *arg)
     /* Left to itself, a restart's rejoin lands on whichever of the routers in range
      * answers, however weak, where a first join found the strongest. Ask for a strong
      * one and step down. A first join has no such floor: the hub has only just been
-     * opened for it, and each failed attempt costs 30 s. */
-    s_stack_floor = ezb_nwk_get_min_join_lqi();
-    if (node_store_paired()) {
-        s_join_floor = node_parent_floor(0);
-        ezb_nwk_set_min_join_lqi(s_join_floor);
-    }
+     * opened for it, and each failed attempt costs 30 s. Set either way, because the
+     * stack's own is 75, which in 2.1.1 takes a parent at -49 dBm or better. */
+    s_join_floor = node_store_paired() ? node_parent_floor(0) : 0;
+    ezb_nwk_set_min_join_lqi(s_join_floor);
     ESP_ERROR_CHECK(ezb_app_signal_add_handler(app_signal_handler));
     ESP_ERROR_CHECK(create_endpoints());
 

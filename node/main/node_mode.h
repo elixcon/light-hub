@@ -40,8 +40,12 @@ node_mode_t node_mode_decide(bool paired, node_ask_t ask, bool has_network);
 int64_t node_window_end(node_mode_t mode, int64_t last_use, int64_t joined_at, uint8_t minutes);
 
 /* The weakest parent a restart's rejoin will accept, as an LQI, by how many rejoins
- * have found nobody that strong. 0 once it has run out: whoever answers, as the stack
- * would choose. On this chip LQI is about 2.5 * (RSSI + 97). */
+ * have found nobody that strong. 0 once it has run out: whoever answers.
+ *
+ * The numbers belong to the version of esp-zigbee-lib, which works LQI out from the
+ * RSSI. 2.1.1: raw = (RSSI + 80) * 255 / 50, held to 0-255, and then
+ * LQI = (RSSI + 101) * (raw + 1) * 255 / 27904, so 47 at -57 dBm and 0 from -80 down.
+ * 2.0.5 gave 102 at -57 dBm, and with its numbers a node never rejoined on 2.1.1. */
 uint8_t node_parent_floor(unsigned failed_rejoins);
 
 #ifdef __cplusplus

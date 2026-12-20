@@ -25,8 +25,19 @@ static int failures, checks;
 
 #define MIN (60 * 1000000LL)
 
+/* What esp-zigbee-lib 2.1.1 makes of a signal strength. Check it again when the library
+ * moves: 2.1 changed it, and every node further off than -49 dBm stayed off its network. */
+static int lib_lqi(int rssi)
+{
+    const int raw = rssi < -80 ? 0 : rssi >= -29 ? 255 : (rssi + 80) * 255 / 50;
+    return (rssi + 101) * (raw + 1) * 255 / 27904;
+}
+
 static void test_parent_floor(void)
 {
+    for (int i = 0; i < 6; i++) {
+        CHECK(node_parent_floor((unsigned)i) == lib_lqi(-37 - 6 * i));
+    }
     /* Strongest first, each lower than the last, ending with no demand at all, or a
      * node with one distant router would never get back on. */
     unsigned i = 0;
