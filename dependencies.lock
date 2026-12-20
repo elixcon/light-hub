@@ -46,7 +46,7 @@ dependencies:
       type: service
     version: 2.7.0
   espressif/esp_matter:
-    component_hash: 7ba854953cc08731d445de21173c285f6d30f65eb2486f70b2eafc4985d2aded
+    component_hash: da3ba59b9b8d87fc32cbe04f2a0635ad402bdbbf9791452d90f9d641e06667d3
     dependencies:
     - name: espressif/cjson
       registry_url: https://components.espressif.com
@@ -91,7 +91,7 @@ dependencies:
     source:
       registry_url: https://components.espressif.com/
       type: service
-    version: 1.6.1
+    version: 1.6.1~1
   espressif/esp_secure_cert_mgr:
     component_hash: 0b83e150f48d6839f0a0a8753850be55a51cc298cfca7658f21d355d5f41dd67
     dependencies:
@@ -122,6 +122,6 @@ direct_dependencies:
 - espressif/esp_matter
 - espressif/mdns
 - idf
-manifest_hash: e0a8f04750b8923921745bd34d1200850b2143d6c586e48a39345ca2bffdb0a8
+manifest_hash: f51f3a7c35be2f9b00eac1fd55debfb990cefb30fb687b53bee916b7601d0a53
 target: esp32c6
 version: 3.0.0

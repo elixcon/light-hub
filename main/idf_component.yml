@@ -7,9 +7,10 @@ dependencies:
   espressif/mdns:
     version: "^1.8"
   # Pinned exactly, as esp-zigbee-lib is: v1.6.1 is the release built against
-  # IDF v6.0.2, and a newer one follows esp-matter main onto a newer IDF.
+  # IDF v6.0.2 (~1 is the same with fixes), and a newer one follows esp-matter
+  # main onto a newer IDF.
   espressif/esp_matter:
-    version: "==1.6.1"
+    version: "==1.6.1~1"
   # IDF 6 no longer ships cJSON as its json component. esp_matter brings this one
   # too, but privately, so main asks for it itself.
   espressif/cjson:
