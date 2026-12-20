@@ -15,6 +15,7 @@
 	import ThreadFirmwareRow from "$lib/components/ThreadFirmwareRow.svelte";
 	import NodeWifiCard from "$lib/components/NodeWifiCard.svelte";
 	import MatterExposeRow from "$lib/components/MatterExposeRow.svelte";
+	import WheelChannelsRow from "$lib/components/WheelChannelsRow.svelte";
 	import { isNode } from "$lib/utils.ts";
 	import { data, refresh } from "$lib/state.svelte.ts";
 	import { navigate } from "$lib/router.svelte.ts";
@@ -22,7 +23,7 @@
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
 	import { ruleText } from "$lib/buttons.ts";
-	import { addKnownButtons, gesturesFor, missingKeys, remoteCards, remoteHeard, remoteKind, remoteLink, remoteTitle, rulesFor,
+	import { addKnownButtons, gesturesFor, missingKeys, otherChannelButtons, remoteCards, remoteHeard, remoteKind, remoteLink, remoteTitle, rulesFor,
 		strayParent, type KnownKey } from "$lib/remotes.ts";
 	import { ago, plural } from "$lib/format.ts";
 
@@ -152,6 +153,9 @@
 					help={c.buttons.length
 						? "Your controllers get it as one remote, with each button set up here inside it, to run automations on a single, a double and a long press. A single press then waits 300 ms to tell it from a double, for this remote's own buttons here too."
 						: "Your controllers get it as one remote with each button set up here inside it. This remote has none set up yet."} />
+			{/if}
+			{#if c.device?.all_channels !== undefined}
+				<WheelChannelsRow ieee={c.ieee} on={c.device.all_channels} unused={otherChannelButtons(c).length} />
 			{/if}
 			{#if stray}
 				<p class="text-destructive text-sm">

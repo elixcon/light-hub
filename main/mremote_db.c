@@ -8,6 +8,7 @@
 #include "nvs.h"
 
 #include "mremote_db.h"
+#include "matter_switch.h"
 #include "state_rev.h"
 
 static const char *TAG = "mremote_db";
@@ -29,6 +30,40 @@ static SemaphoreHandle_t s_lock;
 
 #define MRDB_LOCK()   xSemaphoreTakeRecursive(s_lock, portMAX_DELAY)
 #define MRDB_UNLOCK() xSemaphoreGiveRecursive(s_lock)
+
+/* >>> host-test region: mremote-channels <<< */
+
+bool mremote_has_channels(const zbc_mremote_t *r)
+{
+    if (r->ep_count <= ZBC_MREMOTE_CHANNEL_EPS || r->ep_count % ZBC_MREMOTE_CHANNEL_EPS) {
+        return false;
+    }
+    for (int i = 0; i < r->ep_count; i++) {
+        const zbc_mswitch_ep_t *e     = &r->eps[i];
+        const zbc_mswitch_ep_t *first = &r->eps[i % ZBC_MREMOTE_CHANNEL_EPS];
+        const bool              turn  = i % ZBC_MREMOTE_CHANNEL_EPS != 2;
+        if (matter_switch_is_scroll(e->feature_map, e->multi_press_max) != turn ||
+            e->feature_map != first->feature_map || e->multi_press_max != first->multi_press_max) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint16_t mremote_button_ep(const zbc_mremote_t *r, uint16_t ep)
+{
+    if (!(r->flags & ZBC_MREMOTE_FLAG_ALL_CH) || !mremote_has_channels(r)) {
+        return ep;
+    }
+    for (int i = 0; i < r->ep_count; i++) {
+        if (r->eps[i].ep == ep) {
+            return r->eps[i % ZBC_MREMOTE_CHANNEL_EPS].ep;
+        }
+    }
+    return ep;
+}
+
+/* >>> end host-test region: mremote-channels <<< */
 
 static zbc_mremote_t *find_by_id(uint16_t id)
 {
@@ -179,7 +214,7 @@ esp_err_t mremote_db_put(const zbc_mremote_t *in, uint16_t *out_id)
         char name[ZBC_MREMOTE_NAME_LEN];
         memcpy(name, row->name, sizeof(name));
         const uint16_t id   = row->id;
-        const uint8_t  keep = row->flags & ZBC_MREMOTE_FLAG_THREAD;
+        const uint8_t  keep = row->flags & (ZBC_MREMOTE_FLAG_THREAD | ZBC_MREMOTE_FLAG_ALL_CH);
         *row = *in;
         row->id     = id;
         row->flags |= keep;
@@ -240,6 +275,23 @@ esp_err_t mremote_db_rename(uint16_t id, const char *name)
     }
     strlcpy(row->name, name, sizeof(row->name));
     esp_err_t err = save_locked();
+    MRDB_UNLOCK();
+    return err;
+}
+
+esp_err_t mremote_db_set_all_channels(uint16_t id, bool on)
+{
+    MRDB_LOCK();
+    zbc_mremote_t *row = find_by_id(id);
+    esp_err_t      err = ESP_OK;
+    if (!row) {
+        err = ESP_ERR_NOT_FOUND;
+    } else if (!mremote_has_channels(row)) {
+        err = ESP_ERR_NOT_SUPPORTED;
+    } else if (on != ((row->flags & ZBC_MREMOTE_FLAG_ALL_CH) != 0)) {
+        row->flags ^= ZBC_MREMOTE_FLAG_ALL_CH;
+        err = save_locked();
+    }
     MRDB_UNLOCK();
     return err;
 }

@@ -21,6 +21,8 @@
 extern "C" {
 #endif
 
+/* >>> host-test region: mremote-types <<< */
+
 #define ZBC_MREMOTE_NAME_LEN  32
 #define ZBC_MREMOTE_LABEL_LEN 24
 
@@ -33,6 +35,7 @@ extern "C" {
 /* flags */
 #define ZBC_MREMOTE_FLAG_ICD    (1u << 0)   /* ICDManagement cluster present (sleepy remote) */
 #define ZBC_MREMOTE_FLAG_THREAD (1u << 1)   /* paired onto light-hub's own local Thread network */
+#define ZBC_MREMOTE_FLAG_ALL_CH (1u << 2)   /* a wheel's other channels act as its first (a setting) */
 
 typedef struct {
     uint16_t ep;                         /* Matter endpoint ID (e.g. 1..9) */
@@ -59,6 +62,12 @@ typedef struct {
     uint8_t          reserved[8];
 } zbc_mremote_t;
 
+/* A BILRESA wheel has three channels, easily switched by accident. Each is three
+ * endpoints of its own: turned clockwise, turned anticlockwise, pressed. */
+#define ZBC_MREMOTE_CHANNEL_EPS 3
+
+/* >>> end host-test region: mremote-types <<< */
+
 esp_err_t mremote_db_init(void);
 
 /* Adds a remote, or refreshes an existing row for `in->node_id` while keeping
@@ -68,6 +77,15 @@ esp_err_t mremote_db_rename(uint16_t id, const char *name);
 esp_err_t mremote_db_remove(uint16_t id);
 /* Persists ZBC_MREMOTE_FLAG_THREAD on `node_id`'s remote row (no-op if already set). */
 void      mremote_db_mark_thread(uint64_t node_id);
+
+/* Whether the remote is a wheel with channels, told from its endpoints and not its name. */
+bool      mremote_has_channels(const zbc_mremote_t *r);
+/* The endpoint whose buttons an event on `ep` is for: `ep` itself, or with
+ * ZBC_MREMOTE_FLAG_ALL_CH its counterpart in the first channel. */
+uint16_t  mremote_button_ep(const zbc_mremote_t *r, uint16_t ep);
+/* Sets that flag, which a rescan keeps. Paired anew, a remote is a new row without it.
+ * ESP_ERR_NOT_SUPPORTED for a remote with no channels. */
+esp_err_t mremote_db_set_all_channels(uint16_t id, bool on);
 
 bool      mremote_db_get(uint16_t id, zbc_mremote_t *out);
 uint16_t  mremote_db_find_by_node(uint64_t node_id);

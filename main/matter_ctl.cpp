@@ -632,8 +632,11 @@ public:
 
         uint32_t feat = MATTER_SW_FEAT_MS | MATTER_SW_FEAT_MSR;
         uint8_t  mpm  = 0;
+        /* Decoded as the endpoint it came from, passed on as the one its buttons are on. */
+        uint16_t button_ep = hdr.mPath.mEndpointId;
         zbc_mremote_t rem;
         if (mremote_db_get(n.remote_id, &rem)) {
+            button_ep = mremote_button_ep(&rem, button_ep);
             for (uint8_t i = 0; i < rem.ep_count; i++) {
                 if (rem.eps[i].ep == hdr.mPath.mEndpointId) {
                     feat = rem.eps[i].feature_map;
@@ -659,7 +662,7 @@ public:
                      (unsigned)n.remote_id, (unsigned)hdr.mPath.mEndpointId,
                      remote_event_name(ev), (unsigned long)hdr.mPath.mEventId, (unsigned)count);
         }
-        zb_inject_remote_event(ieee, static_cast<uint8_t>(hdr.mPath.mEndpointId), 0, ev, notches, quiet);
+        zb_inject_remote_event(ieee, static_cast<uint8_t>(button_ep), 0, ev, notches, quiet);
     }
 
     void OnDone(ReadClient *) override

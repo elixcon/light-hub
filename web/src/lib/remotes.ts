@@ -60,7 +60,7 @@ export const KNOWN_REMOTES: KnownRemote[] = [
   },
   {
     title: "IKEA BILRESA scroll wheel", models: ["BILRESA#scroll"],
-    note: "Pressing the wheel switches, a double click sets full brightness, a triple click 20 %, and each notch you turn dims a step. Channel 1 uses endpoints 1–3; additional wheel channels can be added with Add a button.",
+    note: "Pressing the wheel switches, a double click sets full brightness, a triple click 20 %, and each notch you turn dims a step. These are channel 1's buttons. Channels 2 and 3 can do the same with Same on all channels, or get buttons of their own with Add a button.",
     /* Per channel: turned clockwise, turned anticlockwise, pressed. */
     keys: [
       { key: 0, ep: 3, label: "Wheel press", does: { short: ["toggle", 0], double: ["set", 100], triple: ["set", 20] },
@@ -254,6 +254,14 @@ export const remoteKind = (c: RemoteCard) =>
 export function remoteHeard(c: RemoteCard): number | null {
   const ms = c.buttons.map((b) => b.last_event_ms).filter((x): x is number => x !== null && x !== undefined);
   return ms.length ? Math.min(...ms) : null;
+}
+
+/* Buttons set up on another channel of a wheel than its first: they do nothing
+ * while the wheel does the same on all channels (mremote_button_ep). */
+export function otherChannelButtons(c: RemoteCard): ButtonDef[] {
+  if (c.device?.all_channels === undefined) return [];
+  const first = c.device.endpoints.slice(0, 3).map((e) => e.ep);
+  return c.buttons.filter((b) => b.ep !== null && !first.includes(b.ep));
 }
 
 /* What a device hangs off, by the name the device list shows: "the

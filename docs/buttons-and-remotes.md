@@ -78,8 +78,12 @@ local Thread network — each switch endpoint arrives as key `0` on its own endp
   wheel passes the rest on in bursts up to half a second apart, and each command fades over 0.6 s
   to bridge them. While it turns, a light's colour follows its curve only in large steps; a second
   after the last notch it gets the exact one. Counting follows
-  [ha-ikea-bilresa](https://github.com/Vituhlos/ha-ikea-bilresa). *Set up* creates channel 1's three buttons; additional wheel channels can be
-  added with *Add a button*.
+  [ha-ikea-bilresa](https://github.com/Vituhlos/ha-ikea-bilresa). *Set up* creates channel 1's three buttons.
+
+  The wheel's channel is easily switched by accident. *Same on all channels* on the remote's page
+  makes channels 2 and 3 act as channel 1: what they send arrives as endpoints 1–3, also in
+  `GET /api/remotes`, and buttons set up on endpoints 4–9 are kept but do nothing. It is off by
+  default, and then each channel can have buttons of its own, added with *Add a button*.
 
 The page shows the buttons of one remote as one card (`web/src/lib/remotes.ts` holds the table of
 known remotes). The API and the firmware still see one button per key/endpoint, at most

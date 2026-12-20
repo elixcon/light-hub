@@ -1,4 +1,5 @@
-/* Host tests for Matter Switch (0x003B) remote decoder (main/matter_switch.c). */
+/* Host tests for Matter Switch (0x003B) remote decoder (main/matter_switch.c), and
+ * for which endpoint's buttons a wheel's channels are for (main/mremote_db.c). */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -6,6 +7,8 @@
 #include <string.h>
 
 #include "matter_switch.h"
+#include "mremote-types.inc"
+#include "mremote-channels.inc"
 
 static int s_checks = 0;
 
@@ -159,8 +162,65 @@ static void test_simple_switches(void)
           "SwitchLatched ignored without LS feature");
 }
 
+/* An E2490 as it was read when paired: nine endpoints, three to a channel. */
+static zbc_mremote_t wheel(void)
+{
+    zbc_mremote_t r = { .in_use = true, .id = 1, .ep_count = 9 };
+    for (int i = 0; i < 9; i++) {
+        const bool press = i % 3 == 2;
+        r.eps[i] = (zbc_mswitch_ep_t){ .ep = (uint16_t)(i + 1), .feature_map = press ? 30 : 22,
+                                       .positions = 2, .multi_press_max = press ? 3 : 18 };
+    }
+    return r;
+}
+
+static void test_wheel_channels(void)
+{
+    zbc_mremote_t r = wheel();
+    check(mremote_has_channels(&r), "the E2490 has channels");
+    for (uint16_t ep = 1; ep <= 9; ep++) {
+        check(mremote_button_ep(&r, ep) == ep, "with the setting off every channel has its own buttons");
+    }
+
+    r.flags = ZBC_MREMOTE_FLAG_ICD | ZBC_MREMOTE_FLAG_THREAD | ZBC_MREMOTE_FLAG_ALL_CH;
+    static const uint16_t want[9] = { 1, 2, 3, 1, 2, 3, 1, 2, 3 };
+    for (uint16_t ep = 1; ep <= 9; ep++) {
+        check(mremote_button_ep(&r, ep) == want[ep - 1], "with it on they all use the first channel's");
+    }
+    check(mremote_button_ep(&r, 12) == 12, "an endpoint it does not have is left alone");
+
+    /* Where the endpoints are numbered otherwise, it is their order that counts. */
+    for (int i = 0; i < 9; i++) {
+        r.eps[i].ep = (uint16_t)(i + 11);
+    }
+    check(mremote_button_ep(&r, 11) == 11 && mremote_button_ep(&r, 15) == 12 && mremote_button_ep(&r, 19) == 13,
+          "other endpoint numbers map the same way");
+
+    /* Anything that is not three alike keeps its endpoints, whatever its flags say. */
+    r = wheel();
+    r.flags    = ZBC_MREMOTE_FLAG_ALL_CH;
+    r.ep_count = 3;
+    check(!mremote_has_channels(&r) && mremote_button_ep(&r, 3) == 3, "one channel is no channels");
+    r.ep_count = 8;
+    check(!mremote_has_channels(&r) && mremote_button_ep(&r, 5) == 5, "nor is a channel with an endpoint missing");
+    r = wheel();
+    r.flags               = ZBC_MREMOTE_FLAG_ALL_CH;
+    r.eps[5].feature_map &= ~MATTER_SW_FEAT_MSL;
+    check(!mremote_has_channels(&r) && mremote_button_ep(&r, 6) == 6, "nor channels that differ");
+
+    /* Six plain buttons, and a dual button. */
+    zbc_mremote_t plain = { .ep_count = 6, .flags = ZBC_MREMOTE_FLAG_ALL_CH };
+    for (int i = 0; i < 6; i++) {
+        plain.eps[i] = (zbc_mswitch_ep_t){ .ep = (uint16_t)(i + 1), .feature_map = 30, .multi_press_max = 2 };
+    }
+    check(!mremote_has_channels(&plain) && mremote_button_ep(&plain, 4) == 4, "six buttons are six buttons");
+    plain.ep_count = 2;
+    check(!mremote_has_channels(&plain), "the E2489 has no channels");
+}
+
 int main(void)
 {
+    test_wheel_channels();
     test_bilresa_dual_button();
     test_bilresa_scroll_wheel();
     test_simple_switches();

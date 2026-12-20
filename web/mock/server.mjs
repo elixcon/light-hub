@@ -22,6 +22,10 @@ const devices = [
     source: "matter", id: 2, node_id: "0000000000000007", remote_ep: 1, vendor_id: 0x117c, product_id: 0x4111, bridged: false, thread: true, verified: false, needs_pairing: false,
     ota: { protocol: "matter", software_version: 16777220, software_version_string: "1.0.4", hw_version: 1, has_requestor: true, update_possible: true, read_s_ago: 60, queried_s_ago: null },
     endpoints: [{ ep: 1, device_id: 0, features: ["onoff", "brightness", "color_temp"], on: true, brightness_pct: 70, kelvin: 2700, min_kelvin: 2200, max_kelvin: 4000, hue: null, sat: null, color_mode: "color_temp", curves: { level: false, chroma: false }, input_pct: null }] },
+  /* A Matter wheel with three channels, each turned up, turned down and pressed. */
+  { ieee: "0x025a424352000001", short_addr: null, name: "BILRESA scroll wheel", manufacturer: "IKEA of Sweden", model: "BILRESA scroll wheel", online: true, last_seen_s_ago: 30, lqa: null, rssi: null, child: null, parent: null,
+    source: "matter", id: 1, node_id: "0000000000000009", vendor_id: 0x117c, product_id: 0x8000, icd: true, thread: true, needs_pairing: false, ota: null, all_channels: false,
+    endpoints: [1, 2, 3, 4, 5, 6, 7, 8, 9].map((ep) => ({ ep, device_id: 15, features: ep % 3 ? ["switch", "scroll"] : ["switch"], switch_multi_press_max: ep % 3 ? 18 : 3, switch_feature_map: ep % 3 ? 22 : 30 })) },
 ];
 /* A pairing walks through the firmware's steps, a second or so each. */
 const PAIR_STEPS = ["find", "pase", "arm", "csr", "root", "noc", "case", "complete", "read"];
@@ -374,7 +378,7 @@ http.createServer(async (req, res) => {
       }
       return json(res, 202, { ok: true });
     }
-    if (m === "PATCH") { const d = devices.find((x) => x.ieee === ieee); const b = await body(req); if (d && b.name !== undefined) d.name = b.name; return json(res, 200, { ok: true }); }
+    if (m === "PATCH") { const d = devices.find((x) => x.ieee === ieee); const b = await body(req); if (d && b.name !== undefined) d.name = b.name; if (d?.all_channels !== undefined && b.all_channels !== undefined) d.all_channels = b.all_channels; return json(res, 200, { ok: true }); }
     if (m === "DELETE") { const i = devices.findIndex((x) => x.ieee === ieee); if (i >= 0) devices.splice(i, 1); return json(res, 200, { ok: true }); }
   }
   if (p[0] === "api" && p[1] === "groups") {

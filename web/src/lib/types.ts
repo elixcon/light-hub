@@ -151,6 +151,9 @@ export interface Device {
   verified?: boolean;
   icd?: boolean;
   needs_pairing?: boolean;
+  /* A Matter wheel with channels (IKEA BILRESA): whether the others act as the
+   * first. Absent on any other device. */
+  all_channels?: boolean;
 }
 
 export interface DeviceOta {

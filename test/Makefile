@@ -57,7 +57,7 @@ TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant t
 REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed nudged levels matter slug \
            authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
-           bdb-types bdb-table dev-types devrow radio-mux srp-txt tota-admit thread-dnssd \
+           bdb-types bdb-table mremote-types mremote-channels dev-types devrow radio-mux srp-txt tota-admit thread-dnssd \
            grad-check strip effects ws-encode
 INCS     = $(REGIONS:%=%.inc)
 
@@ -118,6 +118,8 @@ FROM_idf-ver      = ../main/ota.c
 FROM_variant      = ../main/ota.c
 FROM_bdb-types    = ../main/button_db.h
 FROM_bdb-table    = ../main/button_db.c
+FROM_mremote-types    = ../main/mremote_db.h
+FROM_mremote-channels = ../main/mremote_db.c
 FROM_dev-types    = ../main/device_db.h
 FROM_devrow       = ../main/device_db.c
 FROM_radio-mux    = ../components/ieee802154/esp_ieee802154_mux.c
@@ -338,7 +340,7 @@ test_ramp: test_ramp.c ramp.inc cwww.inc pchip.inc ../main/light_math.h
 test_remote: test_remote.c ../main/remote.c ../main/remote.h ../main/node_proto.h
 	@$(CC) $(CFLAGS) -I../main -o $@ test_remote.c ../main/remote.c
 
-test_mctl_switch: test_mctl_switch.c ../main/matter_switch.c ../main/matter_switch.h ../main/remote.h
+test_mctl_switch: test_mctl_switch.c mremote-types.inc mremote-channels.inc ../main/matter_switch.c ../main/matter_switch.h ../main/remote.h
 	@$(CC) $(CFLAGS) -I../main -o $@ test_mctl_switch.c ../main/matter_switch.c
 
 test_thread_ota: test_thread_ota.c tota-admit.inc ota-redir.inc ../main/matter_ota_file.c ../main/matter_ota_file.h

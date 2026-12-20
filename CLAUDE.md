@@ -231,7 +231,8 @@ interval, so the lamp keeps moving and a lost frame is repaired by the next one.
 
 Everything model-specific about a Zigbee remote lives in `remote.c` (decoding by model via
 `remote_model()`), Matter Generic Switch decoding lives in `matter_switch.c` (where each switch
-endpoint arrives as key `0` on its own Matter endpoint), and `web/src/lib/remotes.ts` mirrors both
+endpoint arrives as key `0` on its own Matter endpoint; a wheel's other channels arrive as its first
+when `all_channels` is set, `mremote_button_ep`), and `web/src/lib/remotes.ts` mirrors both
 layouts. Each entry must follow the frames/events the device actually sends or its specification /
 zigbee2mqtt converter.
 

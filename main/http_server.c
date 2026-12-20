@@ -791,6 +791,9 @@ static cJSON *mremote_to_json(const zbc_mremote_t *rem, int64_t now)
     cJSON_AddNumberToObject(d, "product_id", rem->product_id);
     const bool on_thread = (rem->flags & ZBC_MREMOTE_FLAG_THREAD) || mctl_node_is_thread(rem->node_id);
     cJSON_AddBoolToObject(d, "icd", (rem->flags & ZBC_MREMOTE_FLAG_ICD) != 0);
+    if (mremote_has_channels(rem)) {
+        cJSON_AddBoolToObject(d, "all_channels", (rem->flags & ZBC_MREMOTE_FLAG_ALL_CH) != 0);
+    }
     cJSON_AddBoolToObject(d, "thread", on_thread);
     cJSON_AddBoolToObject(d, "needs_pairing", mctl_running() && !mctl_has_fabric());
 
@@ -1174,18 +1177,36 @@ static esp_err_t device_patch(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN]
     if (!json) {
         return ESP_FAIL;
     }
-    const char *name = name_from_json(json);
-    if (!name) {
-        cJSON_Delete(json);
-        return send_error(req, "400 Bad Request", "name is required");
-    }
     const uint16_t light_id   = zbc_light_id_from_ieee(ieee);
     const uint16_t mlight_id  = zbc_mlight_id_from_ieee(ieee);
     const uint16_t mremote_id = zbc_mremote_id_from_ieee(ieee);
-    esp_err_t      err        = light_id     ? light_db_rename(light_id, name)
-                                : mlight_id  ? mlight_db_rename(mlight_id, name)
-                                : mremote_id ? mremote_db_rename(mremote_id, name)
-                                             : device_db_rename(ieee, name);
+    /* A wheel's setting, with or without a name beside it. */
+    const cJSON *all = cJSON_GetObjectItem(json, "all_channels");
+    if (all && !cJSON_IsBool(all)) {
+        cJSON_Delete(json);
+        return send_error(req, "400 Bad Request", "all_channels is true or false");
+    }
+    const char *name = name_from_json(json);
+    if (!name && (!all || cJSON_GetObjectItem(json, "name"))) {
+        cJSON_Delete(json);
+        return send_error(req, "400 Bad Request", "name is required");
+    }
+    if (all) {
+        const esp_err_t set = mremote_id ? mremote_db_set_all_channels(mremote_id, cJSON_IsTrue(all))
+                                         : ESP_ERR_NOT_SUPPORTED;
+        if (set != ESP_OK) {
+            cJSON_Delete(json);
+            return set == ESP_ERR_NOT_FOUND ? send_error(req, "404 Not Found", "unknown device")
+                   : set == ESP_ERR_NOT_SUPPORTED
+                       ? send_error(req, "409 Conflict", "only a wheel with channels has this setting")
+                       : send_error(req, "500 Internal Server Error", "could not store the setting");
+        }
+    }
+    esp_err_t err = !name        ? ESP_OK
+                    : light_id   ? light_db_rename(light_id, name)
+                    : mlight_id  ? mlight_db_rename(mlight_id, name)
+                    : mremote_id ? mremote_db_rename(mremote_id, name)
+                                 : device_db_rename(ieee, name);
     cJSON_Delete(json);
 
     if (err == ESP_ERR_NOT_FOUND) {
