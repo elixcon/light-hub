@@ -206,7 +206,7 @@ a Wi-Fi device, and only the controller side talks to Thread.
 
 ## Zigbee SDK version
 
-The firmware is built against esp-zigbee-lib 2.0.5 (ESP-IDF 6.0.x), whose API is the `ezb_*` family.
+The firmware is built against esp-zigbee-lib 2.1.1 (ESP-IDF 6.0.x), whose API is the `ezb_*` family.
 Most Zigbee material online still shows the 1.x `esp_zb_*` API, which does not apply here. The
 reference is the headers in `managed_components/espressif__esp-zigbee-lib/include/ezbee/`.
 
