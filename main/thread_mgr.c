@@ -512,6 +512,21 @@ esp_err_t thread_mgr_get_dataset_tlvs(uint8_t *buf, size_t *len_inout)
     return ESP_OK;
 }
 
+/* >>> host-test region: thread-move <<< */
+/* The timestamps for a channel move. When its delay ends, OpenThread takes a
+ * Pending Dataset only if its active timestamp is newer than the one in use, and
+ * drops it without a word otherwise. A move asked for while another is still
+ * pending therefore counts on from that one: counted from the Active Dataset
+ * alone, both had the same timestamp, the second was dropped, and Thread stayed
+ * on the first move's channel. */
+static void move_timestamps(uint64_t active, bool pending, uint64_t pend_active, uint64_t pend_ts,
+                            uint64_t *out_active, uint64_t *out_pending)
+{
+    *out_active  = (pending && pend_active > active ? pend_active : active) + 1;
+    *out_pending = (pending && pend_ts > active ? pend_ts : active) + 1;
+}
+/* >>> end host-test region: thread-move <<< */
+
 esp_err_t thread_mgr_migrate_channel(uint8_t new_ch, uint32_t delay_ms)
 {
     if (!s_active || new_ch < 11 || new_ch > 26) {
@@ -525,16 +540,20 @@ esp_err_t thread_mgr_migrate_channel(uint8_t new_ch, uint32_t delay_ms)
     otError err = otDatasetGetActive(inst, &ds);
     if (err == OT_ERROR_NONE) {
         uint8_t old_ch = ds.mChannel;
-        uint64_t next_pend = ds.mActiveTimestamp.mSeconds + 1;
         otOperationalDataset cur_pend;
-        if (otDatasetGetPending(inst, &cur_pend) == OT_ERROR_NONE &&
-            cur_pend.mComponents.mIsPendingTimestampPresent &&
-            cur_pend.mPendingTimestamp.mSeconds >= next_pend) {
-            next_pend = cur_pend.mPendingTimestamp.mSeconds + 1;
-        }
+        const bool pending = otDatasetGetPending(inst, &cur_pend) == OT_ERROR_NONE &&
+                             cur_pend.mComponents.mIsPendingTimestampPresent &&
+                             cur_pend.mComponents.mIsActiveTimestampPresent;
+        uint64_t next_active, next_pend;
+        move_timestamps(ds.mActiveTimestamp.mSeconds, pending,
+                        pending ? cur_pend.mActiveTimestamp.mSeconds : 0,
+                        pending ? cur_pend.mPendingTimestamp.mSeconds : 0, &next_active, &next_pend);
+        /* An earlier move's target: Thread arriving there on the way must not
+         * lock the radio to it. */
+        s_pending_lock_ch = 0;
         esp_ieee802154_mux_set_transition_channel(old_ch, new_ch);
         ds.mChannel = new_ch;
-        ds.mActiveTimestamp.mSeconds++;
+        ds.mActiveTimestamp.mSeconds = next_active;
         ds.mComponents.mIsActiveTimestampPresent = true;
         ds.mPendingTimestamp.mSeconds = next_pend;
         ds.mPendingTimestamp.mTicks   = 0;
