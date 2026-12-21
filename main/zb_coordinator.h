@@ -61,6 +61,10 @@ typedef struct {
     uint32_t cmd_retried_later;
     uint32_t went_quiet;        /* a lamp stopped answering; its state is unknown */
     uint32_t corrections;       /* a lamp was somewhere it had not been asked to be */
+    /* Neighbours whose Link Status went missing: kept because they still
+     * acknowledged our frames, and asked something so that they would. */
+    uint32_t links_kept;
+    uint32_t links_asked;
     uint32_t gate_timeouts;     /* a delivery confirmation never arrived at all */
     uint32_t slots_short;       /* more endpoints commanded at once than there are slots */
     /* Frames devices sent on their own - reports, a remote's commands - counted

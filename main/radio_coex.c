@@ -47,6 +47,54 @@ static volatile uint32_t s_tx_cca_busy;
 static volatile uint32_t s_tx_other;
 static volatile uint32_t s_rx;
 
+/* >>> host-test region: acks <<< */
+/* When each short address last acknowledged a frame of ours itself, for
+ * radio_coex_acked_ago_us. The one longest ago gives way to a new one. */
+#define ACK_ROWS 32
+typedef struct {
+    uint32_t at;           /* esp_timer time in units of 1.024 ms, never 0 */
+    uint16_t addr;
+} ack_row_t;
+
+static IRAM_ATTR void acks_note(ack_row_t rows[ACK_ROWS], const uint8_t *frame, int64_t now_us)
+{
+    /* Ack requested, and a short destination: length, frame control (2),
+     * sequence, PAN (2), destination (2). */
+    if (frame[0] < 9 || !(frame[1] & 0x20) || ((frame[2] >> 2) & 3) != 2) {
+        return;
+    }
+    const uint16_t addr = (uint16_t)(frame[6] | frame[7] << 8);
+    const uint32_t now  = (uint32_t)(now_us >> 10) | 1u;
+    int            row  = 0;
+    for (int i = 0; i < ACK_ROWS; i++) {
+        if (rows[i].at && rows[i].addr == addr) {
+            row = i;
+            break;
+        }
+        if (!rows[i].at || (rows[row].at && now - rows[i].at > now - rows[row].at)) {
+            row = i;
+        }
+    }
+    rows[row].addr = addr;
+    rows[row].at   = now;
+}
+
+/* -1 when it never has, as far as the table knows. */
+static int64_t acks_ago_us(const ack_row_t rows[ACK_ROWS], uint16_t addr, int64_t now_us)
+{
+    for (int i = 0; i < ACK_ROWS; i++) {
+        if (rows[i].at && rows[i].addr == addr) {
+            const uint32_t gone = ((uint32_t)(now_us >> 10) | 1u) - rows[i].at;
+            return (int64_t)gone << 10;
+        }
+    }
+    return -1;
+}
+/* >>> end host-test region: acks <<< */
+
+/* Written by the radio ISR, under s_mux. */
+static ack_row_t s_acks[ACK_ROWS];
+
 /* >>> host-test region: listen-window <<< */
 /* The listening window after a send - see radio_coex.h. 25 ms holds a device's
  * four tries, about 20 ms. Windows may take a fifth of the time, with half a
@@ -145,6 +193,14 @@ static void listen_end_cb(void *arg)
         }
     }
     portEXIT_CRITICAL(&s_mux);
+}
+
+int64_t radio_coex_acked_ago_us(uint16_t short_addr)
+{
+    portENTER_CRITICAL(&s_mux);
+    const int64_t ago = acks_ago_us(s_acks, short_addr, esp_timer_get_time());
+    portEXIT_CRITICAL(&s_mux);
+    return ago;
 }
 
 /* Radio ISR, a frame of ours sent and acknowledged. The driver goes back to
@@ -249,6 +305,9 @@ IRAM_ATTR void __wrap_esp_ieee802154_transmit_done(const uint8_t *frame, const u
                                                    esp_ieee802154_frame_info_t *ack_frame_info)
 {
     s_tx_done++;
+    portENTER_CRITICAL_ISR(&s_mux);
+    acks_note(s_acks, frame, esp_timer_get_time());
+    portEXIT_CRITICAL_ISR(&s_mux);
     listen_after(frame);
     __real_esp_ieee802154_transmit_done(frame, ack, ack_frame_info);
 }

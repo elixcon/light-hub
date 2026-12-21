@@ -135,6 +135,8 @@ static cJSON *zb_radio_json(void)
     cJSON_AddNumberToObject(r, "cmd_retried_later", rs.cmd_retried_later);
     cJSON_AddNumberToObject(r, "went_quiet", rs.went_quiet);
     cJSON_AddNumberToObject(r, "corrections", rs.corrections);
+    cJSON_AddNumberToObject(r, "links_kept", rs.links_kept);
+    cJSON_AddNumberToObject(r, "links_asked", rs.links_asked);
     cJSON_AddNumberToObject(r, "gate_timeouts", rs.gate_timeouts);
     cJSON_AddNumberToObject(r, "slots_short", rs.slots_short);
     cJSON_AddNumberToObject(r, "frames_heard", rs.frames_heard);

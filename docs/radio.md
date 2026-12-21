@@ -105,6 +105,10 @@ cmd_retried_later  a command nothing had delivered was sent again a while later
                    had already been gone for five minutes
 went_quiet         a lamp stopped answering, so its state is unknown
 corrections        a lamp was somewhere it had not been asked to be
+links_kept         a neighbouring lamp's periodic broadcasts went missing, but it
+                   still acknowledged frames, so its link was kept. Without
+                   that the stack holds everything for the lamp for up to 20 s
+links_asked        reads sent to such a lamp to see whether it is there
 gate_timeouts      a delivery confirmation never arrived at all
 slots_short        more lamps were commanded at once than the coordinator has
                    slots for, so one went out unsequenced or lost its read-back

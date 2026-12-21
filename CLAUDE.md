@@ -206,6 +206,15 @@ device has been gone for less than `ZBC_UNREACH_OUTAGE_US`; after that it is one
 mirrors this in `web/src/lib/state.svelte.ts`: an optimistic `pending` value clears on exact
 agreement or after `PENDING_TTL_MS`.
 
+### A neighbour that acknowledges is there
+
+The stack takes a router for a neighbour only while its Link Status broadcasts arrive, and Wi-Fi hides
+many. After four missed in a row it sends that lamp nothing until one gets through (56 s with every
+broadcast lost), and once, after an update, it sent nothing until the first had. `near_work` in `zb_coordinator.c` looks at the neighbour table every five seconds: one
+that has acknowledged a frame of ours at the MAC within 15 s (`radio_coex_acked_ago_us`) has its age
+set back, any other is asked something small first (`test_near`). It uses `ezb_nwk_set_neighbor_info`,
+a certification utility of the library: recheck it on an upgrade.
+
 ### Commands go through a per-endpoint gate
 
 Every state-changing Zigbee command is a `zbc_cmd_t` that passes through a gate with two channels

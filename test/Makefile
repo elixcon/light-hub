@@ -49,7 +49,7 @@ SRC_CONV   = ../updater/main/convert.c
 
 TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant test_gate test_settle test_sweep test_zremote test_remote test_matter test_slug \
            test_unlock test_btnstep test_authkey test_switchpoint test_prewarm test_lightaddr test_cwww test_ramp test_updater test_convert test_mdns_mini test_httpd_mini \
-           test_sun test_tz test_ntc test_alstate test_thread_move test_listen test_linkgap test_reach test_zbota test_fadein \
+           test_sun test_tz test_ntc test_alstate test_thread_move test_listen test_near test_linkgap test_reach test_zbota test_fadein \
            test_mctl_gate test_mctl_disc test_clause test_parent test_crash test_ent test_stream test_wled \
            test_config_backup test_idfver test_motion test_delayed test_nudged test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch \
            test_thread_ota test_thread_dnssd \
@@ -57,7 +57,7 @@ TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant t
 REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed nudged levels matter slug \
            authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
-           bdb-types bdb-table mremote-types mremote-channels dev-types devrow radio-mux srp-txt tota-admit thread-dnssd thread-move listen-window \
+           bdb-types bdb-table mremote-types mremote-channels dev-types devrow radio-mux srp-txt tota-admit thread-dnssd thread-move listen-window acks near \
            grad-check strip effects ws-encode
 INCS     = $(REGIONS:%=%.inc)
 
@@ -109,6 +109,8 @@ FROM_tota-admit   = ../main/thread_ota.cpp
 FROM_thread-dnssd = ../main/thread_mgr.c
 FROM_thread-move  = ../main/thread_mgr.c
 FROM_listen-window = ../main/radio_coex.c
+FROM_acks         = ../main/radio_coex.c
+FROM_near         = $(SRC)
 FROM_mctl-gate    = $(SRC_MCTL)
 FROM_mctl-disc    = $(SRC_MPAIR)
 FROM_crash-scan   = ../main/crash_log.c
@@ -349,6 +351,9 @@ test_thread_ota: test_thread_ota.c tota-admit.inc ota-redir.inc ../main/matter_o
 	@$(CC) $(CFLAGS) -I../main -o $@ test_thread_ota.c ../main/matter_ota_file.c
 
 test_thread_move: test_thread_move.c thread-move.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_near: test_near.c acks.inc near.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_listen: test_listen.c listen-window.inc

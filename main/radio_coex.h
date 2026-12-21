@@ -79,3 +79,8 @@ void radio_coex_start(void);
 void radio_coex_stop(void);
 
 void radio_coex_get_stats(radio_coex_stats_t *out);
+
+/* How long ago this short address acknowledged a Zigbee frame of ours itself,
+ * at the MAC: proof that the link to it works both ways. -1: not that it is
+ * known of. */
+int64_t radio_coex_acked_ago_us(uint16_t short_addr);
