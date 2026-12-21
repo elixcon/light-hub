@@ -156,7 +156,19 @@ frames are Zigbee's. Thread's are in `thread.radio_mux` (`tx_ok_thread`, `tx_fai
 
 The coordinator's sends bid for the antenna one step above its listening. In testing that took
 `tx_coex` from over a third of sends to a few percent without slowing Wi-Fi. Listening stays at the
-lowest priority, because raising it starves Wi-Fi.
+lowest priority, because raising it for good starves Wi-Fi.
+
+The exception is a window of 25 ms after each acknowledged Zigbee send, when the device's answer is
+due and listening bids highest. Without it Wi-Fi often has the antenna just then, and the device
+repeats a lost answer only after 1.6 s. In testing, with 7 reads and 3 web requests a second, 27 % of
+answers came late without the window and 2 % with it. The windows may take at most a fifth of the
+time, so that Wi-Fi keeps working under constant Zigbee traffic. The page then takes a few tenths of
+a second longer for one request in twenty.
+
+- `listen_opened` counts these windows, and `listen_capped` the sends that got none because the fifth
+  was used up.
+
+The window does nothing for a frame the device sends unasked, such as a remote's press.
 
 All of these are counts, not rates. Sample twice and divide by the uptime in between. A rate that
 climbs after moving a lamp, changing the channel or changing a radio setting is the measurement

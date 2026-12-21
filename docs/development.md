@@ -177,8 +177,10 @@ failure.
   boot and the Zigbee network forms while Wi-Fi never finds an access point; start it later and
   Wi-Fi connects while the Zigbee network never forms. The updater calls it too, although it has no
   Zigbee, because without it the updater's Wi-Fi hears nothing after a hardware reset.
-- Leave the 802.15.4 coexistence priorities alone. Raising `txrx` above the IDF default starves
-  Wi-Fi so badly that a SoftAP stops beaconing.
+- Leave the 802.15.4 coexistence priorities alone. Raising `txrx` above the IDF default for good
+  starves Wi-Fi so badly that a SoftAP stops beaconing and a station loses its access point until the
+  next restart. `radio_coex.c` raises it only while sending, during an energy scan, and for 25 ms
+  after a send, within a capped share of the time.
 - `CONFIG_ESP_PHY_RF_CAL_FULL`: stored partial calibration data can go stale and leave the receiver
   deaf while the transmitter still works. Scans return nothing, though a phone a metre away can
   still talk to the SoftAP.
@@ -222,7 +224,7 @@ main/
   thread_mgr.c       OpenThread FTD Leader, local SRP + DNS-SD server (including hub self-advertisement), channel sync
   antenna.c          powers the antenna switch of a board that has one (a setting)
   radio_ed.c         restarts an energy scan the 802.15.4 driver never finishes
-  radio_coex.c       frame-level 802.15.4 counters and TX/TX_AT coexistence priority
+  radio_coex.c       frame-level 802.15.4 counters, the send priority and the listening window after a send
   settings.c         global preferences, persisted in NVS
   crash_log.c        the last crash: registers, task and stack, kept for the next boot
   device_db.c        device registry, keyed by IEEE address, a record per device in NVS

@@ -169,6 +169,8 @@ static cJSON *zb_radio_json(void)
     cJSON_AddNumberToObject(mac, "rx_coex", cx.rx_coex);
     cJSON_AddNumberToObject(mac, "rx_ack_coex", cx.rx_ack_coex);
     cJSON_AddNumberToObject(mac, "tx_ack_coex", cx.tx_ack_coex);
+    cJSON_AddNumberToObject(mac, "listen_opened", cx.listen_opened);
+    cJSON_AddNumberToObject(mac, "listen_capped", cx.listen_capped);
     cJSON_AddNumberToObject(mac, "tx_requests", ed.tx_requests);
     cJSON_AddNumberToObject(mac, "tx_request_errors", ed.tx_request_errors);
     return r;

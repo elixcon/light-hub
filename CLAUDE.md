@@ -309,7 +309,11 @@ old divider.
 ### Shared radio
 
 Wi-Fi and Zigbee share one antenna. `esp_coex_wifi_i154_enable()` must be called (the updater
-calls it too). Leave the 802.15.4 coexistence priorities at their defaults, and keep
+calls it too). Leave the 802.15.4 coexistence priorities at their defaults outside `radio_coex.c`:
+listening raised for good cuts Wi-Fi off until a restart. That file raises them for a send, an energy
+scan, and 25 ms of listening after each acknowledged Zigbee send, when the answer is due. Those
+windows are capped at a fifth of the time (`listen_open`, host-tested by `test_listen`), and without
+a timer to end one it does not open. Keep
 `CONFIG_ESP_PHY_RF_CAL_FULL`, channels 1-13 and `CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP`.
 `docs/development.md` explains each one.
 
