@@ -1264,7 +1264,7 @@ static void neighbour_table_result(const ezb_zdo_nwk_mgmt_lqi_req_result_t *resu
         /* Link quality: a lamp that answers only sometimes is usually a radio
          * fault, not a software one. */
         ESP_LOGI(TAG, "Neighbour 0x%04x lqa %u/255%s", n->nwk_addr, n->lqa,
-                 n->lqa < 100 ? " - weak, expect dropped commands" : "");
+                 n->lqa <= 64 ? " - weak, expect dropped commands" : "");
         /* Also on the device row, so the API can report it. */
         device_db_set_lqa(ieee, n->lqa);
         /* The same fact the announcement carries, for a device that joined
@@ -7808,6 +7808,14 @@ static size_t ent_pack_sync(uint32_t counter, uint8_t out[6])
     return 6;
 }
 
+/* The link cost a neighbour's LQI stands for, 1 (best) to 7, as Zigbee's
+ * incoming cost: what the stack works out itself (nwk_lqa_2_cost in
+ * esp-zigbee-lib 2.1.1, whose LQI scale is lower than 2.0's). */
+static uint8_t ent_lqi_cost(uint8_t lqi)
+{
+    return lqi > 192 ? 1 : lqi > 128 ? 2 : lqi > 96 ? 3 : lqi > 64 ? 4 : lqi > 32 ? 5 : lqi > 16 ? 6 : 7;
+}
+
 /* >>> end host-test region: ent-frame <<< */
 
 _Static_assert(ZB_ENT_MAX_LAMPS == ZBC_ENT_LAMPS_MAX, "the request and the frame disagree on lamps per frame");
@@ -7987,13 +7995,6 @@ esp_err_t zb_ent_begin(const zb_ent_lamp_t *lamps, uint8_t n)
     ent_unlock();
     ESP_LOGI(TAG, "Entertainment: stream to %u lamp(s) through 0x%04x", n, addr[0]);
     return ESP_OK;
-}
-
-/* The link cost a neighbour's LQI stands for, 1 (best) to 7, as Zigbee's
- * incoming cost: what the stack would have worked out itself. */
-static uint8_t ent_lqi_cost(uint8_t lqi)
-{
-    return lqi >= 200 ? 1 : lqi >= 150 ? 2 : lqi >= 100 ? 3 : lqi >= 70 ? 5 : 7;
 }
 
 /* Keeps the first lamp a neighbour while it streams. A router stays one only

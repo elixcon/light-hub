@@ -112,6 +112,15 @@ int main(void)
      * plus the frame stays within the ~82 bytes Philips' design assumes. */
     expect_u("ten lamps fit", 5 + ZBC_ENT_HDR_LEN + ZBC_ENT_LAMPS_MAX * ZBC_ENT_REC_LEN <= 82, 1);
 
+    /* The library's own steps (nwk_lqa_2_cost, esp-zigbee-lib 2.1.1). */
+    const struct { uint8_t lqi, cost; } lc[] = {
+        { 0, 7 }, { 16, 7 }, { 17, 6 }, { 32, 6 }, { 33, 5 }, { 64, 5 }, { 65, 4 }, { 96, 4 },
+        { 97, 3 }, { 128, 3 }, { 129, 2 }, { 192, 2 }, { 193, 1 }, { 255, 1 },
+    };
+    for (size_t i = 0; i < sizeof(lc) / sizeof(lc[0]); i++) {
+        expect_u("link cost", ent_lqi_cost(lc[i].lqi), lc[i].cost);
+    }
+
     if (failures) {
         printf("\n%d of %d checks failed\n", failures, checks);
         return 1;
