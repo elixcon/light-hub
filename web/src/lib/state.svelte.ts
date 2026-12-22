@@ -5,6 +5,7 @@ import { SvelteMap } from "svelte/reactivity";
 import { api, post } from "./api.ts";
 import { toast } from "./toast.svelte.ts";
 import { pollGap, BUSY_POLL } from "./poll.ts";
+import { commandQueue } from "./commands.ts";
 import type { Device, Endpoint, Group, ButtonDef, RemoteEvent, Status, StateResponse, StateBusy, StateUnchanged, AuthState } from "./types.ts";
 
 export const app = $state({
@@ -45,9 +46,6 @@ let bootVersion: string | null = null;
  * carry are moved along here, since the server is not asked for them. */
 let rev: string | null = null;
 let dataAt = 0;
-/* One throttle per path: a shared timer would let a move on any slider cancel
- * the trailing send of every other, losing the value one finger stopped on. */
-const throttles = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>();
 let offEpoch = 0;                /* bumped on every explicit switch; stale nudges check it */
 let onAuth: ((a: AuthState) => void) | null = null;
 const statusHooks: ((s: Status) => void)[] = [];
@@ -95,47 +93,25 @@ export const findGroup = (id: number) => data.groups.find((g) => g.id === id);
  * the size of the group. */
 export const groupInterval = (g: Group) => Math.min(600, 150 + 60 * g.members.length);
 
-/* One command on the wire at a time.
- *
- * Two fetches issued close together can reach the coordinator in either order -
- * different sockets, and nothing promises the order they are serviced in. A
- * level arriving after an off turns the lamp straight back on, so the order the
- * user meant has to be the order the coordinator sees. The chain swallows
- * failures so one bad command cannot wedge the queue, while the promise handed
- * back still rejects so callers can report it. */
-let cmdChain: Promise<unknown> = Promise.resolve();
-export function sendCommand(path: string, payload: unknown): Promise<unknown> {
-  const run = cmdChain.catch(() => {}).then(() => post(path, payload));
-  cmdChain = run.catch(() => {});
-  return run;
-}
+/* One command on the wire at a time - see commands.ts. The promise rejects when
+ * the coordinator refuses, so callers can report it. */
+const commands = commandQueue(post);
+export const sendCommand = (path: string, payload: unknown): Promise<unknown> => commands.send(path, payload);
 
 /* Dragging a slider would otherwise fire a request per pixel. Send at most one
  * every `every` ms, and always send the value the finger stopped on. */
-export function sendThrottled(path: string, payload: unknown, every = 120) {
-  const now = Date.now();
-  const t = throttles.get(path) ?? { at: 0 };
-  throttles.set(path, t);
-  clearTimeout(t.timer);
-  t.timer = undefined;
-  if (now - t.at > every) {
-    t.at = now;
-    sendCommand(path, payload).catch((err) => toast(err.message));
-  } else {
-    t.timer = setTimeout(() => {
-      t.at = Date.now();
-      t.timer = undefined;
-      sendCommand(path, payload).catch(() => {});
-    }, every);
-  }
-}
+export const sendThrottled = (path: string, payload: unknown, every = 120) =>
+  commands.slide(path, payload, every, (err) => toast(err.message));
+
+/* Whether a slider's value for this path has still to go out. */
+export const throttledWaiting = (path: string) => commands.sliding(path);
 
 /* A drag leaves a trailing send queued so the value the finger stopped on always
  * arrives. Switching a light off inside that window would otherwise let the
  * trailing level command land after the off - and move-to-level turns the lamp
  * back on. An explicit on/off is the newer intent, so it cancels the tail. */
 export function cancelThrottled() {
-  for (const t of throttles.values()) { clearTimeout(t.timer); t.timer = undefined; }
+  commands.cancelSliders();
   offEpoch++;
 }
 

@@ -2,6 +2,7 @@
 	/* Everything about one lamp on one page, with its response - the reason
 	 * this device exists - at the top. The test slider under the editor drives
 	 * the lamp and marks where on the curve and the path it is. */
+	import { untrack } from "svelte";
 	import * as Card from "$lib/components/ui/card";
 	import { Button } from "$lib/components/ui/button";
 	import { Input } from "$lib/components/ui/input";
@@ -24,12 +25,13 @@
 	import MatterExposeRow from "$lib/components/MatterExposeRow.svelte";
 	import { isNode } from "$lib/utils.ts";
 	import { data, pending, key, value, epPct, isRemoteEp, findEp, findGroup, refresh, schedule, seenIeee,
-		setOnOff, setLevel, sendCommand, sendThrottled, setPending, getOffEpoch } from "$lib/state.svelte.ts";
+		setOnOff, setLevel, sendCommand, sendThrottled, throttledWaiting, setPending, getOffEpoch } from "$lib/state.svelte.ts";
 	import { api, post, patch, del } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
 	import { navigate } from "$lib/router.svelte.ts";
 	import { agoS, hex4 } from "$lib/format.ts";
+	import { saver } from "$lib/saver.ts";
 	/* The neighbour scan's lqa and, from the frames the device itself sent, the
 	 * receiving side: RSSI and how many of its frames never arrived. */
 	const linkText = (d: Device) => {
@@ -88,15 +90,34 @@
 	});
 	$effect(() => { if (tabs.length && !tabs.some(([id]) => id === c.tab)) c.tab = tabs[0][0]; });
 
-	async function load() {
-		const id = `${ieee}/${ep}`;
-		if (c.loaded === id || !e || node) return;
-		c.loaded = id;
+	/* Which light the page is on, for an answer that comes when it no longer is.
+	 * Not the props themselves: they are read from the route, which by then may
+	 * name no light at all. */
+	let shown = "";
+	const curveSaver = saver(400), mixSaver = saver(400);
+	$effect(() => {
+		shown = `${ieee}/${ep}`;
+		return () => { shown = ""; curveSaver.flush(); mixSaver.flush(); };
+	});
+
+	/* `loaded` names the light whose curves are here, and nothing is edited or
+	 * saved before that: a save writes both curves, so one made without having
+	 * read them would erase what the light has. */
+	const ready = $derived(c.loaded === `${ieee}/${ep}`);
+	const present = $derived(!!e);
+	async function load(id: string, ieee: string, ep: number, complain = true) {
 		try {
 			const cs = await api(`/api/devices/${ieee}/ep/${ep}/curves`);
+			if (shown !== id) return;
 			c.level = cs.level ? cs.level.points : null;
 			c.path = cs.chroma ? cs.chroma.stops : null;
-		} catch (err: any) { toast(err.message); return; }
+			c.loaded = id;
+		} catch (err: any) {
+			if (shown !== id) return;
+			if (complain) toast(err.message);
+			setTimeout(() => { if (shown === id) load(id, ieee, ep, false); }, 3000);
+			return;
+		}
 		/* The other lamps in this light's groups, so their ramps can be drawn behind
 		 * the one being edited - a room is designed by how the curves overlap. */
 		const peers: { ieee: string; ep: number; name: string }[] = [];
@@ -114,9 +135,17 @@
 				pc.push({ name: m.name, points: r.level ? r.level.points : [[1, 1], [100, 100]] });
 			} catch { /* a peer we cannot read simply is not drawn */ }
 		}
-		c.peers = pc;
+		if (shown === id) c.peers = pc;
 	}
-	$effect(() => { load(); });
+	$effect(() => {
+		const id = `${ieee}/${ep}`, at = [ieee, ep] as const;
+		if (!present || node) return;
+		untrack(() => {
+			if (c.loaded === id) return;
+			c.loaded = ""; c.level = null; c.path = null; c.peers = []; c.sel = 0;
+			load(id, ...at);
+		});
+	});
 
 	const ensureLevel = () => (c.level ??= defaultLevel());
 	const ensurePath = () => (c.path ??= defaultPath(canCt, minK, maxK));
@@ -126,29 +155,31 @@
 	/* Saves and then re-applies the current brightness, so the lamp follows the
 	 * curve as it is edited. There is no Cancel: the change goes to the light and
 	 * the light is the record of it. */
-	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 	function saveCurves() {
+		if (!ready) return;
+		/* This light's, whichever the page shows when the wait is over. */
+		const at = { ieee, ep }, path = `/api/devices/${ieee}/ep/${ep}`;
 		const body = {
 			level: c.level ? { points: $state.snapshot(c.level) } : null,
 			chroma: c.path ? { stops: $state.snapshot(c.path) } : null,
 		};
-		clearTimeout(saveTimer);
 		const epoch = getOffEpoch();
-		saveTimer = setTimeout(async () => {
+		curveSaver.put(path, async () => {
 			try {
-				await post(`/api/devices/${ieee}/ep/${ep}/curves`, body);
-				const now = findEp(ieee, ep);
-				const at = now && now.endpoint.input_pct;
+				await post(`${path}/curves`, body);
+				const now = findEp(at.ieee, at.ep);
+				const pct = now && now.endpoint.input_pct;
 				/* Only while the light is on, or editing a curve would switch it
 				 * back on; offEpoch catches a group being switched off, which sets
-				 * no per-endpoint state for the check to notice. */
-				const lit = now && value(ieee, ep, "on", now.endpoint.on) !== false;
-				if (at && lit && getOffEpoch() === epoch) {
-					await sendCommand(`/api/devices/${ieee}/ep/${ep}/level`, { pct: at });
+				 * no per-endpoint state for the check to notice. Nor over a
+				 * value of the test slider that is still to go out. */
+				const lit = now && value(at.ieee, at.ep, "on", now.endpoint.on) !== false;
+				if (pct && lit && getOffEpoch() === epoch && !throttledWaiting(`${path}/level`)) {
+					await sendCommand(`${path}/level`, { pct });
 				}
 				schedule(600);
 			} catch (err: any) { toast(err.message); }
-		}, 400);
+		});
 	}
 
 	const levelPresets = Object.keys(PRESETS.level);
@@ -214,9 +245,9 @@
 		active_low: boolean; power_on: PowerOn; pwm_hz: number; cold_kelvin: number; warm_kelvin: number;
 		neutral_kelvin: number; mix: LightMix; mix_curves: MixCurvesJson; pixels: number; order: StripOrder;
 		rgbw: boolean; reversed: boolean; layout: StripLayout; first_led: number; white_kelvin: number }>;
-	async function saveWiring(body: Wiring, revert?: () => void) {
-		if (!d || d.id == null) return;
-		try { await patch(`/api/lights/${d.id}`, body); }
+	async function saveWiring(body: Wiring, revert?: () => void, id = d?.id) {
+		if (id == null) return;
+		try { await patch(`/api/lights/${id}`, body); }
 		catch (err: any) { toast(err.message); revert?.(); }
 		refresh();
 	}
@@ -233,11 +264,11 @@
 	const coldK = $derived(d?.cold_kelvin ?? 6500);
 	const warmK = $derived(d?.warm_kelvin ?? 2700);
 	const neutralK = $derived(d?.neutral_kelvin ?? 4000);
-	let mixTimer: ReturnType<typeof setTimeout> | undefined;
 	function saveMix() {
+		const id = d?.id;
+		if (id == null) return;
 		const body: Wiring = { mix: "custom", mix_curves: curvesToJson($state.snapshot(mix.curves)) };
-		clearTimeout(mixTimer);
-		mixTimer = setTimeout(() => saveWiring(body), 400);
+		mixSaver.put(`${id}`, () => saveWiring(body, undefined, id));
 	}
 	/* Drawn curves start where the formula was, so choosing them changes nothing
 	 * until a point is moved. */
@@ -357,7 +388,9 @@
 				<Card.Description>How this light answers the brightness the room is set to.</Card.Description>
 			</Card.Header>
 			<Card.Content class="flex flex-col gap-4">
-				{#if switchOnly}
+				{#if !ready}
+					<div class="text-muted-foreground text-xs">Reading this light's response…</div>
+				{:else if switchOnly}
 					<SwitchPointEditor at={switchPointOf(c.level)} cursorPct={pct}
 						onchange={(at) => { c.level = switchPoints(at); }} oncommit={saveCurves} />
 					<div class="text-muted-foreground text-xs">This light cannot dim. It is on while its room is at or above this brightness and off below it. Remove it to have the light follow only the room's on/off.</div>
@@ -403,7 +436,7 @@
 					{/if}
 				{/if}
 				<div class="flex flex-wrap gap-2">
-					{#if !switchOnly}
+					{#if ready && !switchOnly}
 						{#each c.tab === "level" ? levelPresets : Object.keys(chromaPresets) as p (p)}
 							<Button variant="outline" size="sm" onclick={() => applyPreset(p)}>{p}</Button>
 						{/each}
