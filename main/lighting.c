@@ -1976,19 +1976,48 @@ esp_err_t lighting_set_onoff(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_on
     return member_set_onoff(ieee, ep, cmd, AL_NO_SHIFT);
 }
 
-bool lighting_group_any_on(const zbc_group_t *g)
+/* >>> host-test region: roomlit <<< */
+int lighting_group_lit(const zbc_group_t *g)
 {
+    int room = ZBC_UNKNOWN;
     for (int m = 0; m < g->member_count; m++) {
         zbc_device_t dev;
         if (!lighting_get_device(g->members[m].ieee, &dev)) {
             continue;
         }
-        const zbc_endpoint_t *e = lighting_find_endpoint(&dev, g->members[m].ep);
-        if (e && endpoint_lit(&dev, e) == 1) {
-            return true;
+        const zbc_endpoint_t *e   = lighting_find_endpoint(&dev, g->members[m].ep);
+        const int             lit = e ? endpoint_lit(&dev, e) : ZBC_UNKNOWN;
+        if (lit == 1) {
+            return 1;
+        }
+        if (lit == 0) {
+            room = 0;
         }
     }
-    return false;
+    return room;
+}
+
+uint32_t lighting_rooms_lit(void)
+{
+    static uint32_t last;       /* kept when there is no memory to look: no news, then */
+    zbc_group_t    *groups = calloc(CONFIG_ZBC_MAX_GROUPS, sizeof(zbc_group_t));
+    if (!groups) {
+        return last;
+    }
+    const size_t n     = group_db_snapshot(groups, CONFIG_ZBC_MAX_GROUPS);
+    uint32_t     rooms = 0;
+    for (size_t i = 0; i < n; i++) {
+        rooms = rooms * 3 + (uint32_t)(lighting_group_lit(&groups[i]) + 1);
+    }
+    free(groups);
+    last = rooms;
+    return rooms;
+}
+/* >>> end host-test region: roomlit <<< */
+
+bool lighting_group_any_on(const zbc_group_t *g)
+{
+    return lighting_group_lit(g) == 1;
 }
 
 static esp_err_t group_brightness(uint16_t group_id, int input_pct, uint16_t transition_ds,
@@ -2141,25 +2170,7 @@ bool lighting_group_state(uint16_t group_id, bool *on, int *pct)
 bool lighting_group_known_off(uint16_t group_id)
 {
     zbc_group_t g;
-    if (!group_db_get(group_id, &g)) {
-        return true;
-    }
-    bool known_off = false;
-    for (int m = 0; m < g.member_count; m++) {
-        zbc_device_t dev;
-        if (!lighting_get_device(g.members[m].ieee, &dev)) {
-            continue;
-        }
-        const zbc_endpoint_t *e = lighting_find_endpoint(&dev, g.members[m].ep);
-        const int lit = e ? endpoint_lit(&dev, e) : ZBC_UNKNOWN;
-        if (lit == 1) {
-            return false;
-        }
-        if (lit == 0) {
-            known_off = true;
-        }
-    }
-    return known_off;
+    return !group_db_get(group_id, &g) || lighting_group_lit(&g) == 0;
 }
 
 /* The arithmetic of a nudge, for a room and a light alike - see

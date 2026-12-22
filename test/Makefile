@@ -49,13 +49,13 @@ SRC_CONV   = ../updater/main/convert.c
 
 TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant test_gate test_settle test_sweep test_zremote test_remote test_matter test_slug \
            test_unlock test_btnstep test_authkey test_authload test_switchpoint test_prewarm test_lightaddr test_cwww test_ramp test_updater test_convert test_mdns_mini test_httpd_mini \
-           test_sun test_tz test_ntc test_alstate test_thread_move test_chan_move test_done test_listen test_near test_linkgap test_reach test_zbota test_fadein \
+           test_sun test_tz test_ntc test_alstate test_thread_move test_chan_move test_done test_listen test_near test_linkgap test_reach test_zbota test_fadein test_roomlit \
            test_mctl_gate test_mctl_disc test_clause test_parent test_crash test_ent test_stream test_wled \
            test_config_backup test_idfver test_motion test_delayed test_nudged test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch \
            test_thread_ota test_thread_dnssd \
            test_gradient test_huegrad test_strip test_ledmix test_effects
 REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed nudged levels matter slug \
-           authkey authload switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
+           authkey authload switchpoint prewarm fadein roomlit lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
            bdb-types bdb-table mremote-types mremote-channels dev-types devrow radio-mux srp-txt tota-admit thread-dnssd thread-move chan-move done fade listen-window radio-pti acks near \
            grad-check strip effects ws-encode
@@ -90,6 +90,7 @@ FROM_authload     = $(SRC_AUTH)
 FROM_switchpoint  = $(SRC_LIGHT)
 FROM_prewarm      = $(SRC_LIGHT)
 FROM_fadein       = $(SRC_LIGHT)
+FROM_roomlit      = $(SRC_LIGHT)
 FROM_lightaddr    = $(SRC_LDB)
 FROM_cwww         = $(SRC_LL)
 FROM_ramp         = $(SRC_LL)
@@ -250,6 +251,9 @@ test_prewarm: test_prewarm.c prewarm.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_fadein: test_fadein.c fadein.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_roomlit: test_roomlit.c fadein.inc roomlit.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_updater: test_updater.c updater-decide.inc

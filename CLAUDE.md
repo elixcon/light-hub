@@ -206,6 +206,10 @@ device has been gone for less than `ZBC_UNREACH_OUTAGE_US`; after that it is one
 mirrors this in `web/src/lib/state.svelte.ts`: an optimistic `pending` value clears on exact
 agreement or after `PENDING_TTL_MS`.
 
+A room's on or off is the one belief: `lighting_group_lit`, for buttons, Matter and the page alike,
+takes what a lamp was told in the last 6 s before its report, and an unreachable lamp for not known
+(`zbc_believed_on`). It changes with time alone, so `lighting_rooms_lit` is part of `rev`.
+
 ### A neighbour that acknowledges is there
 
 The stack takes a router for a neighbour only while its Link Status broadcasts arrive, and Wi-Fi hides

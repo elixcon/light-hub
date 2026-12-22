@@ -1597,7 +1597,6 @@ static cJSON *group_to_json(const zbc_group_t *g)
     cJSON_AddStringToObject(jg, "name", g->name);
 
     cJSON *members = cJSON_CreateArray();
-    int known = 0, on_count = 0;
     for (int m = 0; m < g->member_count; m++) {
         char ieee[19];
         zbc_ieee_to_str(g->members[m].ieee, ieee);
@@ -1623,8 +1622,6 @@ static cJSON *group_to_json(const zbc_group_t *g)
             cJSON_AddNullToObject(jm, "on");
         } else {
             cJSON_AddBoolToObject(jm, "on", e->on_off == 1);
-            known++;
-            on_count += e->on_off == 1;
         }
         if (!e || e->level == ZBC_UNKNOWN) {
             cJSON_AddNullToObject(jm, "brightness_pct");
@@ -1635,11 +1632,14 @@ static cJSON *group_to_json(const zbc_group_t *g)
     }
     cJSON_AddItemToObject(jg, "members", members);
 
-    /* On/off is derived from the lamps, so a light switched elsewhere shows up. */
-    if (known == 0) {
+    /* On/off is derived from the lamps, so a light switched elsewhere shows up. As
+     * buttons and Matter read it, not from the reports above: a lamp unplugged
+     * while lit says "on" for good, and the page's switch would only send off. */
+    const int lit = lighting_group_lit(g);
+    if (lit == ZBC_UNKNOWN) {
         cJSON_AddNullToObject(jg, "on");
     } else {
-        cJSON_AddBoolToObject(jg, "on", on_count > 0);
+        cJSON_AddBoolToObject(jg, "on", lit == 1);
     }
     /* Brightness is the value the group was last commanded to, not an average of
      * its members: lamps settle a percent or two apart, and an average would
@@ -2541,13 +2541,13 @@ static esp_err_t remotes_get(httpd_req_t *req)
  * REST surface. The UI wants all three together, and on a single-threaded
  * server each would wait for the one before, each costing airtime. */
 /* What the page compares to decide whether its tables are current: the change
- * counter, and the number of devices still fresh - the one thing the page
- * derives (the "offline" badge, ten minutes after the last frame) that can
- * change with nothing else moving. Compared for equality only. */
+ * counter, and the two things that can change with nothing else moving - the
+ * number of devices still fresh (the "offline" badge, ten minutes after the last
+ * frame) and which rooms are lit. Compared for equality only. */
 static void state_rev_string(char *out, size_t len)
 {
-    snprintf(out, len, "%lu-%u", (unsigned long)zbc_state_rev(),
-             (unsigned)device_db_count_fresh(ZBC_OFFLINE_AFTER_US));
+    snprintf(out, len, "%lu-%u-%lx", (unsigned long)zbc_state_rev(),
+             (unsigned)device_db_count_fresh(ZBC_OFFLINE_AFTER_US), (unsigned long)lighting_rooms_lit());
 }
 
 static esp_err_t state_get(httpd_req_t *req)
@@ -2561,7 +2561,7 @@ static esp_err_t state_get(httpd_req_t *req)
         return httpd_resp_send(req, BUSY, sizeof(BUSY) - 1);
     }
 
-    char rev[24];
+    char rev[32];
     state_rev_string(rev, sizeof(rev));
 
     /* `?rev=` is what the page saw last time. Nothing new since: answer with

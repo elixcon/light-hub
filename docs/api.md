@@ -60,8 +60,10 @@ sensor's `motion`, with `reports_clear` saying whether the sensor reports the en
 (see [motion sensors](buttons-and-remotes.md#motion-sensors)). An endpoint shown in Matter on its
 own has `"matter": true` (see [Matter](matter.md#devices-on-their-own)).
 
-A group's `on` comes from its lights, so a light switched elsewhere still shows. Its
-`brightness_pct` is the value the group was last set to, because lamps settle a percent or two apart
+A group's `on` comes from its lights, so a light switched elsewhere still shows. For up to six
+seconds after a command it is what the lights were told, and after that what they report. A light
+that is out of reach does not keep its group on, and `on` is `null` while no light's state is known.
+The group's `brightness_pct` is the value the group was last set to, because lamps settle a percent or two apart
 and an average would never match the slider. A group `toggle` is decided once for the whole group,
 not per light.
 
