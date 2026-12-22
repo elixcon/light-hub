@@ -172,6 +172,9 @@ a second longer for one request in twenty.
 - `listen_opened` counts these windows, and `listen_capped` the sends that got none because the fifth
   was used up.
 
+The coordinator's own acknowledgements bid highest for the same 25 ms. Otherwise Wi-Fi cuts off about
+one in five (`tx_ack_coex`), and the device sends an answer again that had already arrived.
+
 The window does nothing for a frame the device sends unasked, such as a remote's press.
 
 All of these are counts, not rates. Sample twice and divide by the uptime in between. A rate that

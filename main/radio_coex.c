@@ -326,12 +326,18 @@ IRAM_ATTR void __wrap_esp_ieee802154_transmit_failed(const uint8_t *frame, esp_i
 
 void __real_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene);
 
+/* >>> host-test region: radio-pti <<< */
 /* The send priority - see radio_coex.h. Called by the driver whenever it
  * changes phase, from the radio ISR as often as not. The send phase is raised,
  * and listening while a window after a send is open; every other phase is the
  * driver's own, and the driver sets the listening phase again once a send has
  * finished. A timed send (IEEE802154_SCENE_TX_AT) is left alone: Zigbee makes
- * none. */
+ * none.
+ *
+ * The acknowledgement of a frame taken in has a priority of its own, which the
+ * driver sets once, to middle, when it starts. It goes up and down with the
+ * window: a frame that came in only because listening bid high would otherwise
+ * lose the antenna before it is acknowledged, and be sent again. */
 IRAM_ATTR void __wrap_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene)
 {
     /* An energy scan sets the listening phase too, and at the listening level an
@@ -342,9 +348,13 @@ IRAM_ATTR void __wrap_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene
         esp_coex_ieee802154_txrx_pti_set(IEEE802154_HIGH);
         return;
     }
-    if (txrx_scene == IEEE802154_SCENE_RX && s_listen.until_us > esp_timer_get_time()) {
-        esp_coex_ieee802154_txrx_pti_set(IEEE802154_HIGH);
-        return;
+    if (txrx_scene == IEEE802154_SCENE_RX) {
+        const bool window = s_listen.until_us > esp_timer_get_time();
+        esp_coex_ieee802154_ack_pti_set(window ? IEEE802154_HIGH : IEEE802154_MIDDLE);
+        if (window) {
+            esp_coex_ieee802154_txrx_pti_set(IEEE802154_HIGH);
+            return;
+        }
     }
     if (txrx_scene == IEEE802154_SCENE_TX || txrx_scene == IEEE802154_SCENE_TX_AT) {
         esp_coex_ieee802154_txrx_pti_set(IEEE802154_MIDDLE);
@@ -352,3 +362,4 @@ IRAM_ATTR void __wrap_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene
     }
     __real_ieee802154_set_txrx_pti(txrx_scene);
 }
+/* >>> end host-test region: radio-pti <<< */

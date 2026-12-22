@@ -1,6 +1,6 @@
 /* What the 802.15.4 radio loses to Wi-Fi, beside what it sends and hears - and
  * what is done about it: our sends bid for the antenna above listening, and so
- * does listening for a moment after each of them.
+ * do listening and our acknowledgements for a moment after each of them.
  *
  * Wi-Fi and 802.15.4 take turns at one antenna, and Wi-Fi wins at the default
  * priorities. The radio counts in hardware each time Wi-Fi took the antenna in
@@ -40,6 +40,14 @@
  * median as before. Bidding middle in the window left 3.5 % late. A frame nobody
  * asked for - a remote's press, a report - gets nothing from it. Zigbee's sends
  * only: a Thread lamp answered every ping in time without.
+ *
+ * Our acknowledgement of what comes in bids high for the same 25 ms. It has a
+ * priority of its own, which the driver leaves at middle, and with listening
+ * raised alone Wi-Fi cut off one in five: the answer had come in, and the device
+ * sent it again. Measured 2026-12-22 as above: 582 cut off in 1042 reads with it
+ * left at middle, 1 in 1040 with it raised, and 2.56 frames taken in per read
+ * against 2.05, where two are needed. Late answers and web requests were the
+ * same either way, and pings at one read a second (2.4 and 2.6 % lost).
  *
  * The other raise: an energy scan bids high for as long as it runs. It sets
  * the listening phase too, and an associated Wi-Fi refuses it the antenna at

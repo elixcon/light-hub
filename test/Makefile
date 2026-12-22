@@ -57,7 +57,7 @@ TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant t
 REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed nudged levels matter slug \
            authkey switchpoint prewarm fadein lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
-           bdb-types bdb-table mremote-types mremote-channels dev-types devrow radio-mux srp-txt tota-admit thread-dnssd thread-move listen-window acks near \
+           bdb-types bdb-table mremote-types mremote-channels dev-types devrow radio-mux srp-txt tota-admit thread-dnssd thread-move listen-window radio-pti acks near \
            grad-check strip effects ws-encode
 INCS     = $(REGIONS:%=%.inc)
 
@@ -109,6 +109,7 @@ FROM_tota-admit   = ../main/thread_ota.cpp
 FROM_thread-dnssd = ../main/thread_mgr.c
 FROM_thread-move  = ../main/thread_mgr.c
 FROM_listen-window = ../main/radio_coex.c
+FROM_radio-pti = ../main/radio_coex.c
 FROM_acks         = ../main/radio_coex.c
 FROM_near         = $(SRC)
 FROM_mctl-gate    = $(SRC_MCTL)
@@ -356,7 +357,7 @@ test_thread_move: test_thread_move.c thread-move.inc
 test_near: test_near.c acks.inc near.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
-test_listen: test_listen.c listen-window.inc
+test_listen: test_listen.c listen-window.inc radio-pti.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_thread_dnssd: test_thread_dnssd.c thread-dnssd.inc
