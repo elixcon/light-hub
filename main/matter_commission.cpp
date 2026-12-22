@@ -53,6 +53,7 @@
 #include <esp_matter.h>
 
 #include "device_db.h"
+#include "name_copy.h"
 #include "heap_watch.h"
 #include "matter_ble.h"
 #include "matter_priv.h"
@@ -195,20 +196,6 @@ static uint16_t mctl_disc_features(const mctl_disc_ep_t *e)
     return f;
 }
 
-/* Copies a name without splitting a UTF-8 character at the cut. */
-static void mctl_disc_copy(char *out, size_t cap, const char *in)
-{
-    size_t n = strlen(in);
-    if (n >= cap) {
-        n = cap - 1;
-        while (n > 0 && ((unsigned char)in[n] & 0xC0) == 0x80) {
-            n--;              /* back off to the start of the cut character */
-        }
-    }
-    memcpy(out, in, n);
-    out[n] = '\0';
-}
-
 /* What the lamp is called here to begin with. Behind a hub, what the hub calls it
  * - "Kitchen ceiling", which somebody typed into the hub's app - and failing that
  * its product. On a device of its own, the name the device carries, or its
@@ -227,16 +214,16 @@ static void mctl_disc_name(const mctl_disc_ep_t *e, const mctl_disc_node_t *n, i
     }
     /* A name a person gave the lamp in the hub's app is used as it is. */
     if (base == e->label) {
-        mctl_disc_copy(out, cap, base);
+        zbc_name_copy(out, base, cap);
         return;
     }
     if (lamps_on_node > 1) {
         char tmp[MCTL_DISC_STR + 8];
         snprintf(tmp, sizeof(tmp), "%s %u", base, (unsigned)e->ep);
-        mctl_disc_copy(out, cap, tmp);
+        zbc_name_copy(out, tmp, cap);
         return;
     }
-    mctl_disc_copy(out, cap, base);
+    zbc_name_copy(out, base, cap);
 }
 
 /* Maker and model: the lamp's own behind a hub, where the hub says them, and the
@@ -256,7 +243,7 @@ static void mctl_disc_remote_name(const mctl_disc_node_t *n, char *out, size_t c
     if (!base[0]) {
         base = "Matter remote";
     }
-    mctl_disc_copy(out, cap, base);
+    zbc_name_copy(out, base, cap);
 }
 /* >>> end host-test region: mctl-disc <<< */
 
@@ -1956,7 +1943,7 @@ void copy_span(char *out, size_t cap, const CharSpan & in)
 {
     size_t n = in.size() < cap - 1 ? in.size() : cap - 1;
     /* A cut inside a UTF-8 character would leave half of it behind, so a cut
-     * backs off to the start of the character it falls in - as mctl_disc_copy
+     * backs off to the start of the character it falls in - as zbc_name_copy
      * does. A name that fits is copied whole: "Café" keeps its é. */
     if (n < in.size()) {
         while (n > 0 && ((unsigned char)in.data()[n] & 0xC0) == 0x80) {

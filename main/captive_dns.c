@@ -13,7 +13,12 @@
 
 static const char *TAG = "captive_dns";
 
-#define DNS_PORT        53
+#define DNS_PORT 53
+
+static TaskHandle_t s_task;
+static int          s_sock = -1;
+
+/* >>> host-test region: dns-answer <<< */
 #define DNS_MAX_LEN     512
 #define DNS_QR_RESPONSE 0x80
 #define DNS_QTYPE_A     1
@@ -31,11 +36,10 @@ typedef struct __attribute__((packed)) {
     uint16_t ar_count;
 } dns_header_t;
 
-static TaskHandle_t s_task;
-static int          s_sock = -1;
-
-/* Builds a response that points every A query at the SoftAP address. Returns the
- * response length, or 0 if the query is not one we should answer. */
+/* Builds a response that points every A query at the SoftAP address, and says of any
+ * other type (AAAA, HTTPS) that the name has none: left without an answer, a phone waits
+ * seconds for one before it takes the address it already has. Returns the response
+ * length, or 0 if the query is not one we should answer. */
 static int build_response(const uint8_t *req, int req_len, uint8_t *rsp, int rsp_cap, uint32_t ap_ip)
 {
     if (req_len < (int)sizeof(dns_header_t) || req_len > DNS_MAX_LEN) {
@@ -62,11 +66,9 @@ static int build_response(const uint8_t *req, int req_len, uint8_t *rsp, int rsp
     }
 
     uint16_t qtype = (req[pos - 4] << 8) | req[pos - 3];
-    if (qtype != DNS_QTYPE_A) {
-        return 0;
-    }
+    const bool a_query = qtype == DNS_QTYPE_A;
 
-    int answer_len = 2 + 2 + 2 + 4 + 2 + 4;  /* name ptr, type, class, ttl, rdlen, rdata */
+    int answer_len = a_query ? 2 + 2 + 2 + 4 + 2 + 4 : 0;  /* name ptr, type, class, ttl, rdlen, rdata */
     if (pos + answer_len > rsp_cap) {
         return 0;
     }
@@ -75,9 +77,12 @@ static int build_response(const uint8_t *req, int req_len, uint8_t *rsp, int rsp
     dns_header_t *out = (dns_header_t *)rsp;
     out->flags1   = DNS_QR_RESPONSE | 0x01;  /* response, recursion desired echoed */
     out->flags2   = 0x80;                    /* recursion available, no error */
-    out->an_count = htons(1);
+    out->an_count = htons(a_query ? 1 : 0);
     out->ns_count = 0;
     out->ar_count = 0;
+    if (!a_query) {
+        return pos;
+    }
 
     uint8_t *a = rsp + pos;
     *a++ = 0xC0;  /* pointer to the question's name */
@@ -91,6 +96,7 @@ static int build_response(const uint8_t *req, int req_len, uint8_t *rsp, int rsp
 
     return pos + answer_len;
 }
+/* >>> end host-test region: dns-answer <<< */
 
 static void captive_dns_task(void *arg)
 {

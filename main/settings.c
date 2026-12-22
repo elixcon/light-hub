@@ -262,13 +262,28 @@ uint16_t settings_transition_ds(void)
     return s_transition_ds;
 }
 
+/* One small value, stored. The caches below change only once this has succeeded: a value
+ * that is live but not stored goes back by itself at the next restart. */
+static esp_err_t store_u8(const char *key, uint8_t v)
+{
+    nvs_handle_t nvs;
+    esp_err_t    err = nvs_open(SETTINGS_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(nvs, key, v);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    return err;
+}
+
 esp_err_t settings_set_transition_ds(uint16_t ds)
 {
     if (ds > ZBC_TRANSITION_DS_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
-    s_transition_ds = ds;
-
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(SETTINGS_NVS_NAMESPACE, NVS_READWRITE, &nvs);
     if (err != ESP_OK) {
@@ -279,6 +294,9 @@ esp_err_t settings_set_transition_ds(uint16_t ds)
         err = nvs_commit(nvs);
     }
     nvs_close(nvs);
+    if (err == ESP_OK) {
+        s_transition_ds = ds;
+    }
     return err;
 }
 
@@ -289,18 +307,10 @@ bool settings_wifi_sleep(void)
 
 esp_err_t settings_set_wifi_sleep(bool on)
 {
-    s_wifi_sleep = on;
-
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open(SETTINGS_NVS_NAMESPACE, NVS_READWRITE, &nvs);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = nvs_set_u8(nvs, KEY_WIFI_SLEEP, on ? 1 : 0);
+    const esp_err_t err = store_u8(KEY_WIFI_SLEEP, on ? 1 : 0);
     if (err == ESP_OK) {
-        err = nvs_commit(nvs);
+        s_wifi_sleep = on;
     }
-    nvs_close(nvs);
     return err;
 }
 
@@ -324,45 +334,44 @@ bool settings_wled_others_off(void)
     return s_wled_others_off;
 }
 
+/* Settings of more than one entry are written by a function of their own, so that one
+ * which fails half way can put the ones in use back: half of each would be read together
+ * at the next start. */
+static esp_err_t write_wled(nvs_handle_t nvs, bool on, uint16_t room, bool others_off)
+{
+    esp_err_t err = nvs_set_u8(nvs, KEY_WLED_ON, on ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u16(nvs, KEY_WLED_ROOM, room);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, KEY_WLED_OTHERS_OFF, others_off ? 1 : 0);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    return err;
+}
+
 esp_err_t settings_set_wled(bool on, uint16_t room, bool others_off)
 {
-    s_wled_on         = on;
-    s_wled_room       = room;
-    s_wled_others_off = others_off;
-
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(SETTINGS_NVS_NAMESPACE, NVS_READWRITE, &nvs);
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_u8(nvs, KEY_WLED_ON, on ? 1 : 0);
-    if (err == ESP_OK) {
-        err = nvs_set_u16(nvs, KEY_WLED_ROOM, room);
-    }
-    if (err == ESP_OK) {
-        err = nvs_set_u8(nvs, KEY_WLED_OTHERS_OFF, others_off ? 1 : 0);
-    }
-    if (err == ESP_OK) {
-        err = nvs_commit(nvs);
+    err = write_wled(nvs, on, room, others_off);
+    if (err != ESP_OK) {
+        write_wled(nvs, s_wled_on, s_wled_room, s_wled_others_off);
     }
     nvs_close(nvs);
+    if (err == ESP_OK) {
+        s_wled_on         = on;
+        s_wled_room       = room;
+        s_wled_others_off = others_off;
+    }
     return err;
 }
 
 esp_err_t settings_set_warm_off(bool on)
 {
-    s_warm_off = on;
-
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open(SETTINGS_NVS_NAMESPACE, NVS_READWRITE, &nvs);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = nvs_set_u8(nvs, KEY_WARM_OFF, on ? 1 : 0);
+    const esp_err_t err = store_u8(KEY_WARM_OFF, on ? 1 : 0);
     if (err == ESP_OK) {
-        err = nvs_commit(nvs);
+        s_warm_off = on;
     }
-    nvs_close(nvs);
     return err;
 }
 
@@ -499,6 +508,15 @@ bool settings_tz_ok(const char *posix, const char *name)
     return zbc_tz_valid(posix) && tz_name_valid(name ? name : "");
 }
 
+/* An empty zone is none. */
+static esp_err_t write_tz(nvs_handle_t nvs, const char *posix, const char *name)
+{
+    esp_err_t err = *posix ? nvs_set_str(nvs, KEY_TZ, posix) : erase_key(nvs, KEY_TZ);
+    if (err == ESP_OK) err = *posix && *name ? nvs_set_str(nvs, KEY_TZ_NAME, name) : erase_key(nvs, KEY_TZ_NAME);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    return err;
+}
+
 esp_err_t settings_set_tz(const char *posix, const char *name)
 {
     const bool forget = !posix || !*posix;
@@ -513,14 +531,10 @@ esp_err_t settings_set_tz(const char *posix, const char *name)
     if (err != ESP_OK) {
         return err;
     }
-    if (forget) {
-        err = erase_key(nvs, KEY_TZ);
-        if (err == ESP_OK) err = erase_key(nvs, KEY_TZ_NAME);
-    } else {
-        err = nvs_set_str(nvs, KEY_TZ, posix);
-        if (err == ESP_OK) err = *name ? nvs_set_str(nvs, KEY_TZ_NAME, name) : erase_key(nvs, KEY_TZ_NAME);
+    err = write_tz(nvs, forget ? "" : posix, name);
+    if (err != ESP_OK) {
+        write_tz(nvs, s_tz, s_tz_name);   /* only this task writes them */
     }
-    if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     if (err == ESP_OK) {
         portENTER_CRITICAL(&s_tz_mux);
@@ -562,6 +576,14 @@ bool settings_location(int32_t *lat_udeg, int32_t *lon_udeg)
     return located;
 }
 
+static esp_err_t write_location(nvs_handle_t nvs, bool set, int32_t lat_udeg, int32_t lon_udeg)
+{
+    esp_err_t err = set ? nvs_set_i32(nvs, KEY_LAT, lat_udeg) : erase_key(nvs, KEY_LAT);
+    if (err == ESP_OK) err = set ? nvs_set_i32(nvs, KEY_LON, lon_udeg) : erase_key(nvs, KEY_LON);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    return err;
+}
+
 esp_err_t settings_set_location(bool set, int32_t lat_udeg, int32_t lon_udeg)
 {
     if (set && (lat_udeg < -90000000 || lat_udeg > 90000000 || lon_udeg < -180000000 || lon_udeg > 180000000)) {
@@ -572,15 +594,10 @@ esp_err_t settings_set_location(bool set, int32_t lat_udeg, int32_t lon_udeg)
     if (err != ESP_OK) {
         return err;
     }
-    if (set) {
-        err = nvs_set_i32(nvs, KEY_LAT, lat_udeg);
-        if (err == ESP_OK) err = nvs_set_i32(nvs, KEY_LON, lon_udeg);
-    } else {
-        err = nvs_erase_key(nvs, KEY_LAT);
-        if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) err = nvs_erase_key(nvs, KEY_LON);
-        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    err = write_location(nvs, set, lat_udeg, lon_udeg);
+    if (err != ESP_OK) {
+        write_location(nvs, s_located, s_lat_udeg, s_lon_udeg);
     }
-    if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     if (err == ESP_OK) {
         portENTER_CRITICAL(&s_cfg_mux);
@@ -602,16 +619,7 @@ esp_err_t settings_set_antenna(uint8_t antenna)
     if (antenna >= ZBC_ANTENNA_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open(SETTINGS_NVS_NAMESPACE, NVS_READWRITE, &nvs);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = nvs_set_u8(nvs, KEY_ANTENNA, antenna);
-    if (err == ESP_OK) {
-        err = nvs_commit(nvs);
-    }
-    nvs_close(nvs);
+    const esp_err_t err = store_u8(KEY_ANTENNA, antenna);
     if (err == ESP_OK) {
         s_antenna = antenna;
     }
@@ -625,6 +633,18 @@ void settings_thermal(zbc_thermal_cfg_t *out)
     portEXIT_CRITICAL(&s_cfg_mux);
 }
 
+static esp_err_t write_thermal(nvs_handle_t nvs, const zbc_thermal_cfg_t *c)
+{
+    esp_err_t err = nvs_set_i8(nvs, KEY_TH_GPIO, c->gpio);
+    if (err == ESP_OK) err = nvs_set_u16(nvs, KEY_TH_B, c->b);
+    if (err == ESP_OK) err = nvs_set_u32(nvs, KEY_TH_R0, c->r0_ohm);
+    if (err == ESP_OK) err = nvs_set_u32(nvs, KEY_TH_RS, c->rs_ohm);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, KEY_TH_UP, c->ntc_to_3v3 ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, KEY_TH_TRIP, c->trip_c);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    return err;
+}
+
 esp_err_t settings_set_thermal(const zbc_thermal_cfg_t *c)
 {
     if (!c || !thermal_valid(c)) {
@@ -635,13 +655,12 @@ esp_err_t settings_set_thermal(const zbc_thermal_cfg_t *c)
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_i8(nvs, KEY_TH_GPIO, c->gpio);
-    if (err == ESP_OK) err = nvs_set_u16(nvs, KEY_TH_B, c->b);
-    if (err == ESP_OK) err = nvs_set_u32(nvs, KEY_TH_R0, c->r0_ohm);
-    if (err == ESP_OK) err = nvs_set_u32(nvs, KEY_TH_RS, c->rs_ohm);
-    if (err == ESP_OK) err = nvs_set_u8(nvs, KEY_TH_UP, c->ntc_to_3v3 ? 1 : 0);
-    if (err == ESP_OK) err = nvs_set_u8(nvs, KEY_TH_TRIP, c->trip_c);
-    if (err == ESP_OK) err = nvs_commit(nvs);
+    err = write_thermal(nvs, c);
+    if (err != ESP_OK) {
+        /* The overheat hold reads all six together: a new sensor's pin with the old
+         * one's constants would measure nonsense, and never trip or always. */
+        write_thermal(nvs, &s_thermal);
+    }
     nvs_close(nvs);
     if (err == ESP_OK) {
         portENTER_CRITICAL(&s_cfg_mux);

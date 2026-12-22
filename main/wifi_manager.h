@@ -66,6 +66,7 @@ typedef enum {
     WIFI_TEST_NO_ADDRESS,      /* the password was taken, and DHCP never answered */
     WIFI_TEST_FAILED,          /* anything else: `reason` says what */
     WIFI_TEST_NOT_SAVED,       /* joined, and the credentials could not be stored */
+    WIFI_TEST_SECURITY,        /* it wants a password and got none, or is weaker than WPA2 */
 } wifi_test_state_t;
 
 typedef struct {
@@ -82,6 +83,9 @@ typedef struct {
  * credentials are stored and the box restarts onto them by itself. */
 esp_err_t wifi_manager_test(const char *ssid, const char *password);
 void      wifi_manager_test_status(wifi_test_status_t *out);
+/* Called before every restart that is meant to end on the stored network. For a firmware
+ * that does not always start its Wi-Fi: the node, which leaves itself a note to. */
+void      wifi_manager_before_joining(void);
 esp_err_t wifi_manager_erase_credentials(void);
 bool      wifi_manager_has_credentials(void);
 

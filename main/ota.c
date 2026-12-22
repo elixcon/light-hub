@@ -334,6 +334,13 @@ static const char *check_image_head(const uint8_t *head)
     if (head[0] != ESP_IMAGE_HEADER_MAGIC) {
         return "not an ESP32 application image";
     }
+    /* The descriptor is the same on every chip, and the bootloader looks at this only
+     * once the image is written. */
+    esp_image_header_t image;
+    memcpy(&image, head, sizeof(image));
+    if (image.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+        return "this image is for another chip, not the ESP32-C6";
+    }
     uint32_t magic;
     memcpy(&magic, head + APP_DESC_OFFSET, sizeof(magic));
     if (magic != ESP_APP_DESC_MAGIC_WORD) {
@@ -510,6 +517,13 @@ static void reboot_task(void *arg)
     esp_restart();
 }
 
+/* 3072 bytes, as every task that restarts: the shutdown handlers run on it, and the
+ * node's stores its lights. */
+static void reboot_soon(void)
+{
+    xTaskCreate(reboot_task, "reboot", 3072, NULL, 5, NULL);
+}
+
 static esp_err_t respond(httpd_req_t *req, const char *status, const char *why)
 {
     httpd_resp_set_status(req, status);
@@ -532,15 +546,33 @@ static esp_err_t respond(httpd_req_t *req, const char *status, const char *why)
     return httpd_resp_sendstr(req, BODY_OK);
 }
 
-esp_err_t ota_handle_update(httpd_req_t *req)
+/* What can be said of an upload before any of it is read, or NULL. Asked before a restart
+ * into the updater and before the partition is erased. */
+static const char *check_upload(httpd_req_t *req, const esp_partition_t *part)
 {
     if (!ota_is_multipart(req)) {
-        return respond(req, "400 Bad Request", "expected a multipart/form-data body with a boundary");
+        return "expected a multipart/form-data body with a boundary";
     }
+    if (req->content_len == 0) {
+        return "no firmware file in the request";
+    }
+    /* The body is the file and a few part headers, which may be short of what a client
+     * is allowed; the exact limit is app_sink_write's. */
+    if (part && req->content_len > part->size + 2 * WORK_SIZE) {
+        return "the file is larger than the space for the firmware";
+    }
+    return NULL;
+}
 
+esp_err_t ota_handle_update(httpd_req_t *req)
+{
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (!part) {
         return respond(req, "500 Internal Server Error", "no free OTA partition");
+    }
+    const char *no = check_upload(req, part);
+    if (no) {
+        return respond(req, "400 Bad Request", no);
     }
 
     /* The boot we are running from has just served an HTTP request, which is as
@@ -554,8 +586,9 @@ esp_err_t ota_handle_update(httpd_req_t *req)
      * would start it, and nothing would ever roll it back again. */
     const esp_partition_t *running = esp_ota_get_running_partition();
     if (running && running->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY) {
-        esp_ota_mark_app_valid_cancel_rollback();
-        s_pending_verify = false;
+        if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+            s_pending_verify = false;
+        }
     }
 
     ESP_LOGI(TAG, "Update starting into '%s' (%u KiB free), body %d bytes",
@@ -603,7 +636,7 @@ esp_err_t ota_handle_update(httpd_req_t *req)
     ESP_LOGW(TAG, "Update complete: %u bytes into '%s', rebooting",
              (unsigned)sink.written, part->label);
     esp_err_t sent = respond(req, "200 OK", NULL);
-    xTaskCreate(reboot_task, "reboot", 2048, NULL, 5, NULL);
+    reboot_soon();
     return sent;
 }
 
@@ -652,18 +685,22 @@ static void confirm_running_image(void)
         return;
     }
     if (__atomic_exchange_n(&s_confirm_claimed, true, __ATOMIC_ACQ_REL)) {
-        for (int i = 0; i < 200 && __atomic_load_n(&s_pending_verify, __ATOMIC_ACQUIRE); i++) {
+        for (int i = 0; i < 200 && __atomic_load_n(&s_pending_verify, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&s_confirm_claimed, __ATOMIC_ACQUIRE); i++) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
         return;
     }
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-    __atomic_store_n(&s_pending_verify, false, __ATOMIC_RELEASE);
     if (err == ESP_OK) {
+        __atomic_store_n(&s_pending_verify, false, __ATOMIC_RELEASE);
         ESP_LOGI(TAG, "New image confirmed; rollback cancelled");
     } else {
+        /* Still on trial, and said to be: confirm_task tries again, and so does the way
+         * out of a restart. */
         ESP_LOGE(TAG, "Could not confirm the new image: %s", esp_err_to_name(err));
     }
+    __atomic_store_n(&s_confirm_claimed, false, __ATOMIC_RELEASE);
 }
 
 static void confirm_task(void *arg)
@@ -671,8 +708,10 @@ static void confirm_task(void *arg)
     (void)arg;
     while (s_pending_verify) {
         if (boot_is_good()) {
-            confirm_running_image();
-            break;
+            confirm_running_image();   /* clears s_pending_verify, unless it failed */
+            if (!s_pending_verify) {
+                break;
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(CONFIRM_INTERVAL_MS));
     }
@@ -690,9 +729,7 @@ static void confirm_task(void *arg)
  * panics is still rolled back.
  *
  * It runs on the stack of whichever task restarts, and a confirmation writes
- * flash and logs: the restart tasks that can get here take 3072 bytes. This
- * file's own reboot_task stays at 2048 because it only ever follows selecting
- * the updater, where confirm_running_image() returns before doing anything. */
+ * flash and logs: the restart tasks that can get here take 3072 bytes. */
 static void confirm_on_restart(void)
 {
     if (s_pending_verify && boot_is_good()) {
@@ -745,6 +782,7 @@ static char        s_updater_version[33];
 static bool        s_updater_version_read;
 static bool        s_updater_checked;
 static const char *s_updater_problem;
+static int64_t     s_updater_unsure_us;   /* when a check last could not be carried out, 0 never */
 static const uint8_t *s_own_table;
 static size_t         s_own_table_len;
 
@@ -848,9 +886,17 @@ const char *ota_updater_version(void)
  * an older build on a box that already has the newer table is refused here. */
 const char *ota_updater_problem(void)
 {
+    /* Short of heap or of mapping room for a moment is not a verdict on the updater, and
+     * one kept would refuse every handover until the next restart. Kept for a little,
+     * though: the page's every poll asks, and a check reads the whole image. */
+    static const char UNSURE[] = "the updater could not be checked just now, for want of memory; try again in a minute";
     if (s_updater_checked) {
         return s_updater_problem;
     }
+    if (s_updater_unsure_us && esp_timer_get_time() - s_updater_unsure_us < 20 * 1000000LL) {
+        return UNSURE;
+    }
+    s_updater_unsure_us = 0;
     const esp_partition_t *upd  = updater_partition();
     const char            *why  = NULL;
     esp_image_metadata_t   meta = { 0 };
@@ -858,8 +904,13 @@ const char *ota_updater_problem(void)
         why = "there is no updater partition";
     } else {
         const esp_partition_pos_t pos = { .offset = upd->address, .size = upd->size };
-        if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta) != ESP_OK) {
+        const esp_err_t err = esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta);
+        if (err == ESP_ERR_IMAGE_INVALID || err == ESP_ERR_INVALID_ARG) {
             why = "the updater image is damaged";
+        } else if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Updater: could not check it now (%s)", esp_err_to_name(err));
+            s_updater_unsure_us = esp_timer_get_time();
+            return UNSURE;
         }
     }
     if (!why) {
@@ -871,11 +922,10 @@ const char *ota_updater_problem(void)
         const bool knows_build = !knows_flash && s_own_table && s_own_table_len == TABLE_LEN &&
                                  partition_contains(upd, meta.image_len, s_own_table, s_own_table_len, &no_mem);
         free(on_flash);
-        /* Short of heap for a moment is not a verdict on the updater, and a
-         * cached one would refuse every handover until the next restart. */
         if (no_mem && !knows_flash && !knows_build) {
             ESP_LOGW(TAG, "Updater: not enough memory to check it now");
-            return "there was not enough memory to check the updater; try again";
+            s_updater_unsure_us = esp_timer_get_time();
+            return UNSURE;
         }
         if (!read) {
             why = "the partition table could not be read";
@@ -889,11 +939,6 @@ const char *ota_updater_problem(void)
     s_updater_problem = why;
     s_updater_checked = true;
     return why;
-}
-
-bool ota_updater_valid(void)
-{
-    return ota_updater_problem() == NULL;
 }
 
 static void set_updater_flag(uint8_t on)
@@ -931,8 +976,12 @@ static const char *request_updater(void)
      * into one that does not verify would leave the bootloader nothing to fall
      * back to but the coordinator's own trial - so a damaged updater is
      * replaced first, from here, while the coordinator still runs. */
-    if (!ota_updater_valid()) {
-        return "the updater cannot be trusted - upload this build's elixcon_light_hub_updater.bin first";
+    const char *problem = ota_updater_problem();
+    if (problem) {
+        static char why[160];
+        snprintf(why, sizeof(why), "%s%s", problem,
+                 s_updater_checked ? " - upload this build's elixcon_light_hub_updater.bin first" : "");
+        return why;
     }
     ota_before_handoff();
     set_updater_flag(1);
@@ -946,20 +995,16 @@ static const char *request_updater(void)
     return NULL;
 }
 
+static esp_err_t json_reply(httpd_req_t *req, const char *status, const char *why);
+
 esp_err_t ota_handle_prepare(httpd_req_t *req)
 {
     const char *why = request_updater();
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (why) {
-        char body[160];
-        snprintf(body, sizeof(body), "{\"error\":\"%s\"}", why);
-        httpd_resp_set_status(req, "500 Internal Server Error");
-        return httpd_resp_sendstr(req, body);
+        return json_reply(req, "500 Internal Server Error", why);
     }
-    httpd_resp_set_status(req, "202 Accepted");
-    esp_err_t sent = httpd_resp_sendstr(req, "{\"ok\":true}");
-    xTaskCreate(reboot_task, "reboot", 2048, NULL, 5, NULL);
+    esp_err_t sent = json_reply(req, "202 Accepted", NULL);
+    reboot_soon();
     return sent;
 }
 
@@ -970,7 +1015,13 @@ esp_err_t ota_handle_prepare(httpd_req_t *req)
  * during which the box would be restarting anyway. */
 esp_err_t ota_handle_handoff(httpd_req_t *req)
 {
-    const char *why = request_updater();
+    /* A request the updater would refuse is refused here: it is not worth the restart. */
+    const char *why = check_upload(req, esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                                                 ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL));
+    if (why) {
+        return respond(req, "400 Bad Request", why);
+    }
+    why = request_updater();
     if (why) {
         return respond(req, "500 Internal Server Error", why);
     }
@@ -986,7 +1037,7 @@ esp_err_t ota_handle_handoff(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Retry-After", "15");
     esp_err_t sent = respond(req, "503 Service Unavailable",
                              "restarting into the updater - send the file again");
-    xTaskCreate(reboot_task, "reboot", 2048, NULL, 5, NULL);
+    reboot_soon();
     return sent;
 }
 
@@ -1089,6 +1140,7 @@ esp_err_t ota_handle_updater_image(httpd_req_t *req)
     /* Whatever happened, what is in the partition now is what gets verified. A
      * rejected head never erased anything, and verifies as before. */
     s_updater_checked      = false;
+    s_updater_unsure_us    = 0;
     s_updater_version_read = false;
     const char *problem    = ota_updater_problem();
     if (!why && problem) {
@@ -1108,8 +1160,9 @@ esp_err_t ota_handle_updater_run(httpd_req_t *req)
     if (!upd || esp_ota_get_running_partition() == upd) {
         return json_reply(req, "409 Conflict", "no updater to run");
     }
-    if (!ota_updater_valid()) {
-        return json_reply(req, "409 Conflict", ota_updater_problem());
+    const char *problem = ota_updater_problem();
+    if (problem) {
+        return json_reply(req, "409 Conflict", problem);
     }
     /* No flag: the updater does what it does at every boot - bring the
      * partition table up to date if it is this project's older one - and then
@@ -1122,6 +1175,6 @@ esp_err_t ota_handle_updater_run(httpd_req_t *req)
     }
     ESP_LOGW(TAG, "Restarting through the updater %s", ota_updater_version() ? ota_updater_version() : "");
     esp_err_t sent = json_reply(req, "202 Accepted", NULL);
-    xTaskCreate(reboot_task, "reboot", 2048, NULL, 5, NULL);
+    reboot_soon();
     return sent;
 }

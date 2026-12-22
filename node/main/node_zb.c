@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "esp_zigbee.h"
 #include "ezbee/aps.h"
+#include "ezbee/test_utils.h"   /* ezb_nwk_leave_request - see leave_to_rejoin */
 #include "ezbee/zcl/cluster/custom.h"
 #include "ezbee/zha.h"
 #include "ezbee/zdo.h"
@@ -44,26 +45,31 @@ static const char *TAG = "node_zb";
 
 #define ALL_CHANNELS 0x07FFF800u
 /* How long the parent keeps a silent child, and how often it is told otherwise.
- * The receiver is on, so nothing has to be fetched: this is only the keep-alive. */
-#define ED_TIMEOUT    EZB_NWK_ED_TIMEOUT_64MIN
+ * The receiver is on, so nothing has to be fetched: this is only the keep-alive.
+ * The stack says the parent is lost after the same time without an answer, and
+ * nothing before that tells the node that a router it hung on is gone. */
+#define ED_TIMEOUT    EZB_NWK_ED_TIMEOUT_8MIN
 #define KEEP_ALIVE_MS (30 * 1000)
 #define JOIN_RETRY_US (30 * 1000000LL)
 #define INIT_RETRY_US (1 * 1000000LL)
 #define REJOIN_RETRY_US (10 * 1000000LL)
 /* The next step down, when a rejoin found no parent that strong. */
 #define REJOIN_STEP_US  (100 * 1000LL)
+/* How often a node that lost its parent looks for its network. */
+#define LOOK_RETRY_US   (30 * 1000000LL)
+/* Beside the stack's own commissioning modes (ezb_bdb_comm_mode_t), which end at 0x20. */
+#define MODE_LOOK       0x40   /* is anybody of our network there? */
+#define MODE_REJOIN     0x80   /* somebody is: leave, and come back through them */
 /* A frame the stack's retries bring round again within this long is the same
  * frame. A repeated Toggle would otherwise undo itself. */
 #define DUP_WINDOW_US (1000 * 1000)
 
 typedef enum {
     EV_SYNC = 0,      /* the attributes should follow the lights */
-    EV_COMMISSION,    /* start commissioning, s_commission_mode */
+    EV_COMMISSION,    /* do what s_commission_mode says */
     EV_COMMAND,
     EV_ENTER_WIFI,    /* the hub asked: cmd.level holds the minutes */
     EV_LEFT,          /* left the network for good */
-    EV_ANNOUNCE,      /* the endpoints changed since the hub last looked */
-    EV_WIFI_OFF,      /* back on Zigbee alone: the hub should stop offering a link */
     EV_STATE_READ,    /* the hub asked what a strip shows: Philips' state attribute */
 } ev_type_t;
 
@@ -74,8 +80,10 @@ typedef struct {
     uint8_t        tsn;
     uint8_t        cmd_id;
     bool           want_rsp;
+    bool           unicast;
     uint16_t       src;
     uint16_t       cluster;
+    uint16_t       manuf;     /* 0 for a command of the standard's own */
     node_zcl_cmd_t cmd;
 } node_ev_t;
 
@@ -83,17 +91,43 @@ static QueueHandle_t      s_queue;
 static esp_timer_handle_t s_commission_timer;
 static volatile uint8_t   s_commission_mode;
 static bool               s_sync_wanted;
-static bool               s_started;
+static bool               s_joined_news;    /* on a network since node_task last looked */
+static volatile bool      s_started;
+static int                s_users;          /* tasks inside the stack, or on their way in */
 static volatile int64_t   s_joined_at;
 static uint32_t           s_endpoints_digest;
 
 static uint8_t  s_join_floor;       /* what this boot's rejoin was held to; 0 for nothing */
+static bool     s_was_on;           /* on the network once since the start */
 static unsigned s_rejoins_failed;
+
+/* Every call into the stack from the node's own tasks goes between these two. The
+ * stack can be taken down for the setup hotspot at any moment (zb_coordinator_stop),
+ * and its lock goes with it: zb_main_task waits for whoever is counted here, and
+ * whoever comes later is turned away. False when there is no stack to call. */
+static bool stack_enter(TickType_t wait)
+{
+    __atomic_add_fetch(&s_users, 1, __ATOMIC_ACQ_REL);
+    if (s_started && esp_zigbee_lock_acquire(wait)) {
+        if (s_started) {
+            return true;
+        }
+        esp_zigbee_lock_release();
+    }
+    __atomic_sub_fetch(&s_users, 1, __ATOMIC_ACQ_REL);
+    return false;
+}
+
+static void stack_leave(void)
+{
+    esp_zigbee_lock_release();
+    __atomic_sub_fetch(&s_users, 1, __ATOMIC_ACQ_REL);
+}
 
 void node_zb_stats(node_zb_stats_t *out)
 {
-    if (s_started && esp_zigbee_lock_acquire(pdMS_TO_TICKS(200))) {
-        out->joined     = ezb_bdb_dev_joined();
+    if (stack_enter(pdMS_TO_TICKS(200))) {
+        out->joined     = ezb_bdb_dev_joined() && s_joined_at;   /* not with the parent lost */
         out->rx_on      = ezb_get_rx_on_when_idle();
         out->join_floor = s_join_floor;
         out->rejoins_failed = (uint8_t)s_rejoins_failed;
@@ -112,7 +146,7 @@ void node_zb_stats(node_zb_stats_t *out)
                 break;
             }
         }
-        esp_zigbee_lock_release();
+        stack_leave();
     }
 }
 
@@ -153,7 +187,9 @@ static void sync_attrs(void)
         }
         const uint8_t ep = (uint8_t)lights[i].id;
         const node_zcl_report_t r = node_zcl_report(st.on, st.level, st.comes_back_to, st.fading_out);
-        esp_zigbee_lock_acquire(portMAX_DELAY);
+        if (!stack_enter(portMAX_DELAY)) {
+            return;
+        }
         bool on = r.on;
         set_attr(ep, EZB_ZCL_CLUSTER_ID_ON_OFF, EZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, &on);
         if (r.has_level) {
@@ -186,7 +222,7 @@ static void sync_attrs(void)
             set_attr(ep, EZB_ZCL_CLUSTER_ID_COLOR_CONTROL, EZB_ZCL_ATTR_COLOR_CONTROL_COLOR_MODE_ID, &mode);
             set_attr(ep, EZB_ZCL_CLUSTER_ID_COLOR_CONTROL, EZB_ZCL_ATTR_COLOR_CONTROL_ENHANCED_COLOR_MODE_ID, &mode);
         }
-        esp_zigbee_lock_release();
+        stack_leave();
     }
 }
 
@@ -213,14 +249,16 @@ static uint16_t transition_of(uint8_t ep, uint16_t asked)
         return asked;
     }
     uint16_t ds = 0;
-    esp_zigbee_lock_acquire(portMAX_DELAY);
+    if (!stack_enter(portMAX_DELAY)) {
+        return ds;
+    }
     ezb_zcl_attr_desc_t desc = ezb_zcl_get_attr_desc(ep, EZB_ZCL_CLUSTER_ID_LEVEL, EZB_ZCL_CLUSTER_SERVER,
                                                      EZB_ZCL_ATTR_LEVEL_ON_OFF_TRANSITION_TIME_ID,
                                                      EZB_ZCL_STD_MANUF_CODE);
     if (desc) {
         ezb_zcl_attr_desc_get_value(desc, &ds);
     }
-    esp_zigbee_lock_release();
+    stack_leave();
     return ds;
 }
 
@@ -237,8 +275,11 @@ static esp_err_t run_lamp_command(const node_ev_t *ev)
         return local_light_on(id, ds);
     case NODE_ZCL_OFF:
         return local_light_off(id, ds);
-    case NODE_ZCL_OFF_EFFECT:
-        return local_light_fade_off(id, ds);   /* its own fade when the time is 0 */
+    case NODE_ZCL_OFF_EFFECT: {
+        const esp_err_t err = local_light_fade_off(id, ds);   /* its own fade when the time is 0 */
+        /* A relay has nothing to fade, and this is what the hub repeats a lost off with. */
+        return err == ESP_ERR_NOT_SUPPORTED ? local_light_off(id, 0) : err;
+    }
     case NODE_ZCL_TOGGLE:
         return local_light_set(id, ZB_ONOFF_TOGGLE);
     case NODE_ZCL_LEVEL: {
@@ -247,7 +288,8 @@ static esp_err_t run_lamp_command(const node_ev_t *ev)
         if (st.on <= 0 || st.fading_out) {
             return ESP_OK;   /* ZCL: without "with on/off", a lamp that is off stays so */
         }
-        return local_light_set_level(id, ev->cmd.level, ds);
+        /* Nor does it switch one off: 0 is as dark as it goes. */
+        return local_light_set_level(id, ev->cmd.level ? ev->cmd.level : 1, ds);
     }
     case NODE_ZCL_LEVEL_ONOFF:
         return local_light_on_at(id, ev->cmd.level, ds);
@@ -296,14 +338,15 @@ static void send_default_rsp(const node_ev_t *ev, uint8_t status)
             .dst_ep     = ev->src_ep,
             .src_ep     = ev->dst_ep,
             .cluster_id = ev->cluster,
-            .manuf_code = EZB_ZCL_STD_MANUF_CODE,
-            .fc         = { .direction = 1, .dis_default_rsp = 1 },
+            .manuf_code = ev->manuf ? ev->manuf : EZB_ZCL_STD_MANUF_CODE,
+            .fc         = { .manuf_specific = ev->manuf != 0, .direction = 1, .dis_default_rsp = 1 },
         },
         .payload = { .tsn = ev->tsn, .rsp_to_cmd = ev->cmd_id, .status_code = status },
     };
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    ezb_zcl_default_rsp_cmd_req(&rsp);
-    esp_zigbee_lock_release();
+    if (stack_enter(portMAX_DELAY)) {
+        ezb_zcl_default_rsp_cmd_req(&rsp);
+        stack_leave();
+    }
 }
 
 /* The answer to a read of Philips' state attribute: what the strip shows, sent
@@ -340,9 +383,11 @@ static void send_state(const node_ev_t *ev)
         .asdu_length  = (uint16_t)len,
         .asdu         = asdu,
     };
-    esp_zigbee_lock_acquire(portMAX_DELAY);
+    if (!stack_enter(portMAX_DELAY)) {
+        return;
+    }
     const ezb_err_t err = ezb_apsde_data_request(&req);
-    esp_zigbee_lock_release();
+    stack_leave();
     if (err != EZB_ERR_NONE) {
         ESP_LOGW(TAG, "ep %d: the state answer was refused (0x%04x)", ev->dst_ep, err);
     }
@@ -359,6 +404,26 @@ static bool frame_is_duplicate(uint16_t src, const ezb_zcl_cmd_hdr_t *h)
                               DUP_WINDOW_US);
 }
 
+/* Hands a frame to node_task. One that finds no room is not remembered as seen, so
+ * that its repeat gets another chance. */
+static void take_frame(const node_ev_t *ev, const ezb_zcl_cmd_hdr_t *h)
+{
+    if (uxQueueSpacesAvailable(s_queue) == 0) {
+        ESP_LOGW(TAG, "ep %d cluster 0x%04x cmd 0x%02x: no room, dropped", ev->dst_ep, ev->cluster, ev->cmd_id);
+        return;
+    }
+    if (!frame_is_duplicate(ev->src, h)) {
+        xQueueSend(s_queue, ev, 0);
+    }
+}
+
+/* Whether a frame came to this node alone. A refusal is answered then even if the
+ * sender wants no answers: ZCL says so, and the hub counts on it. */
+static bool is_unicast(const ezb_zcl_cmd_hdr_t *h)
+{
+    return h->dst_addr.addr_mode == EZB_ADDR_MODE_SHORT && h->dst_addr.u.short_addr < 0xFFF8;
+}
+
 /* A frame on Philips' state cluster for one of the lights: the command that
  * sets a gradient or a colour, or a read of the state attribute. The hub's, as
  * every lamp command is taken from whoever sends it. */
@@ -373,7 +438,8 @@ static void hue_frame(const ezb_zcl_raw_frame_t *raw)
     }
     node_ev_t ev = {
         .dst_ep = h->dst_ep, .src_ep = h->src_ep, .tsn = h->tsn, .cmd_id = h->cmd_id,
-        .want_rsp = !EZB_ZCL_CMD_FC_IS_DIS_DEFAULT_RSP(h->fc), .src = src, .cluster = h->cluster_id,
+        .want_rsp = !EZB_ZCL_CMD_FC_IS_DIS_DEFAULT_RSP(h->fc), .unicast = is_unicast(h),
+        .src = src, .cluster = h->cluster_id, .manuf = h->manuf_code,
     };
     if (EZB_ZCL_CMD_FC_GET_FRAME_TYPE(h->fc) == EZB_ZCL_FRAME_TYPE_CLUSTER_SPECIFIC) {
         if (!node_zcl_decode(h->cluster_id, h->cmd_id, raw->payload, raw->payload_length, &ev.cmd)) {
@@ -388,9 +454,7 @@ static void hue_frame(const ezb_zcl_raw_frame_t *raw)
     }
     /* Seen twice by design - at APS and then at the ZCL hook - and again when the
      * stack retries. */
-    if (!frame_is_duplicate(src, h)) {
-        xQueueSend(s_queue, &ev, 0);
-    }
+    take_frame(&ev, h);
 }
 
 /* Philips' cluster is on no profile the stack knows the commands of, and it may
@@ -477,14 +541,12 @@ static bool raw_frame(const ezb_zcl_raw_frame_t *raw)
     if (!mine) {
         return false;
     }
-    if (frame_is_duplicate(src, h)) {
-        return true;
-    }
     const node_ev_t ev = {
         .type = EV_COMMAND, .dst_ep = h->dst_ep, .src_ep = h->src_ep, .tsn = h->tsn, .cmd_id = h->cmd_id,
-        .want_rsp = !EZB_ZCL_CMD_FC_IS_DIS_DEFAULT_RSP(h->fc), .src = src, .cluster = h->cluster_id, .cmd = cmd,
+        .want_rsp = !EZB_ZCL_CMD_FC_IS_DIS_DEFAULT_RSP(h->fc), .unicast = is_unicast(h),
+        .src = src, .cluster = h->cluster_id, .cmd = cmd,
     };
-    xQueueSend(s_queue, &ev, 0);
+    take_frame(&ev, h);
     return true;
 }
 
@@ -509,12 +571,89 @@ static void schedule_commission(uint8_t mode, int64_t delay_us)
     esp_timer_start_once(s_commission_timer, (uint64_t)delay_us);
 }
 
+/* The way back after a lost parent. The stack only says that it is lost: it goes on
+ * calling itself joined, and commissioning passes over a device that is. What makes it
+ * rejoin is a leave with rejoin, after which it starts the initialization by itself, and
+ * from there on it goes as after a restart (EZB_BDB_SIGNAL_DEVICE_REBOOT).
+ *
+ * That leave erases the stored network, key and all, until the rejoin has worked. A node
+ * that left while its hub was off, and then lost power, would start as one that has none.
+ * So it leaves only once somebody of its network has answered a beacon request, and stays
+ * the child it was until then: a hub that comes back finds it there. */
+static bool s_seen_ours;
+
+/* The Zigbee task. One call per beacon, then NULL. */
+static void look_cb(ezb_nwk_active_scan_result_t *result, void *user_ctx)
+{
+    (void)user_ctx;
+    if (result) {
+        ezb_extpanid_t ours;
+        ezb_nwk_get_extended_panid(&ours);
+        s_seen_ours |= result->extpanid.u64 == ours.u64 && result->enddev_capacity;
+    } else if (!s_joined_at) {
+        schedule_commission(s_seen_ours ? MODE_REJOIN : MODE_LOOK, s_seen_ours ? REJOIN_STEP_US : LOOK_RETRY_US);
+    }
+}
+
+/* Both with the stack lock held. */
+static ezb_err_t look_for_network(void)
+{
+    /* Every channel: the hub may have moved while the node could not hear it. */
+    const ezb_nwk_scan_req_t req = {
+        .scan_type      = EZB_NWK_SCAN_TYPE_ACTIVE,
+        .scan_duration  = 3,
+        .scan_channels  = ALL_CHANNELS,
+        .active_scan_cb = look_cb,
+    };
+    s_seen_ours = false;
+    return ezb_nwk_scan(&req);
+}
+
+static ezb_err_t leave_to_rejoin(void)
+{
+    /* No address is this device itself. From the library's test utilities, which it may
+     * change: to be checked on an upgrade. */
+    const ezb_nwk_leave_req_t req = { .rejoin = true };
+    return ezb_nwk_leave_request(&req);
+}
+
 /* The attributes follow the lights once commands have gone quiet, not after each
  * one, so a burst costs one report. The hub sends a switch-off as two frames, a
  * colour and then OffWithEffect. SYNC_MAX_WAIT_US so a slider's stream of commands
  * still reports as it goes. */
 #define SYNC_QUIET_MS    100
 #define SYNC_MAX_WAIT_US (500 * 1000)
+
+/* What a new network means for the node, once the stack's callback is over: flash
+ * writes and frames are not for the callback. */
+static void after_join(void)
+{
+    if (!node_store_paired()) {
+        node_store_set_paired(true);
+    }
+    /* The hub interrogates on an announce, and that is how it hears of a light added
+     * or removed. One that could not be sent is tried again at the next join. */
+    if (node_store_endpoints() != s_endpoints_digest && stack_enter(portMAX_DELAY)) {
+        ezb_zdo_device_annce_req_t req = { 0 };
+        const ezb_err_t err = ezb_zdo_device_annce_req(&req);
+        stack_leave();
+        if (err == EZB_ERR_NONE) {
+            node_store_set_endpoints(s_endpoints_digest);
+        }
+    }
+    /* Back on Zigbee alone: the hub should stop offering a link. */
+    if (node_mode() == NODE_MODE_ZIGBEE) {
+        node_zb_send_wifi_state(NODE_WIFI_OFF, NULL);
+    }
+}
+
+static uint8_t zcl_status(esp_err_t err)
+{
+    return err == ESP_OK                  ? EZB_ZCL_STATUS_SUCCESS
+           : err == ESP_ERR_INVALID_ARG   ? EZB_ZCL_STATUS_INVALID_VALUE
+           : err == ESP_ERR_NOT_SUPPORTED ? EZB_ZCL_STATUS_UNSUP_CMD
+                                          : EZB_ZCL_STATUS_FAIL;
+}
 
 static void node_task(void *arg)
 {
@@ -526,26 +665,33 @@ static void node_task(void *arg)
         const bool got = xQueueReceive(s_queue, &ev, wait) == pdTRUE;
         if (got) {
             switch (ev.type) {
-            case EV_COMMISSION:
+            case EV_COMMISSION: {
                 /* Queued by a retry from before the stack went down for Wi-Fi:
                  * there is no stack to commission. */
-                if (!s_started) {
+                if (!stack_enter(portMAX_DELAY)) {
                     break;
                 }
-                esp_zigbee_lock_acquire(portMAX_DELAY);
-                if (s_commission_mode == EZB_BDB_MODE_NETWORK_STEERING) {
+                const uint8_t mode = s_commission_mode;
+                if (mode == EZB_BDB_MODE_NETWORK_STEERING) {
                     /* Set before each attempt: it goes to the parent in the association.
                      * Between attempts the receiver has nothing to hear, and left on it
                      * would hold the antenna against the setup hotspot. */
                     ezb_set_rx_on_when_idle(true);
                 }
-                ezb_bdb_start_top_level_commissioning(s_commission_mode);
-                esp_zigbee_lock_release();
-                break;
-            case EV_STATE_READ:
-                if (s_started) {
-                    send_state(&ev);
+                const ezb_err_t err = mode == MODE_LOOK     ? look_for_network()
+                                      : mode == MODE_REJOIN ? leave_to_rejoin()
+                                                            : ezb_bdb_start_top_level_commissioning(mode);
+                if (err != EZB_ERR_NONE) {
+                    ESP_LOGW(TAG, "Commissioning 0x%02x was refused (%d)", mode, err);
+                    if (mode == MODE_LOOK || mode == MODE_REJOIN) {
+                        schedule_commission(MODE_LOOK, LOOK_RETRY_US);   /* no signal follows */
+                    }
                 }
+                stack_leave();
+                break;
+            }
+            case EV_STATE_READ:
+                send_state(&ev);
                 break;
             case EV_COMMAND: {
                 if (!s_started) {
@@ -556,16 +702,18 @@ static void node_task(void *arg)
                     ESP_LOGW(TAG, "ep %d cluster 0x%04x cmd 0x%02x: %s", ev.dst_ep, ev.cluster, ev.cmd_id,
                              esp_err_to_name(err));
                 }
-                if (ev.want_rsp) {
-                    send_default_rsp(&ev, err == ESP_OK              ? EZB_ZCL_STATUS_SUCCESS
-                                          : err == ESP_ERR_INVALID_ARG ? EZB_ZCL_STATUS_INVALID_VALUE
-                                                                       : EZB_ZCL_STATUS_FAIL);
+                if (ev.unicast && (ev.want_rsp || err != ESP_OK)) {
+                    send_default_rsp(&ev, zcl_status(err));
                 }
                 __atomic_store_n(&s_sync_wanted, true, __ATOMIC_RELEASE);
                 break;
             }
             case EV_ENTER_WIFI:
                 ESP_LOGW(TAG, "The hub asks for Wi-Fi, %u min", ev.cmd.level);
+                /* Open already, and perhaps in use: a restart would cut that off. */
+                if (node_wifi_extend(ev.cmd.level)) {
+                    break;
+                }
                 /* With no network to go to it opens its hotspot, with Zigbee off, and this
                  * is the last the hub hears until that closes. */
                 if (!wifi_manager_has_credentials()) {
@@ -581,28 +729,12 @@ static void node_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(300));
                 node_restart_into(NODE_ASK_NONE, 0);
                 break;
-            case EV_WIFI_OFF:
-                node_zb_send_wifi_state(NODE_WIFI_OFF, NULL);
-                break;
-            case EV_ANNOUNCE: {
-                /* The hub interrogates on an announce, and that is how it hears of a
-                 * light added or removed. */
-                if (!s_started) {
-                    break;
-                }
-                ezb_zdo_device_annce_req_t req = { 0 };
-                esp_zigbee_lock_acquire(portMAX_DELAY);
-                const ezb_err_t err = ezb_zdo_device_annce_req(&req);
-                esp_zigbee_lock_release();
-                /* One that could not be sent is tried again at the next join. */
-                if (err == EZB_ERR_NONE) {
-                    node_store_set_endpoints(s_endpoints_digest);
-                }
-                break;
-            }
             default:
                 break;
             }
+        }
+        if (__atomic_exchange_n(&s_joined_news, false, __ATOMIC_ACQ_REL)) {
+            after_join();
         }
         const int64_t now = esp_timer_get_time();
         if (__atomic_exchange_n(&s_sync_wanted, false, __ATOMIC_ACQ_REL) && !sync_since) {
@@ -622,20 +754,12 @@ static void on_network(const char *how)
     ESP_LOGI(TAG, "%s: network 0x%04x, channel %d, short 0x%04x", how, ezb_nwk_get_panid(),
              ezb_nwk_get_current_channel(), ezb_nwk_get_short_address());
     s_joined_at = esp_timer_get_time();
-    /* Only a restart's choice is this fussy. A rejoin the stack starts by itself has
-     * lost its parent, and any parent is better than none. */
+    /* Only a restart's choice is this fussy. A rejoin after a lost parent takes any:
+     * whichever answers is better than none. */
+    s_was_on = true;
     ezb_nwk_set_min_join_lqi(0);
-    /* A short flash write, in the stack's callback: this happens once per boot. */
-    if (!node_store_paired()) {
-        node_store_set_paired(true);
-    }
+    __atomic_store_n(&s_joined_news, true, __ATOMIC_RELEASE);
     node_zb_state_changed();
-    if (node_store_endpoints() != s_endpoints_digest) {
-        post_event(EV_ANNOUNCE);
-    }
-    if (node_mode() == NODE_MODE_ZIGBEE) {
-        post_event(EV_WIFI_OFF);
-    }
 }
 
 static bool app_signal_handler(const ezb_app_signal_t *app_signal)
@@ -658,11 +782,13 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
             /* A rejoin that found nobody, which is what a parent that is off looks
              * like. The network is still ours: keep trying, more slowly. */
             ESP_LOGW(TAG, "%s failed (0x%02x), retrying", name, status);
-            const uint8_t was = s_join_floor;
+            const bool fussy = !s_was_on && s_join_floor;
             s_rejoins_failed++;
-            s_join_floor = node_parent_floor(s_rejoins_failed);
-            ezb_nwk_set_min_join_lqi(s_join_floor);
-            schedule_commission(EZB_BDB_MODE_INITIALIZATION, was ? REJOIN_STEP_US : REJOIN_RETRY_US);
+            if (fussy) {
+                s_join_floor = node_parent_floor(s_rejoins_failed);
+                ezb_nwk_set_min_join_lqi(s_join_floor);
+            }
+            schedule_commission(EZB_BDB_MODE_INITIALIZATION, fussy ? REJOIN_STEP_US : REJOIN_RETRY_US);
         } else if (status != EZB_BDB_STATUS_SUCCESS) {
             schedule_commission(EZB_BDB_MODE_INITIALIZATION, INIT_RETRY_US);
         } else if (ezb_bdb_is_factory_new()) {
@@ -701,6 +827,14 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
         s_joined_at = 0;
         break;
     }
+
+    case EZB_ZDO_SIGNAL_PARENT_LOST:
+        /* The hub cannot reach a child of a router that is gone. Presses act here at
+         * once meanwhile, as with a hub that is off (send_to_hub). */
+        ESP_LOGW(TAG, "Lost the parent, looking for another");
+        s_joined_at = 0;
+        schedule_commission(MODE_LOOK, REJOIN_STEP_US);
+        break;
 
     default:
         break;
@@ -876,6 +1010,9 @@ static void zb_main_task(void *arg)
 
     radio_coex_stop();
     s_started = false;
+    while (__atomic_load_n(&s_users, __ATOMIC_ACQUIRE) > 0) {
+        vTaskDelay(pdMS_TO_TICKS(10));   /* the lock goes with the stack: see stack_enter */
+    }
     esp_zigbee_deinit();
     vTaskDelete(NULL);
 }
@@ -893,7 +1030,7 @@ static void button_sent(ezb_af_user_cnf_t *cnf, void *user_ctx)
 /* From the node's own tasks: takes the stack lock. */
 static esp_err_t send_to_hub(uint8_t cmd_id, uint8_t *data, uint16_t len, ezb_af_user_cnf_callback_t cb, void *ctx)
 {
-    if (!s_started || !s_joined_at) {
+    if (!s_joined_at) {
         return ESP_FAIL;
     }
     /* Not ezb_zcl_custom_cluster_cmd_req, which wants a client of the cluster on this
@@ -912,9 +1049,11 @@ static esp_err_t send_to_hub(uint8_t cmd_id, uint8_t *data, uint16_t len, ezb_af
         .data_length = len,
         .data        = data,
     };
-    esp_zigbee_lock_acquire(portMAX_DELAY);
+    if (!stack_enter(portMAX_DELAY)) {
+        return ESP_FAIL;
+    }
     const ezb_err_t err = ezb_zcl_custom_cmd_req(&cmd);
-    esp_zigbee_lock_release();
+    stack_leave();
     return esp_zigbee_err_to_esp(err);
 }
 
@@ -935,7 +1074,7 @@ esp_err_t node_zb_send_wifi_state(uint8_t state, const uint8_t ipv4[4])
 
 esp_err_t node_zb_start(void)
 {
-    s_queue = xQueueCreate(12, sizeof(node_ev_t));
+    s_queue = xQueueCreate(24, sizeof(node_ev_t));
     if (!s_queue) {
         return ESP_ERR_NO_MEM;
     }
@@ -954,15 +1093,20 @@ esp_err_t node_zb_start(void)
 
 esp_err_t zb_coordinator_stop(void)
 {
-    /* Unjoined, it listens only while it looks for a network, and that goes on: the
-     * hotspot is how somebody configures it while the hub is opened for it. */
-    if (!s_started || !esp_zigbee_is_started() || !s_joined_at) {
+    /* Unpaired, it listens only while it looks for a network, and that goes on: the
+     * hotspot is how somebody configures it while the hub is opened for it. A paired
+     * one that has not found its network again listens between its tries as well. */
+    if (!s_started || !esp_zigbee_is_started() || (!s_joined_at && !node_store_paired())) {
         return ESP_OK;
+    }
+    /* The last the hub hears until the hotspot closes. Long enough for the frame to go. */
+    if (node_zb_send_wifi_state(NODE_WIFI_HOTSPOT, NULL) == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(300));
     }
     ESP_LOGW(TAG, "Stopping the Zigbee stack to free the radio for Wi-Fi");
     /* First, as on the hub: esp_zigbee_stop() ends the mainloop and zb_main_task then
      * calls esp_zigbee_deinit(), while node_task and whoever sends to the hub would
-     * still call into a stack that no longer exists. */
+     * still call into a stack that no longer exists (stack_enter). */
     s_started = false;
     esp_timer_stop(s_commission_timer);
     if (esp_zigbee_stop() != ESP_OK) {

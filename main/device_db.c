@@ -11,6 +11,7 @@
 #include "nvs_flash.h"
 
 #include "device_db.h"
+#include "name_copy.h"
 #include "node_proto.h"
 #include "state_rev.h"
 
@@ -863,7 +864,7 @@ esp_err_t device_db_rename(const uint8_t ieee[ZBC_IEEE_LEN], const char *name)
         DB_UNLOCK();
         return ESP_ERR_NOT_FOUND;
     }
-    strlcpy(dev->name, name, sizeof(dev->name));
+    zbc_name_copy(dev->name, name, sizeof(dev->name));
     esp_err_t err = db_save_locked(dev);
     DB_UNLOCK();
     return err;

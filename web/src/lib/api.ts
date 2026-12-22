@@ -4,13 +4,19 @@
 let onUnauthorized: (() => void) | null = null;
 export const setUnauthorizedHandler = (fn: () => void) => { onUnauthorized = fn; };
 
+/* An answer that is no success, with its status: the message is for people. */
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
 function check(res: Response, body: any) {
   /* Locked out: this browser's key was revoked, or somebody secured the
    * coordinator from another one. The server's access check says so as
    * {"error":"locked"}; any other 401 - a mistyped key on the session route -
    * is not the same thing and must not re-lock the page. */
   if (res.status === 401 && body?.error === "locked") onUnauthorized?.();
-  if (!res.ok) throw new Error((body && body.error) || res.statusText);
+  if (!res.ok) throw new ApiError(res.status, (body && body.error) || res.statusText);
 }
 
 export async function api<T = any>(path: string, options?: RequestInit): Promise<T> {

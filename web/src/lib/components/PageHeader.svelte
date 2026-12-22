@@ -14,6 +14,7 @@
 	<div class="min-w-0 flex-1">
 		<h1 class="text-3xl font-semibold tracking-[-.035em] md:text-4xl">{app.name}</h1>
 		<StatusChips {chips} />
+		{#if app.refused}<p class="text-destructive mt-2 text-sm" role="alert">This page was refused: {app.refused}</p>{/if}
 	</div>
 	{#if adder.lists}
 		<Button bind:ref={adder.el} variant="outline" size="icon" aria-label="Add" aria-expanded={adder.open} onclick={() => (adder.open = !adder.open)}><Plus /></Button>

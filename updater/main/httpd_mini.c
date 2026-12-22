@@ -557,6 +557,28 @@ esp_err_t httpd_resp_sendstr(httpd_req_t *req, const char *str)
     return httpd_resp_send(req, str, HTTPD_RESP_USE_STRLEN);
 }
 
+/* Takes in what the client is still sending after its answer. Closed with bytes unread,
+ * the connection is reset, and a reset can overtake the answer: an upload refused at its
+ * first block would read as a dropped connection, without the reason. Bounded, since
+ * nobody else is served meanwhile. */
+static void take_rest(int fd, size_t left, char *buf, size_t cap)
+{
+    if (left == 0) {
+        return;
+    }
+    const struct timeval brief = { .tv_sec = 2 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &brief, sizeof(brief));
+    shutdown(fd, SHUT_WR);
+    const int64_t deadline = esp_timer_get_time() + 20 * 1000000LL;
+    while (left > 0 && esp_timer_get_time() < deadline) {
+        const ssize_t n = recv(fd, buf, left < cap ? left : cap, 0);
+        if (n <= 0) {
+            break;
+        }
+        left -= (size_t)n;
+    }
+}
+
 static void handle_client(hm_server_t *srv, int fd, char *hdr_buf)
 {
     /* Short timeout for receiving request headers so speculative idle sockets
@@ -652,6 +674,8 @@ static void handle_client(hm_server_t *srv, int fd, char *hdr_buf)
     if (!aux.sent) {
         send_simple(fd, "500 Internal Server Error", "internal error");
     }
+    /* What came with the headers has been read off the socket already. */
+    take_rest(fd, aux.body_left > aux.pre_len ? aux.body_left - aux.pre_len : 0, hdr_buf, HTTPD_MINI_MAX_HDR_BUF);
 }
 
 static void httpd_task(void *arg)

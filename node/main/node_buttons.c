@@ -43,10 +43,19 @@ typedef struct {
     uint8_t type;       /* MSG_* */
     uint8_t key;
     uint8_t event;
-    bool    delivered;
 } msg_t;
 
 enum { MSG_GESTURE, MSG_RESULT, MSG_UNLOCK_OPEN, MSG_UNLOCK_HOTSPOT };
+
+/* What the stack said of each frame, until buttons_task has read it. Beside the queue,
+ * not in it: a queue full of gestures would lose a "delivered", and the press would be
+ * acted on here as well as at the hub. */
+#define VERDICTS 16
+static struct {
+    uint8_t seq;
+    bool    used;
+    bool    delivered;
+} s_verdicts[VERDICTS];
 
 static slot_t             s_slots[NODE_MAX_KEYS];
 static portMUX_TYPE       s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -153,6 +162,22 @@ static void run_local(uint8_t key)
     }
 }
 
+static bool take_verdict(uint8_t *seq, bool *delivered)
+{
+    bool got = false;
+    portENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < VERDICTS && !got; i++) {
+        if (s_verdicts[i].used) {
+            got                = true;
+            *seq               = s_verdicts[i].seq;
+            *delivered         = s_verdicts[i].delivered;
+            s_verdicts[i].used = false;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return got;
+}
+
 static void buttons_task(void *arg)
 {
     (void)arg;
@@ -162,7 +187,13 @@ static void buttons_task(void *arg)
         const TickType_t wait = node_fb_waiting(&s_fb) ? pdMS_TO_TICKS(1000) : portMAX_DELAY;
         const bool got = xQueueReceive(s_queue, &m, wait) == pdTRUE;
         const int64_t now = esp_timer_get_time();
-        uint8_t key;
+        uint8_t key = 0, seq = 0;
+        bool    delivered = false;
+        while (take_verdict(&seq, &delivered)) {
+            if (node_fb_result(&s_fb, seq, delivered, &key)) {
+                run_local(key);
+            }
+        }
         while (node_fb_tick(&s_fb, now, &key)) {
             run_local(key);
         }
@@ -182,10 +213,7 @@ static void buttons_task(void *arg)
             break;
         }
         case MSG_RESULT:
-            if (node_fb_result(&s_fb, m.key, m.delivered, &key)) {
-                run_local(key);
-            }
-            break;
+            break;   /* only wakes the task: see s_verdicts */
         case MSG_UNLOCK_OPEN:
             auth_failsafe_open();
             zbc_state_bump();
@@ -206,8 +234,19 @@ static void buttons_task(void *arg)
 
 void node_buttons_delivered(uint8_t seq, bool delivered)
 {
+    portENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < VERDICTS; i++) {
+        if (!s_verdicts[i].used) {
+            s_verdicts[i].seq       = seq;
+            s_verdicts[i].delivered = delivered;
+            s_verdicts[i].used      = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
     if (s_queue) {
-        const msg_t m = { .type = MSG_RESULT, .key = seq, .delivered = delivered };
+        /* With no room for it the task has gestures to wake for. */
+        const msg_t m = { .type = MSG_RESULT };
         xQueueSend(s_queue, &m, 0);
     }
 }
@@ -273,9 +312,8 @@ void node_buttons_reload(void)
             s->id        = b->id;
             s->gpio      = b->gpio;
             /* The hub's rules name a key, so it must not move when another button is
-             * deleted: its id's, which is stable. button_db hands out one more than the
-             * highest, so an id past the keys takes what is free below. */
-            s->key       = b->id <= NODE_MAX_KEYS ? (uint8_t)(b->id - 1) : 0xFF;
+             * deleted: its id's, which button_db_wired_only keeps within the keys. */
+            s->key       = (uint8_t)(b->id - 1);
             s->inverted  = b->inverted;
             s->is_switch = b->input == ZBC_INPUT_SWITCH;
             s->fallback  = node_buttons_fallback(b);
@@ -286,21 +324,6 @@ void node_buttons_reload(void)
     }
     free(b);
     const bool unlock_self = btn_pins_settle(wanted);
-
-    for (int i = 0; i < used; i++) {
-        if (next[i].key != 0xFF) {
-            continue;
-        }
-        for (uint8_t k = 0; k < NODE_MAX_KEYS && next[i].key == 0xFF; k++) {
-            bool taken = false;
-            for (int j = 0; j < used; j++) {
-                taken = taken || next[j].key == k;
-            }
-            if (!taken) {
-                next[i].key = k;
-            }
-        }
-    }
 
     /* A button whose wiring did not change keeps its state, or a switch left on would
      * read as a flip every time the editor saves. */

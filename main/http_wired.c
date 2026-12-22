@@ -14,6 +14,7 @@
 #include "led_strip_out.h"
 #include "light_math.h"
 #include "local_lights.h"
+#include "name_copy.h"
 #include "ntc.h"
 #include "settings.h"
 #include "thermal.h"
@@ -279,6 +280,9 @@ const char *antenna_from_json(const cJSON *v, int thermal_gpio, uint8_t *out, co
     return NULL;
 }
 
+const char LIGHTS_NOT_APPLIED[] = "stored, but there is too little memory free to change the pins now: "
+                                  "it takes effect at the next restart";
+
 static const char *const PULL_NAMES[]  = { "none", "up", "down" };
 static const char *const INPUT_NAMES[] = { "button", "switch" };
 
@@ -306,10 +310,14 @@ const char *button_wiring_from_json(const cJSON *json, zbc_button_t *b)
             return why;
         }
         b->gpio = (int8_t)pin;
+    } else if (gpio) {
+        return "gpio must be a pin number or null";
     }
     const cJSON *inverted = cJSON_GetObjectItem(json, "inverted");
     if (cJSON_IsBool(inverted)) {
         b->inverted = cJSON_IsTrue(inverted);
+    } else if (inverted) {
+        return "inverted must be true or false";
     }
     const cJSON *pull = cJSON_GetObjectItem(json, "pull");
     if (pull) {
@@ -430,12 +438,13 @@ static const char *gains_from_json(const cJSON *json, uint8_t gain[3])
  * as it was. Returns a reason on refusal, NULL on success. */
 static const char *light_from_json(const cJSON *json, zbc_light_t *out, uint16_t id)
 {
+    const uint8_t was_kind = out->kind;
     const cJSON *name = cJSON_GetObjectItem(json, "name");
     if (cJSON_IsString(name)) {
         if (name->valuestring[0] == '\0') {
             return "a light needs a name";
         }
-        strlcpy(out->name, name->valuestring, sizeof(out->name));
+        zbc_name_copy(out->name, name->valuestring, sizeof(out->name));
     }
 
     const cJSON *gpio = cJSON_GetObjectItem(json, "gpio");
@@ -454,6 +463,8 @@ static const char *light_from_json(const cJSON *json, zbc_light_t *out, uint16_t
     const cJSON *low = cJSON_GetObjectItem(json, "active_low");
     if (cJSON_IsBool(low)) {
         out->active_low = cJSON_IsTrue(low);
+    } else if (low) {
+        return "active_low must be true or false";
     }
 
     const cJSON *boot = cJSON_GetObjectItem(json, "power_on");
@@ -601,7 +612,14 @@ static const char *light_from_json(const cJSON *json, zbc_light_t *out, uint16_t
         return out->kind == ZBC_LIGHT_STRIP ? "the warmest white has to be warmer - fewer kelvin - than the coolest"
                                             : "the warm white has to be warmer - fewer kelvin - than the cold white";
     }
-    const bool three = out->kind == ZBC_LIGHT_CNW;
+    const bool three    = out->kind == ZBC_LIGHT_CNW;
+    const bool new_kind = out->kind != was_kind;
+    if (three && new_kind && !cJSON_GetObjectItem(json, "neutral_kelvin") &&
+        (out->neutral_k <= out->warm_k || out->neutral_k >= out->cold_k)) {
+        /* The field was a strip's white LED until now, or the two whites moved while
+         * nothing showed it. The middle in mireds, as a new light has it. */
+        out->neutral_k = (uint16_t)(2u * out->warm_k * (uint32_t)out->cold_k / ((uint32_t)out->warm_k + out->cold_k));
+    }
     if (three && (out->neutral_k <= out->warm_k || out->neutral_k >= out->cold_k)) {
         return "the neutral white has to lie between the warm and the cold white";
     }
@@ -642,6 +660,23 @@ static const char *light_from_json(const cJSON *json, zbc_light_t *out, uint16_t
     }
 
     const bool tunable = zbc_light_tunable(out->kind);
+    if (tunable && out->mix == ZBC_MIX_CUSTOM &&
+        (!out->curve[0].n || !out->curve[2].n || (three && !out->curve[1].n))) {
+        /* A white without a curve never lights. */
+        if (mix || curves) {
+            return "a custom mix needs a curve for every white of the light";
+        }
+        out->mix = ZBC_MIX_CONSTANT;    /* a type with one more white than the curves are for */
+    }
+    /* A pin kept from an earlier type was fine then; the board may have given it to
+     * something else since. */
+    const int8_t pins[] = { out->gpio, tunable ? out->gpio_warm : -1, three ? out->gpio_neutral : -1 };
+    for (size_t i = 0; new_kind && i < sizeof(pins) / sizeof(pins[0]); i++) {
+        const char *why = pins[i] >= 0 ? local_light_pin_problem(pins[i]) : NULL;
+        if (why) {
+            return why;
+        }
+    }
     if (tunable && out->gpio >= 0 && out->gpio == out->gpio_warm) {
         return "the cold and warm white need two different pins";
     }
@@ -700,7 +735,9 @@ static esp_err_t light_patch(httpd_req_t *req, uint16_t id)
         return send_error(req, "500 Internal Server Error", "could not store the light");
     }
     /* Now rather than at the next reboot, for the reason buttons_reload is. */
-    local_lights_reload();
+    if (local_lights_reload() != ESP_OK) {
+        return send_error(req, "503 Service Unavailable", LIGHTS_NOT_APPLIED);
+    }
     return send_ok(req, "200 OK");
 }
 
@@ -730,6 +767,9 @@ static esp_err_t light_compare(httpd_req_t *req, uint16_t id)
     const esp_err_t err = local_light_compare(id, gain, !off);
     if (err == ESP_ERR_NOT_SUPPORTED) {
         return send_error(req, "409 Conflict", "only an RGBW LED strip is calibrated");
+    }
+    if (err == ESP_ERR_NOT_ALLOWED) {
+        return send_error(req, "409 Conflict", "the overheat protection holds the wired lights off");
     }
     if (err == ESP_ERR_INVALID_STATE) {
         return send_error(req, "409 Conflict", "the strip has no data pin yet");

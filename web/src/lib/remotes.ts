@@ -162,10 +162,15 @@ const GENERIC_KEYS: Record<number, string> = { 0: "Button", 1: "Down / lower but
 const matchKnownKey = (known: KnownRemote | null, key: number, ep?: number | null): KnownKey | undefined =>
   known?.keys.find((x) => x.key === key && (x.ep === undefined || ep === undefined || ep === null || x.ep === ep));
 
+/* A Light Node's control endpoint (NODE_CONTROL_EP in main/node_proto.h). Its keys are
+ * wired buttons, and its own page gives their numbers. */
+const NODE_EP = 200;
+
 /* What a key is called on this remote, falling back to what the key number
  * means for any remote. */
 export function keyName(key: number | null | undefined, known: KnownRemote | null, ep?: number | null): string {
   if (key === null || key === undefined) return "";
+  if (ep === NODE_EP) return `Key ${key}`;
   const k = matchKnownKey(known, key, ep);
   return k ? k.label : GENERIC_KEYS[key] || `Button ${key}`;
 }

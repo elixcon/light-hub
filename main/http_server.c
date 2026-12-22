@@ -36,6 +36,7 @@
 #include "http_server.h"
 #include "http_util.h"
 #include "http_wired.h"
+#include "name_copy.h"
 #include "node_proto.h"
 #include "light_db.h"
 #include "lighting.h"
@@ -1270,9 +1271,7 @@ static esp_err_t device_delete(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN
     if (err == ESP_ERR_NOT_FOUND) {
         return send_error(req, "404 Not Found", "unknown device");
     }
-    if (light_id) {
-        local_lights_reload();
-    }
+    const esp_err_t applied = light_id ? local_lights_reload() : ESP_OK;
     /* A device that is gone must not linger in a group and be commanded again,
      * nor leave a curve behind for whatever joins next. */
     lighting_forget_device(ieee);
@@ -1287,6 +1286,9 @@ static esp_err_t device_delete(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN
         ESP_LOGE(TAG, "Removing a device was not stored: %s", esp_err_to_name(err));
         return send_error(req, "500 Internal Server Error",
                           "removed, but that could not be stored: it is back after a restart");
+    }
+    if (applied != ESP_OK) {
+        return send_error(req, "503 Service Unavailable", LIGHTS_NOT_APPLIED);
     }
     return send_ok(req, "200 OK");
 }
@@ -2064,7 +2066,7 @@ static const char *button_from_json(const cJSON *json, zbc_button_t *out, uint16
         if (name->valuestring[0] == '\0') {
             return "a button needs a name";
         }
-        strlcpy(out->name, name->valuestring, sizeof(out->name));
+        zbc_name_copy(out->name, name->valuestring, sizeof(out->name));
     }
 
     /* The source decides which half of the record means anything, so it is read
@@ -2546,7 +2548,7 @@ static esp_err_t remotes_get(httpd_req_t *req)
  * frame) and which rooms are lit. Compared for equality only. */
 static void state_rev_string(char *out, size_t len)
 {
-    snprintf(out, len, "%lu-%u-%lx", (unsigned long)zbc_state_rev(),
+    snprintf(out, len, "%lx-%lu-%u-%lx", (unsigned long)boot_nonce(), (unsigned long)zbc_state_rev(),
              (unsigned)device_db_count_fresh(ZBC_OFFLINE_AFTER_US), (unsigned long)lighting_rooms_lit());
 }
 
@@ -2561,7 +2563,7 @@ static esp_err_t state_get(httpd_req_t *req)
         return httpd_resp_send(req, BUSY, sizeof(BUSY) - 1);
     }
 
-    char rev[32];
+    char rev[STATE_REV_LEN];
     state_rev_string(rev, sizeof(rev));
 
     /* `?rev=` is what the page saw last time. Nothing new since: answer with
@@ -4970,7 +4972,7 @@ static esp_err_t auth_keys_post(httpd_req_t *req)
         }
         cJSON *n = cJSON_GetObjectItem(json, "name");
         if (cJSON_IsString(n)) {
-            strlcpy(name, n->valuestring, sizeof(name));
+            zbc_name_copy(name, n->valuestring, sizeof(name));
         }
         cJSON_Delete(json);
     }
@@ -5064,10 +5066,22 @@ static esp_err_t auth_dispatch(httpd_req_t *req)
  * guarded - a WLED client sends no key - so it answers nothing at all while the
  * interface is off, and while it is on it can do no more than a WLED could:
  * switch the one room and stream to it. */
+/* A page on the internet whose name now points here: see http_host_is_local. No key
+ * guards the WLED interface, on a secured coordinator either, so nothing else would stop
+ * it. Browsers name the page they send from; Home Assistant and the like do not, and may
+ * use whatever name their network has. */
+static bool wled_foreign_page(httpd_req_t *req)
+{
+    return httpd_req_get_hdr_value_len(req, "Origin") > 0 && foreign_host(req);
+}
+
 static esp_err_t wled_json_dispatch(httpd_req_t *req)
 {
     if (!settings_wled_on()) {
         return send_error(req, "404 Not Found", "the WLED interface is off");
+    }
+    if (wled_foreign_page(req)) {
+        return send_error(req, "403 Forbidden", "only for pages of this network");
     }
     char path[24] = "";
     const char *u = req->uri + strlen("/json");
@@ -5158,7 +5172,7 @@ static esp_err_t wled_ws_send_state(httpd_req_t *req)
  * visitor's browser (http_same_origin); failing here closes the socket. */
 static esp_err_t wled_ws_opened(httpd_req_t *req)
 {
-    if (!settings_wled_on() || !http_same_origin(req)) {
+    if (!settings_wled_on() || !http_same_origin(req) || wled_foreign_page(req)) {
         return ESP_FAIL;                   /* closes the socket */
     }
     return wled_ws_send_state(req);
@@ -5296,8 +5310,8 @@ esp_err_t http_server_start(void)
         GUARDED("/api/matter",        HTTP_GET,    matter_get),
         GUARDED("/api/matter/pair",   HTTP_GET,    matter_pair_get),
         GUARDED("/api/matter/*",      HTTP_POST,   matter_post_dispatch),
-        GUARDED("/api/update/prepare", HTTP_POST,  ota_handle_prepare),
-        GUARDED("/api/updater/*",     HTTP_POST,   updater_dispatch),
+        GUARDED_KEY("/api/update/prepare", HTTP_POST, ota_handle_prepare),   /* firmware outlasts the hotspot too */
+        GUARDED_KEY("/api/updater/*", HTTP_POST,   updater_dispatch),
         GUARDED("/api/zigbee/scan",   HTTP_GET,    zigbee_scan_get),
         GUARDED("/api/zigbee/scan",   HTTP_POST,   zigbee_scan_post),
         GUARDED("/api/zigbee/ota*",   HTTP_GET,    zigbee_ota_dispatch),
@@ -5312,7 +5326,7 @@ esp_err_t http_server_start(void)
          * platform uses, so the same upload works against either. The
          * coordinator cannot write the partition it runs from, so this hands
          * over to the updater - see ota.h. */
-        GUARDED("/update",            HTTP_POST,   ota_handle_handoff),
+        GUARDED_KEY("/update",        HTTP_POST,   ota_handle_handoff),
     };
 #undef GUARDED
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {

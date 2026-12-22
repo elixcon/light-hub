@@ -11,6 +11,11 @@ node_fb_press_t node_fb_press(node_fb_t *fb, uint8_t key, uint8_t ev, bool has_l
 {
     node_fb_press_t out = { .seq = fb->next_seq++, .send_ev = ev, .act_now = false };
     const bool local = has_local && is_press(ev);
+    for (int i = 0; local && i < NODE_FB_PENDING; i++) {
+        if (fb->pending[i].key == key) {
+            fb->pending[i].act_if_lost = false;   /* this press decides now */
+        }
+    }
     if (local && fb->hub_down) {
         out.act_now = true;
         out.send_ev = NODE_BTN_LOCAL;

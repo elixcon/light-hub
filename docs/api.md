@@ -10,6 +10,12 @@ Whatever the access mode, a `POST`, `PATCH` or `DELETE` whose `Origin` header na
 answers `403`: a browser sends one with every cross-site request, so another web page cannot change
 anything here from a visitor's browser. Scripts and `curl` send no `Origin` and are not affected.
 
+A caller without a key also has to use an address of the local network: an IP address, a name without
+a dot, or one ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain` or `.fritz.box`.
+Any other `Host` gets `403`, since a page on the internet can point its own name at an address in your
+network. With a key any name works, such as a reverse proxy's. A body has to come with a `Content-Length`:
+one sent in chunks gets `411`.
+
 ## Examples
 
 ```sh
@@ -69,7 +75,7 @@ not per light.
 
 The web page polls `GET /api/state` instead of the separate routes, because `esp_http_server`
 answers one request at a time and each request costs airtime the Zigbee network needs. `rev` names
-the state the tables were built from. Pass it back as `GET /api/state?rev=...`, and if nothing has
+the state the tables were built from; it changes with every restart, and its form is not fixed. Pass it back as `GET /api/state?rev=...`, and if nothing has
 changed the answer is `{status, auth, rev, unchanged: true}` with no tables, which is what most
 polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tables in `heap`, and with only
 `running` and `ota` in `thread`: the rest is only on `/api/status`.
@@ -78,7 +84,7 @@ polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tab
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/auth` | no key needed: `mode` (`open`, `locked`, `failsafe`, `setup`), whether this caller is `authorized`, seconds left in the failsafe |
+| `GET` | `/api/auth` | no key needed: `mode` (`open`, `locked`, `failsafe`, `setup`), whether this caller is `authorized`, seconds left in the failsafe, and `needs_key`: over the setup hotspot, that this caller has no key and the coordinator wants one for keys, a restore and firmware |
 | `POST` | `/api/auth/session` | no key needed: `{"key":"…"}` signs this browser in with a key; with no body while access is open, issues a new browser key (`issued`, `key`). Over the setup hotspot a coordinator that has keys issues none without one |
 | `GET` | `/` | the web page |
 | `GET` | `/api/auth/keys` | (this route and the two below want a key over the setup hotspot too, once there is one) every key: `id`, `kind`, `name`, `last_used_s_ago`, and which one is `current` |
@@ -106,7 +112,7 @@ polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tab
 | `POST` | `/api/devices/{ieee}/ep/{ep}/curves` | replaces them: `level` points, `chroma` stops; a `null` member clears that part |
 | `DELETE` | `/api/devices/{ieee}/ep/{ep}/curves` | back to passing the brightness straight through |
 | `POST` | `/api/lights` | `{"name":"Porch"}` creates a wired light, answers `id`, `ieee` and `ep` |
-| `POST` | `/api/lights/{id}/compare` | for an RGBW strip's [calibration](wired-lights.md#calibration): `{"red":100,"green":92,"blue":105}` shows the white LED on the first half and the same white from red, green and blue at those values on the second, for five minutes or until any command to the light; `{"off":true}` ends it. Saving `calibration` ends it too. Answers `202`; `409` for any other light or a strip with no data pin |
+| `POST` | `/api/lights/{id}/compare` | for an RGBW strip's [calibration](wired-lights.md#calibration): `{"red":100,"green":92,"blue":105}` shows the white LED on the first half and the same white from red, green and blue at those values on the second, for five minutes or until any command to the light; `{"off":true}` ends it. Saving `calibration` ends it too. Answers `202`; `409` for any other light, a strip with no data pin, or while the overheat protection holds the lights off |
 | `PATCH` | `/api/lights/{id}` | its wiring, any subset: `name`, `gpio`, `active_low`, `power_on` (`off`/`on`/`last`), `kind` (`onoff`/`dim`/`cwww`/`cwnwww`/`strip`), for an [LED strip](wired-lights.md#led-strips) `pixels` (1-300), `order` (`grb`/`rgb`/`brg`/`rbg`/`gbr`/`bgr`), `rgbw`, `reversed`, `layout` (`line`/`loop`/`mirrored`, see [rings](wired-lights.md#rings)), `first_led` (0 to `pixels` - 1, the LED a ring's first colour is at), `cold_kelvin` and `warm_kelvin` (its range), `white_kelvin` (an RGBW strip's white LED, 1000-10000) and `calibration` (`{"red","green","blue"}`, per cent 25-255, see [calibration](wired-lights.md#calibration)), `pwm_hz` (100-19531) for a dimmable or tunable-white light, and for tunable white `gpio_warm`, `cold_kelvin`, `warm_kelvin`, `mix` (`constant`/`full`/`custom`) and `mix_curves` (`{"cold"|"neutral"|"warm": {"points": [[x, y], ...]} \| null}`, x 1 = warm LEDs to 100 = cold, y percent, see [wired lights](wired-lights.md#mixing)), plus `gpio_neutral` and `neutral_kelvin` for three channels; switched and removed through `/api/devices` like any lamp |
 
 ## Rooms
@@ -150,7 +156,7 @@ Rooms are called groups in the API.
 | `POST` | `/api/zigbee/scan` | starts a channel survey (`202`; `409` while the network is not up or a move or survey runs) |
 | `GET` | `/api/zigbee/scan` | the survey: `state` (`idle`/`running`/`done`/`failed`), `channels` (each energy scan's reading in dBm, per channel 11-26) and the other Zigbee `networks` heard |
 | `POST` | `/api/wifi` | `{"ssid":"…","password":"…"}`, then reboots |
-| `POST` | `/api/wifi/test` | from the setup hotspot only: `{"ssid":"…","password":"…"}` tries the network first, stores it and restarts onto it once it has an address; `GET` says how it went |
+| `POST` | `/api/wifi/test` | from the setup hotspot only: `{"ssid":"…","password":"…"}` tries the network first, stores it and restarts onto it once it has an address; `GET` says how it went, in `state`: `checking`, `joined`, `wrong_password`, `security` (it wants a password, or offers nothing newer than WPA), `not_found`, `no_address`, `not_saved` or `failed` |
 | `POST` | `/api/wifi/resume` | leaves a setup hotspot started by ten button presses, back onto the stored network; `/api/status` shows `temporary_hotspot`, `home_ssid` and `returns_in_s` while one runs |
 | `POST` | `/api/restart` | restarts the coordinator, erasing nothing; `409` while a new image is on trial and Wi-Fi has not come up (the restart would roll it back). Built with `CONFIG_ZBC_CRASH_TEST`, `{"crash": "abort"}`, `{"crash": "fault"}` or `{"crash": "stack"}` crashes it instead, to test `last_crash` |
 | `DELETE` | `/api/wifi` | on a [Light Node](light-node.md) only: forgets the stored network and restarts. `200` |
@@ -191,8 +197,8 @@ See [Firmware updates](updates.md), [Updating Zigbee devices](zigbee-device-upda
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/update/prepare` | restarts into the updater, `202`; poll `/api/status` until it says `"updater": true`, then upload |
-| `POST` | `/update` | multipart firmware upload, ESPHome's shape; the coordinator answers `503` and restarts into the updater, which takes the retried upload. A refused file gets `400` and the reason in `X-Ota-Error`: not an app image, or one from an older ESP-IDF than the bootloader's ([updates](updates.md#going-back-to-an-older-version)) |
+| `POST` | `/api/update/prepare` | (this route and the three below want a key over the setup hotspot too, once there is one) restarts into the updater, `202`; poll `/api/status` until it says `"updater": true`, then upload |
+| `POST` | `/update` | multipart firmware upload, ESPHome's shape; the coordinator answers `503` and restarts into the updater, which takes the retried upload. A refused file gets `400` and the reason in `X-Ota-Error`: not an app image, one for another chip, or one from an older ESP-IDF than the bootloader's ([updates](updates.md#going-back-to-an-older-version)) |
 | `POST` | `/api/updater/image` | multipart `elixcon_light_hub_updater.bin`: replaces and checks the updater while the coordinator runs; `/api/status` `ota.updater_valid` says whether it is whole. `400` without writing anything for an updater from an older ESP-IDF than the bootloader's |
 | `POST` | `/api/updater/run` | restarts through the updater and straight back, `202`; how a coordinator on an older partition table gets the new one (`ota.layout` is `"old"`, and `ota.layout_reclaim_kb` is what that gives to the coordinator's firmware) |
 | `GET` | `/api/zigbee/ota` | the active Zigbee device firmware stream, buffer status (`ring`, `buffered`, `source`), target, transfer and last query: the same object as `zigbee.ota` in `/api/status` |

@@ -7,6 +7,7 @@
 #include "nvs.h"
 
 #include "mlight_db.h"
+#include "name_copy.h"
 #include "state_rev.h"
 
 static const char *TAG = "mlight_db";
@@ -231,7 +232,7 @@ esp_err_t mlight_db_rename(uint16_t id, const char *name)
         MDB_UNLOCK();
         return ESP_ERR_NOT_FOUND;
     }
-    strlcpy(row->name, name, sizeof(row->name));
+    zbc_name_copy(row->name, name, sizeof(row->name));
     esp_err_t err = save_locked();
     MDB_UNLOCK();
     return err;

@@ -85,6 +85,8 @@ typedef esp_err_t (*route_fn_t)(httpd_req_t *req);
 
 /* Route handlers: the real handler rides in user_ctx. See http_util.c. */
 esp_err_t guarded(httpd_req_t *req);
+/* Whether a caller without a key came by a name from the internet: see http_host_is_local. */
+bool      foreign_host(httpd_req_t *req);
 esp_err_t guarded_key(httpd_req_t *req);
 esp_err_t watched(httpd_req_t *req);
 
@@ -100,6 +102,10 @@ cJSON *ota_json(void);
 /* The last members of /api/status, the same in both: uptime, why this boot happened, the
  * last crash, and which image this is. */
 void   stream_firmware_status(json_stream_t *js, bool *first);
+/* A number of this boot's own, for the revision: a counter that starts again could stand
+ * where a page last saw it, and the page would keep what it had before the restart. */
+uint32_t boot_nonce(void);
+#define STATE_REV_LEN 48
 /* Whether `?rev=` is what the page saw last time, so nothing has changed since. */
 bool   rev_unchanged(httpd_req_t *req, const char *rev);
 /* The scope of POST /api/factory_reset. False when there is to be no reset: the request

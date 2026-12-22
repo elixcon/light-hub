@@ -80,7 +80,7 @@
 		[((ev.clientX - r.left) / r.width) * CW, ((ev.clientY - r.top) / r.height) * CH];
 
 	function start(ev: PointerEvent, r: DOMRect) {
-		const p = ensure();
+		const had = pts, p = ensure();
 		const [px, py] = local(ev, r);
 		let idx = -1, best = 16;
 		p.forEach((q, i) => {
@@ -96,7 +96,12 @@
 				idx = p.findIndex((q) => q[0] === x);
 			}
 		}
-		if (idx < 0) return false;
+		if (idx < 0) {
+			/* Nothing to drag, but there may be a curve now where there was none, and
+			 * what the chart shows is what the light has to get. */
+			if (p !== had) { onchange(); ondone?.(); }
+			return false;
+		}
 		live = p;
 		dragging = { idx, doomed: false };
 	}

@@ -130,6 +130,17 @@ static void test_speeds(void)
     const uint32_t t2 = strip_fx_retime(&a, &b, t);
     const double   pa = fmod((double)t / a.period_ms, 1.0), pb = fmod((double)t2 / b.period_ms, 1.0);
     EXPECT(fabs(pa - pb) < 0.001, "a new speed moved the rainbow from %.4f to %.4f of a turn", pa, pb);
+
+    /* However long it has run: from the fastest to the slowest, a day no longer fits 32 bits. */
+    strip_fx_setup(&a, &s_rgbw, ZBC_EFFECT_RAINBOW, 255, NULL);
+    strip_fx_setup(&b, &s_rgbw, ZBC_EFFECT_RAINBOW, 0, NULL);
+    for (uint32_t h = 1; h < 1190; h += 37) {
+        const uint32_t ran  = h * 3600000u + 777u;
+        const uint32_t then = strip_fx_retime(&a, &b, ran);
+        const double   was  = (double)(ran % a.period_ms) / a.period_ms, is = (double)(then % b.period_ms) / b.period_ms;
+        EXPECT(fabs(was - is) < 0.001, "after %u hours a new speed moved the rainbow from %.4f to %.4f of a turn",
+               (unsigned)h, was, is);
+    }
 }
 
 static void test_rainbow(void)

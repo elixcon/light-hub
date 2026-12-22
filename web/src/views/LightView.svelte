@@ -24,8 +24,8 @@
 	import NodeWifiCard from "$lib/components/NodeWifiCard.svelte";
 	import MatterExposeRow from "$lib/components/MatterExposeRow.svelte";
 	import { isNode } from "$lib/utils.ts";
-	import { data, pending, key, value, epPct, isRemoteEp, findEp, findGroup, refresh, schedule, seenIeee,
-		setOnOff, setLevel, sendCommand, sendThrottled, throttledWaiting, setPending, getOffEpoch } from "$lib/state.svelte.ts";
+	import { app, data, pending, key, value, epPct, isRemoteEp, findEp, findGroup, refresh, schedule, seenIeee,
+		setOnOff, setLevel, sendCommand, sendThrottled, throttledWaiting, setPending, unsetPending, getOffEpoch } from "$lib/state.svelte.ts";
 	import { api, post, patch, del } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
@@ -43,6 +43,7 @@
 		return parts.length ? parts.join(" · ") : "not measured yet";
 	};
 	import { PINS, PIN_NOTE } from "$lib/buttons.ts";
+	import { lightPins, noPins } from "$lib/wiring.ts";
 	import type { Device, LightKind, LightMix, PowerOn, StripLayout, StripOrder } from "$lib/types.ts";
 	import { curveAt, PRESETS, chromaPresetsFor, clonePoints, clonePath, defaultLevel, defaultPath,
 		switchPoints, switchPointOf, DEFAULT_MIN_K, DEFAULT_MAX_K, type Point, type Stop } from "$lib/curves.ts";
@@ -71,7 +72,8 @@
 	const ctK = $derived(e ? value(ieee, ep, "kelvin", e.kelvin ?? Math.round((minK + maxK) / 2)) : minK);
 	function setCt(k: number) {
 		setPending(key(ieee, ep, "kelvin"), k);
-		sendThrottled(`/api/devices/${ieee}/ep/${ep}/color_temp`, { kelvin: k });
+		const at = key(ieee, ep, "kelvin");
+		sendThrottled(`/api/devices/${ieee}/ep/${ep}/color_temp`, { kelvin: k }, undefined, () => unsetPending(at, k));
 	}
 	/* The "Try it" slider of a light that can only switch sends nothing, so its
 	 * value stays here rather than in `pending`, which only a command clears. */
@@ -142,8 +144,10 @@
 		load(ieee, ep);
 	});
 
-	const ensureLevel = () => (c.level ??= defaultLevel());
-	const ensurePath = () => (c.path ??= defaultPath(canCt, minK, maxK));
+	/* Read back after storing: what `??=` gives is the plain array, and points moved in
+	 * that are not drawn. */
+	const ensureLevel = () => { c.level ??= defaultLevel(); return c.level!; };
+	const ensurePath = () => { c.path ??= defaultPath(canCt, minK, maxK); return c.path!; };
 	const shownLevel = $derived(c.level ?? defaultLevel());
 	const shownPath = $derived(c.path ?? defaultPath(canCt, minK, maxK));
 
@@ -232,6 +236,7 @@
 	/* Addressable LEDs on a data pin: they dim themselves. */
 	const strip = $derived(d?.kind === "strip");
 	const ring = $derived(strip && (d?.layout ?? "line") !== "line");
+	const val = (ev: Event) => (ev.currentTarget as HTMLInputElement | HTMLSelectElement).value;
 	const LAYOUTS: [StripLayout, string][] = [["line", "Strip, end to end"], ["loop", "Ring, closed loop"], ["mirrored", "Ring, mirrored"]];
 	const ORDERS: [StripOrder, string][] = [["grb", "GRB — WS2812B, SK6812"], ["rgb", "RGB — WS2811"], ["brg", "BRG"],
 		["rbg", "RBG"], ["gbr", "GBR"], ["bgr", "BGR"]];
@@ -239,10 +244,13 @@
 		active_low: boolean; power_on: PowerOn; pwm_hz: number; cold_kelvin: number; warm_kelvin: number;
 		neutral_kelvin: number; mix: LightMix; mix_curves: MixCurvesJson; pixels: number; order: StripOrder;
 		rgbw: boolean; reversed: boolean; layout: StripLayout; first_led: number; white_kelvin: number }>;
-	async function saveWiring(body: Wiring, revert?: () => void, id = d?.id) {
+	/* A control keeps what was picked when the value behind it does not change, so the
+	 * form is drawn anew after a refusal, from what the light has. */
+	let refusals = $state(0);
+	async function saveWiring(body: Wiring, id = d?.id) {
 		if (id == null) return;
 		try { await patch(`/api/lights/${id}`, body); }
-		catch (err: any) { toast(err.message); revert?.(); }
+		catch (err: any) { toast(err.message); refusals++; }
 		refresh();
 	}
 
@@ -262,7 +270,7 @@
 		const id = d?.id;
 		if (id == null) return;
 		const body: Wiring = { mix: "custom", mix_curves: curvesToJson($state.snapshot(mix.curves)) };
-		mixSaver.put(() => saveWiring(body, undefined, id));
+		mixSaver.put(() => saveWiring(body, id));
 	}
 	/* Drawn curves start where the formula was, so choosing them changes nothing
 	 * until a point is moved. */
@@ -304,7 +312,7 @@
 </ViewHeader>
 
 {#if !d || !e}
-	<p class="text-muted-foreground mt-6 text-sm">This light is gone.</p>
+	<p class="text-muted-foreground mt-6 text-sm">{app.firstLoad ? "Loading…" : "This light is gone."}</p>
 {:else}
 	{#if d.held}
 		<p class="text-destructive mt-3 text-sm">Held off by the overheat protection — it can be switched on again once the board has cooled.</p>
@@ -321,7 +329,7 @@
 			</div>
 			<dl class="text-muted-foreground grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
 				{#if wired}
-					<dt>Wiring</dt><dd class="text-foreground">{d.gpio == null ? "no pin yet" : `GPIO ${d.gpio}`}</dd>
+					<dt>Wiring</dt><dd class="text-foreground">{lightPins(d) ?? noPins(d)}</dd>
 				{:else}
 					<dt>Model</dt><dd class="text-foreground">{[d.manufacturer, d.model].filter(Boolean).join(" · ") || "unknown"}</dd>
 				{/if}
@@ -482,10 +490,7 @@
 			<div>
 				<Label for={id} class="mb-2 block">{label}</Label>
 				<select {id} class="sel w-full" value={current == null ? "" : String(current)}
-					onchange={(ev) => {
-						const el = ev.currentTarget, was = current == null ? "" : String(current);
-						saveWiring(save(el.value === "" ? null : Number(el.value)), () => { el.value = was; });
-					}}>
+					onchange={(ev) => saveWiring(save(val(ev) === "" ? null : Number(val(ev))))}>
 					<option value="">— no pin yet —</option>
 					{#each LIGHT_PINS as p (p)}<option value={String(p)}>GPIO {p}{PIN_NOTE[p] ? ` — ${PIN_NOTE[p]}` : ""}</option>{/each}
 				</select>
@@ -498,14 +503,12 @@
 			<div>
 				<Label for={id} class="mb-2 block">{label}</Label>
 				<Input {id} type="number" min={1000} max={10000} step={100} value={current}
-					onchange={(ev) => {
-						const el = ev.currentTarget as HTMLInputElement, was = String(current);
-						saveWiring(save(Number(el.value)), () => { el.value = was; });
-					}} />
+					onchange={(ev) => saveWiring(save(Number(val(ev))))} />
 			</div>
 		{/snippet}
 
 		<!-- Wiring -->
+		{#key refusals}
 		<Card.Root class="mt-4">
 			<Card.Header>
 				<Card.Title>Wiring</Card.Title>
@@ -515,10 +518,7 @@
 				<div>
 					<Label for="lkind" class="mb-2 block">Type</Label>
 					<select id="lkind" class="sel w-full" value={d.kind ?? "onoff"}
-						onchange={(ev) => {
-							const el = ev.currentTarget, was = d.kind ?? "onoff";
-							saveWiring({ kind: el.value as LightKind }, () => { el.value = was; });
-						}}>
+						onchange={(ev) => saveWiring({ kind: val(ev) as LightKind })}>
 						<option value="onoff">On/off — a relay, or LEDs on one pin</option>
 						<option value="dim">Dimmable — single-colour LEDs on one PWM pin</option>
 						<option value="cwww">Tunable white — cold and warm white LEDs on two PWM pins</option>
@@ -551,18 +551,12 @@
 						<div>
 							<Label for="lpixels" class="mb-2 block">LEDs on the strip</Label>
 							<Input id="lpixels" type="number" min={1} max={300} step={1} value={d.pixels ?? 30}
-								onchange={(ev) => {
-									const el = ev.currentTarget as HTMLInputElement, was = String(d.pixels ?? 30);
-									saveWiring({ pixels: Number(el.value) }, () => { el.value = was; });
-								}} />
+								onchange={(ev) => saveWiring({ pixels: Number(val(ev)) })} />
 						</div>
 						<div>
 							<Label for="lorder" class="mb-2 block">Colour order</Label>
 							<select id="lorder" class="sel w-full" value={d.order ?? "grb"}
-								onchange={(ev) => {
-									const el = ev.currentTarget, was = d.order ?? "grb";
-									saveWiring({ order: el.value as StripOrder }, () => { el.value = was; });
-								}}>
+								onchange={(ev) => saveWiring({ order: val(ev) as StripOrder })}>
 								{#each ORDERS as [v, label] (v)}<option value={v}>{label}</option>{/each}
 							</select>
 						</div>
@@ -571,10 +565,7 @@
 						<div>
 							<Label for="llayout" class="mb-2 block">Shape</Label>
 							<select id="llayout" class="sel w-full" value={d.layout ?? "line"}
-								onchange={(ev) => {
-									const el = ev.currentTarget, was = d.layout ?? "line";
-									saveWiring({ layout: el.value as StripLayout }, () => { el.value = was; });
-								}}>
+								onchange={(ev) => saveWiring({ layout: val(ev) as StripLayout })}>
 								{#each LAYOUTS as [v, label] (v)}<option value={v}>{label}</option>{/each}
 							</select>
 						</div>
@@ -582,10 +573,7 @@
 							<div>
 								<Label for="lfirst" class="mb-2 block">First colour at LED</Label>
 								<Input id="lfirst" type="number" min={0} max={(d.pixels ?? 30) - 1} step={1} value={d.first_led ?? 0}
-									onchange={(ev) => {
-										const el = ev.currentTarget as HTMLInputElement, was = String(d.first_led ?? 0);
-										saveWiring({ first_led: Number(el.value) }, () => { el.value = was; });
-									}} />
+									onchange={(ev) => saveWiring({ first_led: Number(val(ev)) })} />
 							</div>
 						{/if}
 					</div>
@@ -614,10 +602,7 @@
 						<Label for="lhz" class="mb-2 block">PWM frequency, Hz</Label>
 						<div class="flex flex-wrap items-center gap-2">
 							<div class="w-28"><Input id="lhz" type="number" min={100} max={19531} step={1} value={d.pwm_hz ?? 4882}
-								onchange={(ev) => {
-									const el = ev.currentTarget as HTMLInputElement, was = String(d.pwm_hz ?? 4882);
-									saveWiring({ pwm_hz: Number(el.value) }, () => { el.value = was; });
-								}} /></div>
+								onchange={(ev) => saveWiring({ pwm_hz: Number(val(ev)) })} /></div>
 							{#each HZ_PICKS as [hz, bits] (hz)}
 								<Button variant={d.pwm_hz === hz ? "secondary" : "outline"} size="sm" title="{bits} bits" onclick={() => saveWiring({ pwm_hz: hz })}>{hz}</Button>
 							{/each}
@@ -668,6 +653,7 @@
 				</div>
 			</Card.Content>
 		</Card.Root>
+		{/key}
 		{#if strip && d.rgbw && d.id != null}
 			<StripCalibration id={d.id} cal={d.calibration} />
 		{/if}

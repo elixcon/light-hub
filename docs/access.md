@@ -23,7 +23,11 @@ network. The rest of what the setup hotspot offers is limited, because anyone in
 
 - A configuration backup is never sent over the hotspot, as it holds the Wi-Fi password.
 - Once the coordinator has a key, the hotspot asks for one before it lists, makes or revokes keys,
-  signs in a new browser or restores a backup.
+  signs in a new browser, restores a backup or takes firmware. *Settings → Access* has the field for it.
+
+While there is no key, open the page by its IP address or its local name (`zigbee.local`, or the name your
+router gives it). A name from the internet that leads to the coordinator is refused without a key, because
+any web page could set one up and control your lights from your own browser.
 
 If the stored keys cannot be read, the coordinator stays locked and tries again. The failsafe below
 still lets you in, and a key made then replaces the old ones.

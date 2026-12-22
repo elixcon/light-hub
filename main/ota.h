@@ -60,11 +60,6 @@ const char *ota_updater_version(void);
 /* True while the running image is on trial and has not been confirmed yet. */
 bool ota_pending_verify(void);
 
-/* Whether the updater partition holds an image that verifies - checksum and
- * hash, not just a descriptor. Verified once and kept; the coordinator refuses
- * to hand an update over while this is false. */
-bool ota_updater_valid(void);
-
 /* Why the updater cannot be trusted, or NULL: its image does not verify, or it
  * was built for a partition table that is neither the one on flash nor the one
  * set with ota_set_own_table - an updater that would take this flash for a

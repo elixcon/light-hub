@@ -53,8 +53,8 @@ TESTS    = test_framedup test_nodemode test_fallback test_nodezcl test_variant t
            test_mctl_gate test_mctl_disc test_clause test_parent test_crash test_ent test_stream test_wled \
            test_config_backup test_idfver test_motion test_delayed test_nudged test_bdbpool test_devrow test_radio_mux test_srp_txt test_mctl_switch \
            test_thread_ota test_thread_dnssd \
-           test_gradient test_huegrad test_strip test_ledmix test_effects
-REGIONS  = gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed nudged levels matter slug \
+           test_gradient test_huegrad test_strip test_ledmix test_effects test_held test_hostlocal test_dns test_namecopy
+REGIONS  = held dns-answer host-local gate-types gate-body settle-types settle-body sweep zremote btnstep motion delayed nudged levels matter slug \
            authkey authload switchpoint prewarm fadein roomlit lightaddr cwww ramp pchip updater-decide convert-plan mdns-mini httpd-mini alstate linkgap reach zota-ring zota-wake zota-buf ota-redir \
            mctl-gate mctl-disc clause parent crash-scan ent-frame stream wled-parse cfg-plan idf-ver variant \
            bdb-types bdb-table mremote-types mremote-channels dev-types devrow radio-mux srp-txt tota-admit thread-dnssd thread-move chan-move done fade listen-window radio-pti acks near \
@@ -126,6 +126,9 @@ FROM_wled-parse   = ../main/wled.c
 FROM_cfg-plan     = ../main/config_backup.c
 FROM_idf-ver      = ../main/ota.c
 FROM_variant      = ../main/ota.c
+FROM_held         = ../main/wifi_manager.c
+FROM_dns-answer   = ../main/captive_dns.c
+FROM_host-local   = ../main/auth_http.c
 FROM_bdb-types    = ../main/button_db.h
 FROM_bdb-table    = ../main/button_db.c
 FROM_mremote-types    = ../main/mremote_db.h
@@ -177,7 +180,7 @@ test_matter: test_matter.c levels.inc matter.inc
 test_mctl_gate: test_mctl_gate.c mctl-gate.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
-test_mctl_disc: test_mctl_disc.c mctl-disc.inc
+test_mctl_disc: test_mctl_disc.c mctl-disc.inc ../main/name_copy.h
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_srp_txt: test_srp_txt.c srp-txt.inc
@@ -230,6 +233,18 @@ test_parent: test_parent.c parent.inc
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_unlock: test_unlock.c ../main/btn_gesture.h
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_held: test_held.c held.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_hostlocal: test_hostlocal.c host-local.inc
+	@$(CC) $(CFLAGS) -o $@ $<
+
+test_dns: test_dns.c dns-answer.inc
+	@$(CC) $(CFLAGS) -fsanitize=address -o $@ $<
+
+test_namecopy: test_namecopy.c ../main/name_copy.h
 	@$(CC) $(CFLAGS) -o $@ $<
 
 test_authkey: test_authkey.c authkey.inc

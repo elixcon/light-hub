@@ -52,12 +52,62 @@ timed("switching off drops what a slider left, waiting or not yet due", async ()
   q.slide("/level", 2, 120, quiet);      /* behind the one on the wire */
   q.slide("/level", 3, 120, quiet);      /* its time not come yet */
   assert.ok(q.sliding("/level"));
-  q.cancelSliders();
+  q.dropSlider("/level");
   assert.ok(!q.sliding("/level"));
   q.send("/onoff", "off");
   mock.timers.tick(1000);
   await answer(); await answer();
   assert.deepEqual(sent, [["/level", 1], ["/onoff", "off"]]);
+});
+
+timed("what another slider was left at goes out ahead of a switch", async () => {
+  const { q, sent, answer } = slow();
+  q.send("/scan", 0);
+  q.slide("/a/level", 1, 120, quiet);
+  q.slide("/a/level", 40, 120, quiet);        /* its time not come yet */
+  q.slide("/a/color_temp", 2700, 120, quiet); /* waiting */
+  q.slide("/b/level", 5, 120, quiet);
+  q.dropSlider("/b/level");
+  q.flushSliders();
+  q.send("/b/onoff", "on");
+  mock.timers.tick(1000);
+  for (let i = 0; i < 5; i++) if (sent.length > i) await answer();
+  assert.deepEqual(sent, [["/scan", 0], ["/a/color_temp", 2700], ["/a/level", 40], ["/b/onoff", "on"]]);
+});
+
+timed("a drag's refusal is told once, also when its first value was never sent", async () => {
+  const { q, sent, answer, refuse } = slow();
+  const told: boolean[] = [];
+  const failed = (_: Error, quietly: boolean) => { told.push(!quietly); };
+  q.send("/x", 0);
+  q.slide("/level", 1, 120, failed);
+  q.slide("/level", 2, 120, failed);
+  mock.timers.tick(130);                      /* replaces the first, still waiting */
+  await answer();
+  await refuse("held off");
+  assert.deepEqual(sent, [["/x", 0], ["/level", 2]]);
+  assert.deepEqual(told, [true]);
+  mock.timers.tick(1000);
+  q.slide("/level", 3, 120, failed);          /* a new drag: the first is sent and refused */
+  q.slide("/level", 4, 120, failed);
+  await refuse("held off");
+  mock.timers.tick(130);
+  await refuse("held off");
+  assert.deepEqual(told, [true, true, false]);
+});
+
+timed("a command by another method waits its turn like the rest", async () => {
+  const { q, sent, answer } = slow();
+  const patched: unknown[] = [];
+  q.slide("/compare", 1, 200, quiet);
+  q.slide("/compare", 2, 200, quiet);
+  q.dropSlider("/compare");
+  q.send("/light", { gain: 1 }, async (_, v) => { patched.push(v); });
+  mock.timers.tick(1000);
+  assert.deepEqual(patched, []);
+  await answer();
+  assert.deepEqual(patched, [{ gain: 1 }]);
+  assert.deepEqual(sent, [["/compare", 1]]);
 });
 
 timed("a command of the slider's own path is the newer one", async () => {

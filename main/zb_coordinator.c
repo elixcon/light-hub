@@ -3196,9 +3196,11 @@ static bool frame_is_duplicate(uint16_t saddr, const ezb_zcl_cmd_hdr_t *h)
 /* What each node last said its Wi-Fi is doing. In RAM: it is only true for minutes. */
 #define ZBC_NODE_WIFI_SLOTS 4
 /* A node says so every minute while it has Wi-Fi, and goes quiet when that closes. In
- * its hotspot Zigbee is off, so it cannot say anything until the hotspot closes. */
+ * its hotspot Zigbee is off, so it cannot say anything until the hotspot closes, which
+ * is a quarter of an hour after its page was last used, whenever that is. So that one
+ * stands until the node is back (node_wifi_back), or for a day if it never comes. */
 #define ZBC_NODE_WIFI_STALE_US  (3 * 60 * 1000000LL)
-#define ZBC_NODE_HOTSPOT_STALE_US (15 * 60 * 1000000LL)
+#define ZBC_NODE_HOTSPOT_STALE_US (24 * 60 * 60 * 1000000LL)
 
 static struct {
     uint8_t ieee[ZBC_IEEE_LEN];
@@ -3242,6 +3244,25 @@ static void node_wifi_note(uint16_t saddr, const uint8_t *payload, uint16_t len)
     memcpy(s_node_wifi[slot].ipv4, &payload[1], 4);
     portEXIT_CRITICAL(&s_node_wifi_mux);
     if (!same) {
+        zbc_state_bump();
+    }
+}
+
+/* A node announced itself, so Zigbee is on again and its hotspot is closed. It says so
+ * itself as well, but in one frame that may be lost. */
+static void node_wifi_back(const uint8_t ieee[ZBC_IEEE_LEN])
+{
+    bool closed = false;
+    portENTER_CRITICAL(&s_node_wifi_mux);
+    for (int i = 0; i < ZBC_NODE_WIFI_SLOTS; i++) {
+        if (s_node_wifi[i].used && s_node_wifi[i].state == NODE_WIFI_HOTSPOT &&
+            memcmp(s_node_wifi[i].ieee, ieee, ZBC_IEEE_LEN) == 0) {
+            s_node_wifi[i].state = NODE_WIFI_OFF;
+            closed = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_node_wifi_mux);
+    if (closed) {
         zbc_state_bump();
     }
 }
@@ -7174,6 +7195,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
         }
         device_db_upsert(ieee, params->short_addr, &created);
         interrogate_tries_reset(ieee);
+        node_wifi_back(ieee);
         if (!created) {
             hue_note_announce(params->short_addr, ieee);
         }
@@ -8863,6 +8885,10 @@ static void zb_main_task(void *arg)
     xSemaphoreGive(ready);
     esp_zigbee_launch_mainloop();
 
+    /* zb_coordinator_stop() has turned away whoever comes now, but a task that asked
+     * before it did may be inside the stack or waiting for its lock, and both go with
+     * the stack. The lock is free from here, so they are out in a moment. */
+    vTaskDelay(pdMS_TO_TICKS(500));
     radio_coex_stop();
     esp_zigbee_deinit();
     vTaskDelete(NULL);

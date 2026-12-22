@@ -230,6 +230,12 @@ typedef struct {
     uint16_t clear_s;
 } zbc_button_t;
 
+/* Before button_db_init, for a board with pins and nothing else, a Light Node: the
+ * buttons a hub bound to a remote or a sensor are left out of the table, and every id
+ * is one of 1 to `max_id`, the lowest free one for a new button. The hub knows a
+ * node's button by its id, and has a rule per number for that many. */
+void button_db_wired_only(uint16_t max_id);
+
 /* One gesture's rules: where they start in the pool, and how many (n may be
  * NULL). The counts are trusted, which valid_button() in button_db.c makes safe
  * for anything that came out of the table. */

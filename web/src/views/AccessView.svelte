@@ -5,6 +5,7 @@
 	import { Label } from "$lib/components/ui/label";
 	import { Badge } from "$lib/components/ui/badge";
 	import ViewHeader from "$lib/components/ViewHeader.svelte";
+	import KeyForm from "$lib/components/KeyForm.svelte";
 	import { api, post, del } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
@@ -23,9 +24,11 @@
 	 * at a time anyway, and the second would only queue. */
 	async function load() {
 		try {
-			const list = await api<{ keys: AuthKey[]; max: number }>("/api/auth/keys");
 			a = await api<AuthState>("/api/auth");
-			keys = list.keys; max = list.max; error = "";
+			error = "";
+			if (a.needs_key) return;
+			const list = await api<{ keys: AuthKey[]; max: number }>("/api/auth/keys");
+			keys = list.keys; max = list.max;
 		} catch (err: any) { error = err.message; }
 	}
 	$effect(() => { load(); });
@@ -33,7 +36,9 @@
 	const modeLine = $derived(!a ? "" : ({
 		open: "Open — anyone on your network can use this coordinator, because it has no keys yet.",
 		failsafe: `Failsafe open for another ${a.failsafe_left_s} s — anyone on your network can get in.`,
-		setup: "Setup portal — no key is needed while the coordinator runs its own Wi-Fi.",
+		setup: a.needs_key
+			? "Setup hotspot — the lights and the Wi-Fi settings need no key here. Keys, firmware and restoring a backup do."
+			: "Setup portal — no key is needed while the coordinator runs its own Wi-Fi.",
 		locked: "Locked — every device needs a key.",
 	})[a.mode] || "");
 
@@ -71,6 +76,10 @@
 			<div class="text-destructive text-sm">{error}</div>
 		{:else}
 			<div class="text-muted-foreground text-sm">{modeLine}</div>
+		{/if}
+		{#if a?.needs_key}
+			<KeyForm label="Sign in with a key" ondone={load} />
+		{:else if !error}
 			{#if a && (a.mode === "open" || (a.mode === "setup" && !a.current))}
 				<div><Button onclick={async () => { await claim(); load(); }}>Secure it — give this browser a key</Button></div>
 			{/if}

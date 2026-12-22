@@ -187,8 +187,9 @@ LED by eye, on the light's page under *Calibration*:
 
 Each slider is how much harder that colour's LED is driven than the typical figures say, in per
 cent: 50 to 200 on the page, 25 to 255 by the API. Every white and every colour is worked out again
-from them. The comparison ends after five minutes, at the next command to the light, and when you
-leave the page. An RGB strip has nothing to compare with and no calibration.
+from them. The comparison ends after five minutes, at the next command to the light, when you leave
+the page, and when the overheat protection switches the lights off; while that lasts, none can be
+started. An RGB strip has nothing to compare with and no calibration.
 
 ## Mixing
 

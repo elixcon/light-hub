@@ -9,6 +9,7 @@
 #include "nvs_flash.h"
 
 #include "group_db.h"
+#include "name_copy.h"
 #include "state_rev.h"
 
 static const char *TAG = "group_db";
@@ -212,7 +213,7 @@ esp_err_t group_db_create(const char *name, uint16_t *out_id)
     slot->in_use   = true;
     slot->id       = next;
     slot->last_pct = ZBC_UNKNOWN;
-    strlcpy(slot->name, name, sizeof(slot->name));
+    zbc_name_copy(slot->name, name, sizeof(slot->name));
 
     if (out_id) {
         *out_id = slot->id;
@@ -233,7 +234,7 @@ esp_err_t group_db_rename(uint16_t id, const char *name)
         GDB_UNLOCK();
         return ESP_ERR_NOT_FOUND;
     }
-    strlcpy(g->name, name, sizeof(g->name));
+    zbc_name_copy(g->name, name, sizeof(g->name));
     esp_err_t err = gdb_save_locked();
     GDB_UNLOCK();
     return err;

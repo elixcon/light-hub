@@ -37,8 +37,10 @@
 	const path = $derived(`/api/devices/${ieee}/ep/${ep}/gradient`);
 	const sel = $derived(g.stops[Math.min(g.sel, g.stops.length - 1)]);
 
+	let release: ReturnType<typeof setTimeout> | undefined;
 	function send(now = false) {
 		g.mine = true;
+		clearTimeout(release);      /* the last change's, which would end this one's drag */
 		const body = { colors: $state.snapshot(g.stops) };
 		if (now) sendCommand(path, body).catch((err) => toast(err.message));
 		else sendThrottled(path, body, 300);
@@ -47,7 +49,7 @@
 	function settle() {
 		send(true);
 		schedule(900);
-		setTimeout(() => { g.mine = false; }, 4000);
+		release = setTimeout(() => { g.mine = false; }, 4000);
 	}
 	function pick(hue: number, sat: number) {
 		g.stops[g.sel] = { hue, sat };
@@ -61,6 +63,7 @@
 	}
 	/* One colour again: the selected stop's, as a plain colour. */
 	function single() {
+		clearTimeout(release);
 		g.mine = false;
 		sendCommand(path, { colors: [$state.snapshot(sel)] }).catch((err) => toast(err.message));
 		schedule(900);

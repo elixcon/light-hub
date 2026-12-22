@@ -202,7 +202,8 @@ other board: a Shelly has its overheat sensor on GPIO 3. It cannot be told from 
 
 If a wrong Wi-Fi password is saved from *Settings*, the coordinator reopens its setup hotspot after
 a few failed attempts, so it cannot lock you out, and keeps trying the stored network from there
-every minute. Once a join has failed twice, the serial log lists every network the radio can hear,
+every minute. It waits while a phone is on the hotspot, but no longer than 15 minutes at a time, so a phone
+that stays does not keep it off a network that is back. Once a join has failed twice, the serial log lists every network the radio can hear,
 which tells a bad password apart from a network that is not there at all. An association that never
 turns into a DHCP lease is retried after 20 seconds.
 

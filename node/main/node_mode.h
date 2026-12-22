@@ -32,6 +32,8 @@ node_mode_t node_mode_decide(bool paired, node_ask_t ask, bool has_network);
 #define NODE_WIFI_MINUTES_DEFAULT 15
 /* Once joined from the unpaired state, Wi-Fi stays for whoever is using the page. */
 #define NODE_JOINED_IDLE_US (2 * 60 * 1000000LL)
+/* How long the hub gets to look at a node that has just joined. */
+#define NODE_INTERVIEW_US (45 * 1000000LL)
 
 /* When Wi-Fi's time is up, so this boot should restart into the next mode. All times
  * are in microseconds since boot; last_use is the last HTTP request or the start of

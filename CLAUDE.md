@@ -83,7 +83,9 @@ small drop-in subsets of `esp_http_server` and `espressif/mdns` so the updater f
 
 ### Layers
 
-- `http_server.c` is transport: REST under `/api` (see `docs/api.md`) plus the embedded page. One
+- `http_server.c` is transport: REST under `/api` (see `docs/api.md`) plus the embedded page. A route is
+  registered with `guarded`, or with `guarded_key` where what it does outlasts the setup hotspot (keys,
+  a restore, firmware). One
   request at a time (`esp_http_server`), so the UI polls one route, `GET /api/state?rev=`, which
   answers `unchanged` when `state_rev` has not moved. Anything the page shows must call
   `zbc_state_bump()` when it changes, or it shows stale.
@@ -140,7 +142,7 @@ small drop-in subsets of `esp_http_server` and `espressif/mdns` so the updater f
   quiesced right after `esp_matter::start()` and brought up only on demand during BLE commissioning,
   then torn down before local Thread SRP resolution and CASE.
 - Leaf modules have no ESP-IDF dependencies and compile whole in host tests: `remote.c`,
-  `matter_switch.c`, `matter_ota_file.c`, `colorspace.c`, `gradient.c`, `led_mix.c`, `sun.c`, `tz.c`, `ntc.c`,
+  `matter_switch.c`, `matter_ota_file.c`, `name_copy.h`, `colorspace.c`, `gradient.c`, `led_mix.c`, `sun.c`, `tz.c`, `ntc.c`,
   `zb_ota_file.c`, `light_math.h`, `frame_dup.h`, `btn_gesture.h`, `node_proto.h`, and in `node/main`
   `node_mode.c`, `node_fallback.c`, `node_zcl.c`. Keep them that way.
 - `main/CMakeLists.txt` links several `-Wl,--wrap=` hooks: the 802.15.4 driver (`radio_ed.c`
@@ -175,6 +177,15 @@ from `main/` by path, so keep those files free of rules, rooms and Matter: `loca
 - A button's gesture goes to the hub as a key of the control endpoint, and the rules are the hub's. A
   local fallback light runs only once the stack has given up on a press; see `node_fallback.h` for how
   a double toggle is avoided.
+- Every planned restart brings the lights back as they were: `local_lights_before_restart` runs as a
+  shutdown handler, which on the node stores every light and the ask to resume, and on a hub only what
+  is waiting to be stored. So shared code may call `esp_restart()`; one that joins a network calls
+  `wifi_manager_before_joining()` first, or a paired node boots into Zigbee alone.
+- The node's tasks call the stack between `stack_enter` and `stack_leave`, since the stack can stop under
+  them. Losing the parent is only signalled, and commissioning does nothing while the stack calls itself
+  joined: `EZB_ZDO_SIGNAL_PARENT_LOST` starts a scan, and a leave with rejoin once the network answers.
+  That leave erases the stored network until the rejoin has worked, so never leave without an answer.
+- A button's id is its key plus one, so ids stay within `NODE_MAX_KEYS` (`button_db_wired_only`).
 - Any restart of an image on trial is a rollback. Clear the stack's data with `node_zb_forget_network`
   (NVS namespace `zigbee`), not `esp_zigbee_factory_reset`, which restarts.
 

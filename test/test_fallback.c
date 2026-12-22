@@ -134,6 +134,31 @@ int main(void)
     }
     CHECK(acted == NODE_FB_PENDING);
 
+    /* Nothing seems to happen, so the switch is pressed again before the first verdict:
+     * the light toggles once, for the last press. */
+    memset(&fb, 0, sizeof(fb));
+    p = node_fb_press(&fb, 2, NODE_BTN_CLICK, true, 80 * S);
+    node_fb_press_t other = node_fb_press(&fb, 4, NODE_BTN_CLICK, true, 80 * S);
+    node_fb_press_t again = node_fb_press(&fb, 2, NODE_BTN_CLICK, true, 82 * S);
+    CHECK(!p.act_now && !again.act_now);
+    CHECK(!node_fb_result(&fb, p.seq, false, &key));
+    CHECK(node_fb_result(&fb, again.seq, false, &key));
+    CHECK(key == 2);
+    /* Another key's press is its own. */
+    CHECK(node_fb_result(&fb, other.seq, false, &key));
+    CHECK(key == 4);
+    /* The verdict can also come between the two: acted on, and then at once. */
+    memset(&fb, 0, sizeof(fb));
+    p = node_fb_press(&fb, 2, NODE_BTN_CLICK, true, 80 * S);
+    CHECK(node_fb_result(&fb, p.seq, false, &key));
+    again = node_fb_press(&fb, 2, NODE_BTN_CLICK, true, 85 * S);
+    CHECK(again.act_now && again.send_ev == NODE_BTN_LOCAL);
+    /* A hold in between is not a press, and takes nothing over. */
+    memset(&fb, 0, sizeof(fb));
+    p = node_fb_press(&fb, 2, NODE_BTN_CLICK, true, 80 * S);
+    (void)node_fb_press(&fb, 2, NODE_BTN_HOLD, true, 81 * S);
+    CHECK(node_fb_result(&fb, p.seq, false, &key));
+
     /* The sequence number wraps without confusion. */
     memset(&fb, 0, sizeof(fb));
     fb.next_seq = 255;

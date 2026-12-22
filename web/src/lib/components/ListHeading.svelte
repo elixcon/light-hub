@@ -28,6 +28,7 @@
 	type Named = Extract<AddItem, { path: string }>;
 	let picked = $state<Named | null>(null);
 	let newName = $state("");
+	let making = $state(false);     /* the answer can take seconds, behind a Wi-Fi scan */
 	const naming = $derived(picked ?? (items.length === 1 && "path" in items[0] ? items[0] : null));
 
 	onMount(() => {
@@ -43,13 +44,15 @@
 	}
 	async function create(item: Named) {
 		const name = newName.trim();
-		if (!name) return;
+		if (!name || making) return;
+		making = true;
 		try {
 			const made = await post<{ id: number }>(item.path, { name });
 			adder.open = false;
 			await refresh();
 			navigate(item.to ? item.to(made) : `${item.route}/${made.id}`);
 		} catch (err: any) { toast(err.message); }
+		finally { making = false; }
 	}
 </script>
 
@@ -64,7 +67,7 @@
 		<form class="mt-3 flex gap-2" onsubmit={(e) => { e.preventDefault(); create(naming); }}>
 			<!-- svelte-ignore a11y_autofocus -->
 			<Input bind:value={newName} placeholder={naming.placeholder} aria-label={naming.title} maxlength={31} autofocus />
-			<Button type="submit">Create</Button>
+			<Button type="submit" disabled={making}>Create</Button>
 			<Button variant="ghost" onclick={() => (adder.open = false)}>Cancel</Button>
 		</form>
 	{:else}

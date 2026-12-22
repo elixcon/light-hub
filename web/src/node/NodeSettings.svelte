@@ -6,19 +6,22 @@
 	import Upload from "@lucide/svelte/icons/upload";
 	import AntennaCard from "$lib/components/AntennaCard.svelte";
 	import OtaProgress from "$lib/components/OtaProgress.svelte";
+	import KeyForm from "$lib/components/KeyForm.svelte";
 	import WifiForm from "$lib/components/WifiForm.svelte";
+	import { auth } from "$lib/auth.svelte.ts";
 	import { app, refresh } from "$lib/state.svelte.ts";
 	import { del, post } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { confirm } from "$lib/confirm.svelte.ts";
-	import { ota, uploadFirmware } from "$lib/ota.svelte.ts";
+	import { ota, uploadFirmware, uploadUpdater } from "$lib/ota.svelte.ts";
 
 	const s = $derived(app.status);
 	const z = $derived(s?.zigbee);
 	let name = $state("");
 	let named = false;
 	$effect(() => { if (s && !named) { name = s.name; named = true; } });
-	let fileInput: HTMLInputElement;
+	let fileInput = $state<HTMLInputElement>();
+	let updaterInput = $state<HTMLInputElement>();
 	/* The form scans when it appears, which holds up the page's answers for about five
 	 * seconds. On a network already, that waits until somebody wants another one, and
 	 * nothing is shown until the status says which it is. */
@@ -30,9 +33,14 @@
 		catch (err: any) { toast(err.message); }
 	}
 	function pickFile() {
-		const file = fileInput.files?.[0];
-		fileInput.value = "";
+		const file = fileInput?.files?.[0];
+		if (fileInput) fileInput.value = "";
 		if (file) uploadFirmware(file);
+	}
+	function pickUpdater() {
+		const file = updaterInput?.files?.[0];
+		if (updaterInput) updaterInput.value = "";
+		if (file) uploadUpdater(file);
 	}
 	async function close() {
 		if (!(await confirm("Close Wi-Fi and go back to Zigbee alone? This page goes away. To come back, ask from the hub, or press a wired button ten times in a steady rhythm.", { confirmLabel: "Close Wi-Fi" }))) return;
@@ -64,6 +72,13 @@
 	}
 </script>
 
+{#if auth.state?.needs_key}
+	<Card.Root class="mt-4">
+		<Card.Header><Card.Title>Sign in</Card.Title><Card.Description>This node has access keys. On its setup hotspot its lights and Wi-Fi can be set up without one, but not its firmware.</Card.Description></Card.Header>
+		<Card.Content><KeyForm label="Key" /></Card.Content>
+	</Card.Root>
+{/if}
+
 <Card.Root class="mt-4">
 	<Card.Header><Card.Title>Name</Card.Title></Card.Header>
 	<Card.Content class="flex flex-col gap-2">
@@ -77,7 +92,7 @@
 	<Card.Content class="flex flex-col gap-3">
 		<dl class="text-muted-foreground grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
 			<dt>Network</dt>
-			<dd class="text-foreground">{z?.network_up ? `on channel ${z.channel}` : "looking for one to join"}</dd>
+			<dd class="text-foreground">{z?.network_up ? `on channel ${z.channel}` : s?.node?.mode === "hotspot" ? "off until the hotspot closes" : s ? "looking for one to join" : "…"}</dd>
 			{#if z?.network_up && z.parent}
 				<dt>Connected through</dt>
 				<dd class="text-foreground">{z.parent.coordinator ? "the hub itself" : "a router"}, {z.parent.rssi} dBm</dd>
@@ -99,7 +114,8 @@
 				<Button variant="outline" onclick={forgetWifi}>Forget this network</Button>
 			</div>
 		{/if}
-		<div><Button variant="outline" onclick={close}>Close Wi-Fi now</Button></div>
+		<!-- Unpaired, it has nothing but Wi-Fi to be reached by, and keeps it open. -->
+		{#if s?.node?.paired}<div><Button variant="outline" onclick={close}>Close Wi-Fi now</Button></div>{/if}
 	</Card.Content>
 </Card.Root>
 
@@ -110,9 +126,14 @@
 	<Card.Content class="flex flex-col gap-3">
 		<input type="file" accept=".bin,application/octet-stream" hidden bind:this={fileInput} onchange={pickFile} />
 		<div class="flex flex-wrap gap-2">
-			<Button variant="outline" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={() => fileInput.click()}><Upload /> Update firmware</Button>
+			<Button variant="outline" disabled={ota.busy || s?.ota?.updater_valid === false} onclick={() => fileInput?.click()}><Upload /> Update firmware</Button>
 			<Button variant="ghost" onclick={restart}>Restart</Button>
 		</div>
+		{#if s?.ota?.updater_valid === false}
+			<div class="text-destructive text-xs">{s.ota.updater_problem ?? "The updater cannot be trusted"}, so no update is handed to it. Upload the elixcon_light_hub_updater.bin from this release first.</div>
+			<input type="file" accept=".bin,application/octet-stream" hidden bind:this={updaterInput} onchange={pickUpdater} />
+			<div><Button variant="outline" size="sm" disabled={ota.busy} onclick={() => updaterInput?.click()}>Replace updater…</Button></div>
+		{/if}
 		<OtaProgress />
 	</Card.Content>
 </Card.Root>

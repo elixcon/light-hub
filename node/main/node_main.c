@@ -33,6 +33,7 @@
 #include "settings.h"
 #include "thermal.h"
 #include "wifi_manager.h"
+#include "zb_coordinator.h"
 
 /* partitions.csv as it is flashed, updater row included; main/CMakeLists.txt. */
 extern const uint8_t own_table_start[] asm("_binary_partition_table_full_bin_start");
@@ -44,6 +45,7 @@ static node_mode_t      s_mode;
 static uint8_t          s_minutes;
 static volatile int64_t s_last_use;
 static volatile bool    s_page_served;   /* somebody has used the page since boot */
+static volatile bool    s_tell_hub;      /* the hub should hear of Wi-Fi's state again */
 
 node_mode_t node_mode(void)
 {
@@ -54,6 +56,22 @@ void node_touch(void)
 {
     s_last_use    = esp_timer_get_time();
     s_page_served = true;
+}
+
+bool node_wifi_extend(uint8_t minutes)
+{
+    wifi_mgr_status_t w;
+    if (s_mode != NODE_MODE_STATION) {
+        return false;
+    }
+    wifi_manager_get_status(&w);
+    if (!w.connected) {
+        return false;
+    }
+    s_minutes  = minutes;
+    s_last_use = esp_timer_get_time();
+    s_tell_hub = true;
+    return true;
 }
 
 static int64_t window_end(void)
@@ -75,17 +93,18 @@ int node_window_left_s(void)
     return w.temporary && w.returns_in_s < s ? w.returns_in_s : s;
 }
 
-/* Whichever mode comes next, every light comes back as it is now. */
-static void save_for_restart(node_ask_t ask, uint8_t minutes)
+/* Whichever mode comes next, every light comes back as it is now. This runs in every
+ * planned restart, so it holds for the shared code's too (wifi_manager.c, http_util.c,
+ * ota.c). A crash does not come through here, and is treated as a power cut. */
+void local_lights_before_restart(void)
 {
     local_lights_save_all();
     node_store_set_resume();
-    node_store_set_ask(ask, minutes);
 }
 
 void node_restart_into(node_ask_t ask, uint8_t minutes)
 {
-    save_for_restart(ask, minutes);
+    node_store_set_ask(ask, minutes);
     if (ask == NODE_ASK_HOTSPOT) {
         /* Its own one-shot, so it opens the hotspot whatever network is stored. Does
          * not return. */
@@ -114,7 +133,14 @@ static void window_task(void *arg)
                               : w.connected              ? NODE_WIFI_STATION
                                                          : NODE_WIFI_JOINING;
         static int ticks;
-        if (state != last_state || ++ticks >= 60) {
+        /* It joined while somebody is on the setup hotspot. The hub needs a moment to look
+         * at a new device; after that the receiver only holds the antenna against the
+         * hotspot, and the restart at the end of the window brings Zigbee back. */
+        if (s_mode == NODE_MODE_UNPAIRED && w.mode == WIFI_MGR_MODE_AP && node_zb_joined_at() &&
+            esp_timer_get_time() - node_zb_joined_at() > NODE_INTERVIEW_US) {
+            zb_coordinator_stop();
+        }
+        if (state != last_state || s_tell_hub || ++ticks >= 60) {
             uint8_t ip[4] = { 0 };
             esp_ip4_addr_t addr = { 0 };
             if (esp_netif_str_to_ip4(w.ip, &addr) == ESP_OK) {
@@ -126,6 +152,7 @@ static void window_task(void *arg)
             if (node_zb_send_wifi_state(state, ip) == ESP_OK) {
                 ticks      = 0;
                 last_state = state;
+                s_tell_hub = false;
             }
         }
     }
@@ -144,7 +171,14 @@ bool ota_extra_boot_good(void)
 /* A firmware upload comes back on Wi-Fi, so the page it came from sees it finish. */
 void ota_before_handoff(void)
 {
-    save_for_restart(NODE_ASK_WIFI, 0);
+    node_store_set_ask(NODE_ASK_WIFI, 0);
+}
+
+/* A network was stored, or the one it could not reach is back, and a restart onto it
+ * follows: the page said so. Without this a paired node would come up on Zigbee alone. */
+void wifi_manager_before_joining(void)
+{
+    node_store_set_ask(NODE_ASK_WIFI, 0);
 }
 
 void app_main(void)
@@ -157,6 +191,12 @@ void app_main(void)
     ESP_ERROR_CHECK(err);
     if (node_store_wipe_asked()) {
         ESP_LOGW(TAG, "Factory reset: erasing everything");
+        /* A hub's Matter keys are in a partition of their own, and a node does not use
+         * it. First, since the request to wipe is in the other one. */
+        const esp_err_t matter = nvs_flash_erase_partition("nvs_matter");
+        if (matter != ESP_OK) {
+            ESP_LOGE(TAG, "Could not erase nvs_matter (%s)", esp_err_to_name(matter));
+        }
         ESP_ERROR_CHECK(nvs_flash_erase());
         ESP_ERROR_CHECK(nvs_flash_init());
     }
@@ -177,6 +217,8 @@ void app_main(void)
     ESP_ERROR_CHECK(settings_init());
     antenna_apply();   /* before either radio */
     ESP_ERROR_CHECK(light_db_init());
+    /* A hub's remotes and sensors mean nothing here, and would take the places. */
+    button_db_wired_only(NODE_MAX_KEYS);
     ESP_ERROR_CHECK(button_db_init());
     ESP_ERROR_CHECK(auth_init());
 

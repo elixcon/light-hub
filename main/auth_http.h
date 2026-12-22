@@ -37,6 +37,10 @@ void auth_http_set_cookie(httpd_req_t *req, char *buf, size_t cap, const char *c
  * whatever the access mode: see auth_http.c. */
 bool http_same_origin(httpd_req_t *req);
 
+/* Whether the address a browser was given for this page is one only this network can
+ * hand out: an IP address, a bare name, or one under a suffix for home networks. */
+bool http_host_is_local(httpd_req_t *req);
+
 #ifdef __cplusplus
 }
 #endif

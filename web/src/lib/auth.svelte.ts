@@ -114,16 +114,21 @@ export async function claim() {
   }
 }
 
-export async function signInWithKey(key: string) {
+/* From the lock screen, and from a page the setup hotspot let in without one.
+ * True once this browser is signed in. */
+export async function signInWithKey(key: string): Promise<boolean> {
   key = key.trim();
-  if (!key) { auth.message = "Type the key in first."; return; }
+  auth.message = "";
+  if (!key) { auth.message = "Type the key in first."; return false; }
   auth.signingIn = true;
   try {
     await post("/api/auth/session", { key });
     unlock();
     toast("Signed in");
+    return true;
   } catch (err: any) {
     auth.message = err.message;
+    return false;
   } finally {
     auth.signingIn = false;
   }

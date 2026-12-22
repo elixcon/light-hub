@@ -431,9 +431,44 @@ static void test_effect_arg(void)
        "the slowest and the fastest are kept exactly");
 }
 
+/* On a Light Node a button's id is its key at the hub, of which there are few, and a
+ * table left by a hub holds buttons no wire leads to. */
+static void test_a_node_loads_its_wired_buttons(void)
+{
+    zbc_button_t in, b;
+    memset(&s_table, 0, sizeof(s_table));
+    const int ids[4] = { 3, 9, 2, 40 };
+    for (int i = 0; i < 4; i++) {
+        in     = button(ids[i], 1, 0, 0, 0);
+        in.src = i == 2 ? ZBC_BTN_SRC_ZIGBEE : ZBC_BTN_SRC_GPIO;
+        ok(append_locked(&in), "four buttons fit");
+    }
+    s_table.hdr.version = BUTTON_BLOB_VERSION;
+    static uint8_t blob[sizeof(s_table)];
+    size_t at = sizeof(s_table.hdr) + 4 * sizeof(bdb_head_t);
+    memcpy(blob, &s_table, at);
+    memcpy(blob + at, s_table.rule, s_table.hdr.rules * sizeof(s_table.rule[0]));
+
+    memset(&s_table, 0, sizeof(s_table));
+    ok(table_load(blob, &b) == 0 && s_table.hdr.count == 4, "a hub loads all four");
+    ok(s_table.head[3].id == 40 && new_id() == 41, "with their ids, and the next is the highest and one");
+
+    memset(&s_table, 0, sizeof(s_table));
+    button_db_wired_only(8);
+    ok(table_load(blob, &b) == 0 && s_table.hdr.count == 3, "a node leaves the remote's out");
+    ok(s_table.head[0].id == 3, "an id that is a key stays");
+    ok(s_table.head[1].id == 1 && s_table.head[2].id == 2, "the others get the lowest free ones");
+    ok(s_table.rule[1].group_id == 900 && s_table.rule[2].group_id == 4000, "each with its own rules");
+    ok(new_id() == 4, "and so does a new button");
+    table_remove(find_index(2));
+    ok(new_id() == 2, "also one that was given back");
+    button_db_wired_only(0);
+}
+
 int main(void)
 {
     test_effect_arg();
+    test_a_node_loads_its_wired_buttons();
     test_a_v6_table_converts_whole();
     test_a_full_v6_button();
     test_a_v6_record_with_too_many();
