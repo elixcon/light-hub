@@ -525,6 +525,17 @@ static void move_timestamps(uint64_t active, bool pending, uint64_t pend_active,
     *out_active  = (pending && pend_active > active ? pend_active : active) + 1;
     *out_pending = (pending && pend_ts > active ? pend_ts : active) + 1;
 }
+
+/* The channel the radio mux allows beside the target while a move is under way:
+ * the one Zigbee is on. In a second move that is the first one's target, which
+ * Thread, up to 30 s behind, may not have reached; allowed only Thread's, the
+ * radio stayed there, and Zigbee was deaf until its own change came - the
+ * announcement of the move to the lamps included. Thread's is then the channel
+ * the mux is still locked to, which it allows anyway. */
+static uint8_t move_old_channel(uint8_t thread_ch, uint8_t zb_ch, uint8_t new_ch)
+{
+    return zb_ch != 0 && zb_ch != new_ch ? zb_ch : thread_ch;
+}
 /* >>> end host-test region: thread-move <<< */
 
 esp_err_t thread_mgr_migrate_channel(uint8_t new_ch, uint32_t delay_ms)
@@ -551,7 +562,8 @@ esp_err_t thread_mgr_migrate_channel(uint8_t new_ch, uint32_t delay_ms)
         /* An earlier move's target: Thread arriving there on the way must not
          * lock the radio to it. */
         s_pending_lock_ch = 0;
-        esp_ieee802154_mux_set_transition_channel(old_ch, new_ch);
+        esp_ieee802154_mux_set_transition_channel(
+            move_old_channel(old_ch, esp_ieee802154_mux_get_channel(ESP_IEEE802154_MUX_ZB), new_ch), new_ch);
         ds.mChannel = new_ch;
         ds.mActiveTimestamp.mSeconds = next_active;
         ds.mComponents.mIsActiveTimestampPresent = true;

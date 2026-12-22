@@ -66,6 +66,13 @@ int main(void)
     a = ask(9, &old, 15);
     check(a.active == 10 && a.pending == 10, "an older pending dataset is passed over");
 
+    /* What the radio may be tuned to beside the target. */
+    check(move_old_channel(20, 20, 25) == 20, "one move: the channel both are on");
+    check(move_old_channel(20, 25, 20) == 25, "a move back before Thread has followed: Zigbee's");
+    check(move_old_channel(20, 25, 15) == 25, "or on to a third: Zigbee's");
+    check(move_old_channel(25, 20, 20) == 25, "a move given up: the one Thread went to");
+    check(move_old_channel(20, 0, 25) == 20, "Zigbee's not known: Thread's");
+
     if (failures) {
         printf("\n%d of %d checks failed\n", failures, checks);
         return 1;

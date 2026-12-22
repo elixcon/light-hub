@@ -6551,6 +6551,7 @@ static portMUX_TYPE       s_move_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t            s_move_update_id;
 static uint8_t            s_move_tries;
 static int64_t            s_move_asked_us;   /* the coordinator's last request to itself */
+static bool               s_move_tell_thread; /* OpenThread was too busy to be told of the move */
 static esp_timer_handle_t s_channel_timer;
 
 static bool survey_busy(void);
@@ -6680,7 +6681,7 @@ esp_err_t zb_move_channel(uint8_t channel)
     s_move_asked_us  = esp_timer_get_time();
     /* Keep Thread locked to Zigbee: schedule a Pending Dataset switch with a
      * matching ~8.5 s delay and open the radio mux transition window. */
-    thread_mgr_migrate_channel(channel, 8500);
+    s_move_tell_thread = thread_mgr_migrate_channel(channel, 8500) == ESP_ERR_TIMEOUT;
     move_set(ZB_MOVE_ANNOUNCED, from, channel, false);
     esp_timer_stop(s_channel_timer);
     esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
@@ -6698,10 +6699,21 @@ static void channel_work(void)
     if (m.state != ZB_MOVE_ANNOUNCED && m.state != ZB_MOVE_MOVING) {
         return;
     }
-
     esp_zigbee_lock_acquire(portMAX_DELAY);
     const uint8_t now = ezb_nwk_get_current_channel();
     esp_zigbee_lock_release();
+    /* Untold, Thread would stay where it is, and the radio with it: the mux
+     * lets Zigbee change channel only once Thread's move has opened the way. If
+     * the stack has changed already, the radio follows with Thread, so soon;
+     * and until Thread has been told, the move is not over. */
+    if (s_move_tell_thread) {
+        s_move_tell_thread = thread_mgr_migrate_channel(m.to, now == m.to ? 1000 : 8500) == ESP_ERR_TIMEOUT;
+        if (s_move_tell_thread && now == m.to) {
+            esp_timer_stop(s_channel_timer);
+            esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
+            return;
+        }
+    }
     if (now == m.to) {
         s_net.channel  = m.to;
         s_collide_said = false;
