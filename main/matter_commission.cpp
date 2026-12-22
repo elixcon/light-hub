@@ -412,6 +412,10 @@ int64_t       s_srp_deadline_us;
  * build does not otherwise pull in). */
 uint8_t       s_nonce[32];
 uint8_t       s_lamp_fabric;
+/* The device that has our fabric now, until the pairing has ended well: one that
+ * fails from there on leaves a device that belongs to a box not listing it, and
+ * that only a factory reset frees. See release_unlisted. */
+NodeId        s_bound_node = kUndefinedNodeId;
 /* The lamp's certificate, between the CSR step that makes it and the AddNOC that
  * sends it. Static rather than on the heap: one pairing at a time, 400 bytes. */
 uint8_t       s_noc[Credentials::kMaxCHIPCertLength];
@@ -461,6 +465,7 @@ uint32_t current_gen()
 
 void timeout_cb(System::Layer *, void *);
 void srp_poll_cb(System::Layer *, void *);
+void release_unlisted();
 
 /* Releases everything the pairing holds. Deferred to its own event, never run
  * inside a PASE or invoke callback: the object calling us is still on the stack. */
@@ -482,6 +487,7 @@ void cleanup_work(intptr_t)
     s_on_case_fail.Cancel();
     DeviceLayer::SystemLayer().CancelTimer(timeout_cb, nullptr);
     DeviceLayer::SystemLayer().CancelTimer(srp_poll_cb, nullptr);
+    release_unlisted();
     if (matter_ble_is_active()) {
         matter_ble_stop_async(nullptr, 0);
     }
@@ -587,6 +593,12 @@ void case_connected(void *, Messaging::ExchangeManager &, const SessionHandle & 
     }
     s_case_session.Grab(session);
     set_step(ST_COMPLETE);
+    /* From here, not from the answer: that can be lost, and the device keeps our
+     * fabric all the same. One that never got the command drops the fabric by
+     * itself when its fail-safe runs out; being told to does it no harm. */
+    portENTER_CRITICAL(&s_mux);
+    s_bound_node = s_p.node;
+    portEXIT_CRITICAL(&s_mux);
     invoke(session, GeneralCommissioning::Commands::CommissioningComplete::Type(), "CommissioningComplete failed",
            on_complete);
 }
@@ -1881,18 +1893,44 @@ void drop_discoverer_soon()
     (void)DeviceLayer::PlatformMgr().ScheduleWork(drop_discoverer, 0);
 }
 
-void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
+/* Tells a device whose pairing failed after it took our fabric to forget us
+ * again. Not while its endpoints are still being read, which a pairing that timed
+ * out does not stop: on_discovered decides then, since they may yet be stored. */
+void release_unlisted()
 {
-    if (err != CHIP_NO_ERROR) {
-        fail("could not read the device's endpoints", err);
+    if (s_bound_node == kUndefinedNodeId || (s_disc && s_disc->busy && s_disc->node == s_bound_node)) {
         return;
     }
-    if (lamps == 0 && remotes == 0) {
-        /* Paired, and of no use here: tell it to forget us again rather than
-         * leave a fabric behind in its table. */
-        mctl_remove_node(node, s_lamp_fabric);
-        finish(MCTL_PAIR_FAILED, s_disc && s_disc->full ? "this box has no room for another Matter device"
-                                                        : "that device has no light or switch on it");
+    ESP_LOGW(TAG, "Telling node 0x%016" PRIx64 " to forget us: its pairing did not finish", s_bound_node);
+    mctl_release_node(s_bound_node, s_lamp_fabric);
+    s_bound_node = kUndefinedNodeId;
+}
+
+void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
+{
+    /* The pairing may have timed out during the read, and another begun: that one
+     * is not this answer's to end. */
+    portENTER_CRITICAL(&s_mux);
+    const bool current = s_p.state == MCTL_PAIR_RUNNING && s_p.node == node;
+    portEXIT_CRITICAL(&s_mux);
+    const uint8_t fabric = s_disc ? s_disc->lamp_fabric : s_lamp_fabric;
+    if (node == s_bound_node) {
+        s_bound_node = kUndefinedNodeId;
+    }
+    if (err != CHIP_NO_ERROR || (lamps == 0 && remotes == 0)) {
+        if (current && err != CHIP_NO_ERROR) {
+            fail("could not read the device's endpoints", err);
+        } else if (current) {
+            finish(MCTL_PAIR_FAILED, s_disc && s_disc->full ? "this box has no room for another Matter device"
+                                                            : "that device has no light or switch on it");
+        }
+        /* Paired, and not listed here: it is told to forget us again rather than
+         * left with a fabric in its table that nobody uses. */
+        mctl_release_node(node, fabric);
+        return;
+    }
+    if (!current) {
+        mctl::ctl_reload_now();
         return;
     }
     bool was_ble = false;

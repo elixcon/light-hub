@@ -39,6 +39,8 @@ static auth_record_t     s_keys[CONFIG_ZBC_MAX_AUTH_KEYS];
 /* Beside the table rather than in it, so the stored record never carries it. */
 static int64_t           s_last_used[CONFIG_ZBC_MAX_AUTH_KEYS];
 static SemaphoreHandle_t s_lock;
+/* The stored keys could not be read: there are some, and nobody knows which. */
+static bool              s_unread;
 
 /* A spinlock, not the mutex: the button sampler opens the window from the
  * esp_timer task, which must never wait on anything. */
@@ -165,9 +167,13 @@ static esp_err_t save_locked(void)
         err = nvs_commit(nvs);
     }
     nvs_close(nvs);
+    if (err == ESP_OK) {
+        s_unread = false;                /* whatever was there is replaced */
+    }
     return err;
 }
 
+/* >>> host-test region: authload <<< */
 bool auth_blob_ok(const void *blob, size_t len)
 {
     auth_blob_header_t hdr;
@@ -178,26 +184,49 @@ bool auth_blob_ok(const void *blob, size_t len)
     return hdr.version == AUTH_BLOB_VERSION && len == sizeof(hdr) + (size_t)hdr.count * sizeof(auth_record_t);
 }
 
-static void load_locked(void)
+/* Whether an error means that no keys are stored, rather than that nobody could
+ * tell: none ever were, or - in the updater, on a board that is being converted -
+ * the NVS partition is another firmware's or not there. */
+static bool no_keys_error(esp_err_t err)
+{
+    return err == ESP_ERR_NVS_NOT_FOUND || err == ESP_ERR_NVS_NOT_INITIALIZED || err == ESP_ERR_NVS_PART_NOT_FOUND;
+}
+
+/* The stored blob, for the caller to free. */
+static esp_err_t read_blob(uint8_t **out, size_t *size)
 {
     nvs_handle_t nvs;
-    if (nvs_open(AUTH_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
-        return;
-    }
-    size_t size = 0;
-    if (nvs_get_blob(nvs, AUTH_NVS_KEY, NULL, &size) != ESP_OK || size < sizeof(auth_blob_header_t)) {
-        nvs_close(nvs);
-        return;
-    }
-    uint8_t *blob = malloc(size);
-    if (!blob) {
-        nvs_close(nvs);
-        return;
-    }
-    esp_err_t err = nvs_get_blob(nvs, AUTH_NVS_KEY, blob, &size);
-    nvs_close(nvs);
+    esp_err_t    err = nvs_open(AUTH_NVS_NAMESPACE, NVS_READONLY, &nvs);
     if (err != ESP_OK) {
-        free(blob);
+        return err;
+    }
+    *size = 0;
+    err   = nvs_get_blob(nvs, AUTH_NVS_KEY, NULL, size);
+    if (err == ESP_OK) {
+        *out = malloc(*size ? *size : 1);
+        err  = *out ? nvs_get_blob(nvs, AUTH_NVS_KEY, *out, size) : ESP_ERR_NO_MEM;
+        if (err != ESP_OK) {
+            free(*out);
+        }
+    }
+    nvs_close(nvs);
+    return err;
+}
+
+static void load_locked(void)
+{
+    uint8_t        *blob = NULL;
+    size_t          size = 0;
+    const esp_err_t err  = read_blob(&blob, &size);
+    const bool      was  = s_unread;
+    s_unread = err != ESP_OK && !no_keys_error(err);
+    if (err != ESP_OK) {
+        /* Locked, not open: a fault must not let everybody in who the keys were
+         * made to keep out. Said once, as every request tries again. */
+        if (s_unread && !was) {
+            ESP_LOGE(TAG, "The stored access keys could not be read (%s): locked until they can be."
+                          " Press a button five times to get in", esp_err_to_name(err));
+        }
         return;
     }
 
@@ -225,6 +254,7 @@ static void load_locked(void)
     ESP_LOGI(TAG, "%d access key(s); %s", loaded,
              loaded ? "the web UI needs one" : "the web UI is open to everyone");
 }
+/* >>> end host-test region: authload <<< */
 
 esp_err_t auth_init(void)
 {
@@ -238,7 +268,7 @@ esp_err_t auth_init(void)
     AUTH_LOCK();
     memset(s_keys, 0, sizeof(s_keys));
     load_locked();
-    if (!auth_key_count()) {
+    if (!s_unread && !auth_key_count()) {
         ESP_LOGI(TAG, "No access keys; the web UI is open to everyone");
     }
     AUTH_UNLOCK();
@@ -261,6 +291,9 @@ uint16_t auth_check(const char *presented)
      * there is no reason to hand even that out. */
     uint16_t found = 0;
     AUTH_LOCK();
+    if (s_unread) {
+        load_locked();
+    }
     for (int i = 0; i < CONFIG_ZBC_MAX_AUTH_KEYS; i++) {
         uint8_t diff = 0;
         for (int j = 0; j < 32; j++) {
@@ -295,6 +328,17 @@ size_t auth_key_count(void)
     }
     AUTH_UNLOCK();
     return n;
+}
+
+bool auth_open(void)
+{
+    AUTH_LOCK();
+    if (s_unread) {
+        load_locked();
+    }
+    const bool open = !s_unread && auth_key_count() == 0;
+    AUTH_UNLOCK();
+    return open;
 }
 
 static bool key_taken(uint16_t id)

@@ -106,7 +106,9 @@ void      lighting_forget_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
 
 /* True if any member of the group is currently known to be on: by its own word,
  * or by ours while that is too recent for its word to have caught up - a room
- * switched off a moment ago is off, though its last report still says on. */
+ * switched off a moment ago is off, though its last report still says on. Not a
+ * member that is out of reach, nor one that has said nothing since it was told
+ * to go off: an unplugged lamp would hold the room at "on" for good. */
 bool      lighting_group_any_on(const zbc_group_t *g);
 
 /* Fans out over the group's members. ESP_ERR_NOT_FOUND for an unknown group,

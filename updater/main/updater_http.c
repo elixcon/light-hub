@@ -29,7 +29,7 @@ extern const char page_end[] asm("_binary_page_html_gz_end");
 
 static bool setup_or_open(void)
 {
-    return wifi_manager_mode() == WIFI_MGR_MODE_AP || auth_key_count() == 0;
+    return wifi_manager_mode() == WIFI_MGR_MODE_AP || auth_open();
 }
 
 /* Every caller changes something, so a page of another site is refused first:

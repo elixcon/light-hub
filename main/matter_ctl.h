@@ -74,6 +74,10 @@ typedef struct {
     int64_t last_seen_us;     /* the last report or keep-alive, 0 never */
 } mctl_state_t;
 bool      mctl_get(uint16_t id, mctl_state_t *out);
+/* Whether commands to this lamp are refused because its device is out of reach
+ * (ZB_ERR_UNREACHABLE above). Not simply "not online": a subscription that has
+ * just dropped is usually back in seconds, and the lamp is as it was. */
+bool      mctl_gone(uint16_t id);
 /* Subscription liveness for a Matter remote (mremote_db id). Returns true if
  * online; sets *last_seen_us when non-NULL (0 if never heard since boot). */
 bool      mctl_remote_online(uint16_t id, int64_t *last_seen_us);

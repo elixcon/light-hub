@@ -603,13 +603,28 @@ static bool zbc_should_fade_in(bool fade, int reported_on, int level,
  * already dark is the warm off's dim to PARKED_LEVEL: it lights the lamp, then
  * switches it off.
  *
- * `sent_us` 0 is nothing sent since the restart. */
-static int zbc_believed_on(int reported_on, bool sent_off, int64_t sent_us, int64_t now_us)
+ * An "on" is only worth as much as its age. A lamp that lost its power while lit
+ * never takes it back, and one such member made every press of the room's button
+ * another off. So an "on" from before the off we sent does not outlast that off:
+ * a lamp that is there is read after every command, and says so again if the off
+ * was lost. And of a lamp that is out of reach (`there` false) nobody knows.
+ *
+ * `sent_us` 0 is nothing sent since the restart; `said_s` is when the lamp last
+ * reported on or off, in seconds. Within the second of our command it counts as
+ * the older of the two. */
+static int zbc_believed_on(int reported_on, uint32_t said_s, bool there, bool sent_off, int64_t sent_us,
+                           int64_t now_us)
 {
     if (sent_us > 0 && now_us - sent_us < OWN_WORD_US) {
         return sent_off ? 0 : 1;
     }
-    return reported_on;
+    if (reported_on != 1) {
+        return reported_on;
+    }
+    if (sent_us > 0 && sent_off && (int64_t)said_s <= sent_us / 1000000) {
+        return 0;
+    }
+    return there ? 1 : ZBC_UNKNOWN;
 }
 
 /* Whether a level to come back to, loaded at boot, is out of date. It was stored
@@ -650,13 +665,16 @@ static bool endpoint_is_dark(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
 }
 
 /* See zbc_believed_on. A wired light's state is its own and never lags; it
- * goes through the same rule because its commands are recorded the same way. */
-static int endpoint_lit(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zbc_endpoint_t *e)
+ * goes through the same rule because its commands are recorded the same way.
+ * `e` is one of `dev`'s endpoints. */
+static int endpoint_lit(const zbc_device_t *dev, const zbc_endpoint_t *e)
 {
     bool    sent_off;
     int64_t sent_us;
-    sent_belief(ieee, ep, &sent_off, &sent_us);
-    return zbc_believed_on(e->on_off, sent_off, sent_us, esp_timer_get_time());
+    sent_belief(dev->ieee, e->ep, &sent_off, &sent_us);
+    const uint16_t matter = zbc_mlight_id_from_ieee(dev->ieee);
+    const bool     there  = matter ? !mctl_gone(matter) : dev->online;
+    return zbc_believed_on(e->on_off, e->on_off_s, there, sent_off, sent_us, esp_timer_get_time());
 }
 
 const zbc_endpoint_t *lighting_find_endpoint(const zbc_device_t *dev, uint8_t ep)
@@ -718,6 +736,9 @@ static bool matter_device(uint16_t id, const uint8_t ieee[ZBC_IEEE_LEN], zbc_dev
     e->ep            = ZBC_LIGHT_EP;
     e->features      = row.features;
     e->on_off        = st.on_off;
+    /* A device reports a change before anything else, so every keep-alive of its
+     * subscription says that the state still holds. */
+    e->on_off_s      = (uint32_t)(st.last_seen_us / 1000000);
     e->level         = st.level;
     e->ct_mireds     = st.ct_mireds;
     e->ct_min_mireds = row.ct_min_mireds ? row.ct_min_mireds : ZBC_UNKNOWN;
@@ -780,6 +801,7 @@ bool lighting_get_device(const uint8_t ieee[ZBC_IEEE_LEN], zbc_device_t *out)
                        : dims  ? (ZBC_FEAT_ONOFF | ZBC_FEAT_LEVEL)
                                : ZBC_FEAT_ONOFF;
     e->on_off        = live ? st.on : ZBC_UNKNOWN;
+    e->on_off_s      = (uint32_t)(out->last_seen_us / 1000000);
     e->level         = live && dims ? st.level : ZBC_UNKNOWN;
     e->ct_mireds     = live && tunable && st.mireds > 0 ? st.mireds : ZBC_UNKNOWN;
     e->ct_min_mireds = strip || tunable ? (int32_t)(1000000 / l.cold_k) : ZBC_UNKNOWN;
@@ -1415,14 +1437,14 @@ _Static_assert(WARM_FADE_MAX_DS * 150000LL + 1000000LL < OWN_WORD_US, "a fading 
  * A Matter lamp warms as it dims, like a filament, down to the very bottom, where
  * it switches itself off (mctl_warm_off does all of it). Set to the colour at once,
  * as a Zigbee lamp is, an IKEA KAJPLATS showed its warmest white at 94 % before it
- * began to dim (2026-12-18). */
-static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
-                              const zbc_endpoint_t *e, uint16_t transition_ds, al_shift_t al)
+ * began to dim (2026-12-18).
+ *
+ * `lit` is endpoint_lit(), asked by the caller: before anything below records
+ * this off, which would make every lamp read as dark. */
+static esp_err_t off_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, const zbc_endpoint_t *e,
+                              int lit, uint16_t transition_ds, al_shift_t al)
 {
-    /* Asked before anything below records this off, which would make every lamp
-     * read as dark. */
-    const uint16_t mireds = e ? prewarm_mireds(settings_warm_off() && !gradient_holds(ieee, ep),
-                                               endpoint_lit(ieee, ep, e) == 1, e)
+    const uint16_t mireds = e ? prewarm_mireds(settings_warm_off() && !gradient_holds(ieee, ep), lit == 1, e)
                               : 0;
     const bool     fade   = transition_ds > 0;
     const bool     glide  = fade && e && glides(ieee, ep, e);
@@ -1740,12 +1762,15 @@ static esp_err_t set_brightness_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
      * that is what lets one lamp drop out of a group while the others carry on. */
     if (t.pct == 0) {
         esp_err_t err = ESP_OK;
-        if (!have_curves || cs.sent_off != 1) {
+        /* Once, not at every step below the threshold - unless the lamp is lit
+         * all the same: something else switched it on, or it had its power back. */
+        const int lit = endpoint_lit(&dev, e);
+        if (switch_should_send(false, have_curves ? cs.sent_off : ZBC_UNKNOWN, lit)) {
             /* Only if nothing was ever commanded - see the note on the on/off
              * path below. The last non-zero request already recorded itself. */
             remember_reported_level(ieee, ep, e);
             /* Fade out rather than cut, for the same reason as above. */
-            err = off_endpoint(ieee, ep, e, transition_ds, al);
+            err = off_endpoint(ieee, ep, e, lit, transition_ds, al);
         }
         /* Only latched once it went out, as in set_switch_point: latched for a
          * lamp that was not answering, the next request below its threshold
@@ -1833,7 +1858,7 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
 
     /* A fade has to know which way it is going, so a toggle is resolved here.
      * With no state to resolve it from, the lamp decides and gets no fade. */
-    const int lit = e ? endpoint_lit(ieee, ep, e) : ZBC_UNKNOWN;
+    const int lit = e ? endpoint_lit(&dev, e) : ZBC_UNKNOWN;
     if (cmd == ZB_ONOFF_TOGGLE && lit != ZBC_UNKNOWN) {
         cmd = lit == 1 ? ZB_ONOFF_OFF : ZB_ONOFF_ON;
     }
@@ -1854,7 +1879,7 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
          * the lamp's decision, and this must not run on a lamp coming on. It
          * leaves no belief behind either, for the same reason: only the lamp
          * knows which way it went, and its report is the way to hear of it. */
-        err = cmd == ZB_ONOFF_OFF ? off_endpoint(ieee, ep, e, 0, al)
+        err = cmd == ZB_ONOFF_OFF ? off_endpoint(ieee, ep, e, lit, 0, al)
                                   : switch_endpoint(ieee, ep, cmd);
         /* An On comes back at the lamp's own level, which is what the colour
          * curve is to be read at - as the fade below does. Unresolved after a
@@ -1877,7 +1902,7 @@ static esp_err_t set_onoff_ex(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, zb_o
          * already recorded it. The lamp's report is only a fallback for a level
          * nobody has set through here since the restart. */
         remember_reported_level(ieee, ep, e);
-        err = off_endpoint(ieee, ep, e, ds, al);
+        err = off_endpoint(ieee, ep, e, lit, ds, al);
     } else {
         int        pct        = recall_level(ieee, ep, e);
         const bool remembered = pct > 0;
@@ -1959,7 +1984,7 @@ bool lighting_group_any_on(const zbc_group_t *g)
             continue;
         }
         const zbc_endpoint_t *e = lighting_find_endpoint(&dev, g->members[m].ep);
-        if (e && endpoint_lit(g->members[m].ieee, g->members[m].ep, e) == 1) {
+        if (e && endpoint_lit(&dev, e) == 1) {
             return true;
         }
     }
@@ -2126,7 +2151,7 @@ bool lighting_group_known_off(uint16_t group_id)
             continue;
         }
         const zbc_endpoint_t *e = lighting_find_endpoint(&dev, g.members[m].ep);
-        const int lit = e ? endpoint_lit(g.members[m].ieee, g.members[m].ep, e) : ZBC_UNKNOWN;
+        const int lit = e ? endpoint_lit(&dev, e) : ZBC_UNKNOWN;
         if (lit == 1) {
             return false;
         }
@@ -2269,7 +2294,7 @@ bool lighting_target_state(const lighting_target_t *t, bool *on, int *pct)
     if (!e) {
         return false;
     }
-    const bool lit = endpoint_lit(t->ieee, t->ep, e) == 1;
+    const bool lit = endpoint_lit(&dev, e) == 1;
 
     /* The brightness asked for, as a room's is the one it was last commanded:
      * a lamp's report lags a ramp, and a sweep that started from it would jump.
@@ -2307,7 +2332,7 @@ bool lighting_target_known_off(const lighting_target_t *t)
     }
     zbc_device_t          dev;
     const zbc_endpoint_t *e = target_endpoint(t, &dev);
-    return !e || endpoint_lit(t->ieee, t->ep, e) == 0;
+    return !e || endpoint_lit(&dev, e) == 0;
 }
 
 esp_err_t lighting_target_set_onoff(const lighting_target_t *t, zb_onoff_cmd_t cmd,
@@ -2415,7 +2440,7 @@ static void settle_color(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t 
     const zbc_endpoint_t *e = lighting_find_endpoint(&dev, ep);
     zbc_curveset_t        cs;
     const int             input_pct = curve_db_input_pct(ieee, ep);
-    if (!e || endpoint_lit(ieee, ep, e) != 1 || input_pct <= 0 || !curve_db_get(ieee, ep, &cs)) {
+    if (!e || endpoint_lit(&dev, e) != 1 || input_pct <= 0 || !curve_db_get(ieee, ep, &cs)) {
         return;
     }
     zbc_lamp_target_t t;
@@ -2634,7 +2659,7 @@ static void stream_snapshot(const zb_ent_lamp_t *lamp, stream_lamp_t *out)
     if (!e) {
         return;
     }
-    out->was_on     = (int8_t)endpoint_lit(lamp->ieee, lamp->ep, e);
+    out->was_on     = (int8_t)endpoint_lit(&dev, e);
     out->color_mode = e->color_mode;
     out->ct_mireds  = e->ct_mireds;
     out->hue        = e->hue;
@@ -2667,7 +2692,7 @@ static void stream_restore_lamp(const stream_lamp_t *l, int al_pct, al_shift_t a
     }
     const uint16_t ds = settings_transition_ds();
     if (l->was_on != 1) {
-        off_endpoint(l->ieee, l->ep, e, ds, AL_NO_SHIFT);
+        off_endpoint(l->ieee, l->ep, e, endpoint_lit(&dev, e), ds, AL_NO_SHIFT);
         return;
     }
     zbc_curveset_t cs;
@@ -2722,7 +2747,7 @@ static __attribute__((noinline)) uint8_t stream_darken(uint16_t group_id, const 
         if (!e) {
             continue;
         }
-        const int lit = endpoint_lit(ieee, ep, e);
+        const int lit = endpoint_lit(&dev, e);
         if (lit == 0 || set_onoff_ex(ieee, ep, ZB_ONOFF_OFF, AL_NO_SHIFT) != ESP_OK) {
             continue;
         }

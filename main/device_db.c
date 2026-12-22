@@ -920,8 +920,12 @@ esp_err_t device_db_set_attr_by_short(uint16_t short_addr, uint8_t ep, zbc_attr_
     /* Normalise the ZCL boolean to 1/0, but let ZBC_UNKNOWN through: the
      * audit records it to say the lamp has gone quiet, and a plain
      * truth test would turn that -1 into a confident "on". */
-    case ZBC_ATTR_ONOFF:      e->on_off     = value == ZBC_UNKNOWN ? ZBC_UNKNOWN
-                                                                  : (value ? 1 : 0); break;
+    case ZBC_ATTR_ONOFF:
+        e->on_off = value == ZBC_UNKNOWN ? ZBC_UNKNOWN : (value ? 1 : 0);
+        if (value != ZBC_UNKNOWN) {
+            e->on_off_s = (uint32_t)(dev->last_seen_us / 1000000);
+        }
+        break;
     case ZBC_ATTR_LEVEL:      e->level      = (int16_t)value;     break;
     case ZBC_ATTR_CT:         e->ct_mireds  = value;              break;
     case ZBC_ATTR_HUE:        e->hue        = (int16_t)value;     break;

@@ -100,6 +100,7 @@ typedef struct {
     uint16_t device_id;     /* HA device id from the simple descriptor */
     uint16_t features;      /* ZBC_FEAT_* */
     int8_t   on_off;        /* 1 on, 0 off, ZBC_UNKNOWN */
+    uint32_t on_off_s;      /* when the lamp last said so, seconds since boot; 0 never. Not stored */
     int16_t  level;         /* 0-254, ZBC_UNKNOWN */
     int32_t  ct_mireds;     /* current colour temperature, ZBC_UNKNOWN */
     int32_t  ct_min_mireds; /* coolest the lamp can go, ZBC_UNKNOWN */

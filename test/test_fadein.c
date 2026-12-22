@@ -34,10 +34,23 @@ static void expect(const char *what, bool fade, int reported_on, int level,
     }
 }
 
+/* A lamp in reach, whose report is from just now. */
 static void believe(const char *what, int reported_on, bool sent_off, int64_t sent_us,
                     int64_t now_us, int want)
 {
-    const int got = zbc_believed_on(reported_on, sent_off, sent_us, now_us);
+    const int got = zbc_believed_on(reported_on, (uint32_t)(now_us / S), true, sent_off, sent_us, now_us);
+    checks++;
+    if (got != want) {
+        failures++;
+        printf("\n  %-38s expected %d, got %d", what, want, got);
+    }
+}
+
+/* The same with the report's age and the lamp's reach given. */
+static void believe_old(const char *what, int reported_on, int64_t said_us, bool there, bool sent_off,
+                        int64_t sent_us, int64_t now_us, int want)
+{
+    const int got = zbc_believed_on(reported_on, (uint32_t)(said_us / S), there, sent_off, sent_us, now_us);
     checks++;
     if (got != want) {
         failures++;
@@ -145,6 +158,23 @@ int main(void)
     believe("nothing sent, lamp says on",     1, false, 0, now, 1);
     believe("nothing sent, lamp says off",    0, false, 0, now, 0);
     believe("nothing sent, 2 s after boot",   0, false, 0, 2 * S, 0);
+
+    /* A lamp that lost its power while lit. Its last word is "on" for good, and
+     * read as that, every press of the room's button is one more off. The first
+     * press may still be: nobody has been told anything yet. */
+    believe_old("unplugged, not noticed yet",  1, 50 * S, true,  false, 40 * S, now, 1);
+    believe_old("unplugged, told off since",   1, 50 * S, true,  true,  60 * S, now, 0);
+    believe_old("the same an hour later",      1, 50 * S, true,  true,  60 * S, now + 3600 * S, 0);
+    believe_old("said on as the off went out", 1, 60 * S + S / 2, true, true, 60 * S + S / 4, now, 0);
+    /* The off was lost on a lamp that is there: it is read, and says on again. */
+    believe_old("off lost, read again",        1, 64 * S, true,  true,  60 * S, now, 1);
+    /* Known to be out of reach, whatever it said and was told. */
+    believe_old("out of reach, last said on",  1, 50 * S, false, false, 40 * S, now, ZBC_UNKNOWN);
+    believe_old("out of reach, never told",    1, 50 * S, false, false, 0, now, ZBC_UNKNOWN);
+    believe_old("out of reach, told off",      1, 50 * S, false, true,  60 * S, now, 0);
+    believe_old("out of reach, last said off", 0, 50 * S, false, false, 0, now, 0);
+    /* Just told to come on: our word, as ever. */
+    believe_old("told on a second ago",        0, 50 * S, false, false, now - S, now, 1);
 
     /* A level to come back at that was loaded at boot. It is for a dark lamp,
      * whatever level that lamp holds: a warm off cuts its own dim short, and a

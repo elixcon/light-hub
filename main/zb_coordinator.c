@@ -249,6 +249,7 @@ static int64_t  s_permit_deadline_us;
 static esp_timer_handle_t s_retry_timer;
 static esp_timer_handle_t s_refresh_timer;
 static esp_timer_handle_t s_near_timer;
+static esp_timer_handle_t s_fade_timer;
 static int64_t s_near_from_us;   /* when the network came up; set before the timer starts */
 static ezb_bdb_comm_mode_mask_t s_retry_mode;
 /* A formation the stack reported as failed, to be started again at once rather
@@ -353,6 +354,7 @@ static void hue_bind_post(uint16_t short_addr, bool force);
 static void hue_note_notify(uint16_t short_addr);
 static void ask_when_heard(uint16_t short_addr);
 static void write_onoff_transition(uint16_t short_addr, uint8_t ep, uint16_t ds, bool verify);
+static void fade_answered(uint16_t short_addr, uint8_t ep);
 
 /* One command to a lamp, in the form the ordering gate below stores and replays.
  * Every state-changing command this coordinator sends is one of these; the
@@ -1613,8 +1615,12 @@ static uint32_t bind_cluster_index(uint16_t cluster_id)
  *
  * Keyed by IEEE, which survives a rejoin; a short address can pass to another
  * device. A row per endpoint with a bit per cluster, since the IEEE is most of
- * a row: 1.7 KB, where a row per answer took 10.7. `refused` keeps which answer
- * it was, for the API: a refusal stops the asking just the same. */
+ * a row: 1.9 KB, where a row per answer took 10.7. `refused` keeps which answer
+ * it was, for the API: a refusal stops the asking just the same.
+ *
+ * The row also says whether the endpoint has yet to be told the fade time, see
+ * fade_work. */
+/* >>> host-test region: done <<< */
 typedef enum { ZBC_DONE_BIND = 0, ZBC_DONE_CONFIG, ZBC_DONE_KINDS } zbc_done_kind_t;
 
 /* The clusters an answer is kept for, a bit each: the bindable ones in their
@@ -1627,6 +1633,8 @@ typedef struct {
     uint8_t ep;                          /* 0, which no endpoint is: a free row */
     uint8_t answered[ZBC_DONE_KINDS];    /* a bit per cluster, done_bit() */
     uint8_t refused[ZBC_DONE_KINDS];     /* of those, the ones answered with a no */
+    uint8_t fade_left;                   /* how often the fade time may still be written, 0 done */
+    bool    fade_out;                    /* and whether the present one has been */
 } zbc_done_t;
 
 /* As many endpoints as the devices can have. A Hue dimmer's button binding sits
@@ -1697,6 +1705,24 @@ static bool done_refused_ieee(zbc_done_kind_t k, const uint8_t ieee[ZBC_IEEE_LEN
     return (s_done[i].refused[k] & (1u << b)) != 0;
 }
 
+/* The endpoint's row, made if there is none; -1 when they have run out. Under
+ * the stack lock, or in the Zigbee task. */
+static int done_row_make(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
+{
+    int i = done_row(ieee, ep);
+    if (i >= 0 || ep == 0) {
+        return i;
+    }
+    for (i = 0; i < ZBC_DONE_ROWS && s_done[i].ep != 0; i++) {
+    }
+    if (i == ZBC_DONE_ROWS) {
+        return -1;
+    }
+    memcpy(s_done[i].ieee, ieee, ZBC_IEEE_LEN);
+    s_done[i].ep = ep;                   /* after the IEEE: zb_report_state reads without a lock */
+    return i;
+}
+
 /* The first answer stands until done_forget. */
 static void done_mark(zbc_done_kind_t k, uint16_t short_addr, uint8_t ep, uint16_t cluster_id,
                       bool refused)
@@ -1706,15 +1732,9 @@ static void done_mark(zbc_done_kind_t k, uint16_t short_addr, uint8_t ep, uint16
     if (b < 0 || ep == 0 || !ieee_of(short_addr, ieee)) {
         return;
     }
-    int i = done_row(ieee, ep);
+    const int i = done_row_make(ieee, ep);
     if (i < 0) {
-        for (i = 0; i < ZBC_DONE_ROWS && s_done[i].ep != 0; i++) {
-        }
-        if (i == ZBC_DONE_ROWS) {
-            return;
-        }
-        memcpy(s_done[i].ieee, ieee, ZBC_IEEE_LEN);
-        s_done[i].ep = ep;               /* after the IEEE: zb_report_state reads without a lock */
+        return;
     }
     const uint8_t bit = (uint8_t)(1u << b);
     if (s_done[i].answered[k] & bit) {
@@ -1736,6 +1756,20 @@ static void done_forget(zbc_done_kind_t k, const uint8_t ieee[ZBC_IEEE_LEN], uin
         s_done[i].answered[k] &= (uint8_t)~(1u << b);
     }
 }
+
+/* All of them, for a device that has joined anew: it was reset, and its bindings
+ * and reporting are gone. Taken for still there, a bind whose answer is lost now
+ * would not be asked for again before the next restart, and the lamp would not
+ * report. */
+static void done_forget_device(const uint8_t ieee[ZBC_IEEE_LEN])
+{
+    for (int i = 0; i < ZBC_DONE_ROWS; i++) {
+        if (s_done[i].ep != 0 && memcmp(s_done[i].ieee, ieee, ZBC_IEEE_LEN) == 0) {
+            memset(s_done[i].answered, 0, sizeof(s_done[i].answered));
+        }
+    }
+}
+/* >>> end host-test region: done <<< */
 
 static bool bind_done(uint16_t short_addr, uint8_t ep, uint16_t cluster_id)
 {
@@ -3952,6 +3986,10 @@ static void zcl_core_action_handler(ezb_zcl_core_action_callback_id_t callback_i
                               " - it keeps its own pace", waddr, v->attr_id, v->status);
             }
         }
+        /* Nothing else is ever written to Level Control. */
+        if (rsp->in.header && rsp->info.cluster_id == EZB_ZCL_CLUSTER_ID_LEVEL) {
+            fade_answered(waddr, rsp->in.header->src_ep);
+        }
         break;
     }
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
@@ -4057,6 +4095,7 @@ static void survey_work(void);
 static void settle_work(void);
 static void grad_work(void);
 static void near_work(void);
+static void fade_work(void);
 
 /* ------------------------------------------------ the worker task
  *
@@ -4081,6 +4120,7 @@ static void near_work(void);
 #define ZBC_WORK_OTA_NOTIFY (1u << 12)
 #define ZBC_WORK_GRAD       (1u << 13)
 #define ZBC_WORK_NEAR       (1u << 14)
+#define ZBC_WORK_FADE       (1u << 15)
 
 /* How often the neighbours are looked at - see near_work. */
 #define ZBC_NEAR_CHECK_US   (5 * 1000000ULL)
@@ -4101,6 +4141,7 @@ static void commissioning_retry_cb(void *arg) { (void)arg; work_post(ZBC_WORK_RE
 static void announce_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_ANNOUNCE); }
 static void ota_recheck_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_OTA); }
 static void ota_wait_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_OTA_WAIT); }
+static void fade_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_FADE); }
 static void ota_wake_post(void) { work_post(ZBC_WORK_OTA_WAKE); }
 static void ota_data_ready_cb(void) { work_post(ZBC_WORK_OTA_RSP); }
 static void ota_url_ready_cb(void) { work_post(ZBC_WORK_OTA_NOTIFY); }
@@ -4804,6 +4845,8 @@ static void refresh_work(void)
          * nothing else re-reads. See reread_colours. */
         reread_colours();
     }
+    /* For a lamp that was out of reach when the fade time changed. */
+    fade_work();
     /* Every run, not just the first: Wi-Fi has usually not associated five
      * seconds in, so its channel is not yet known. Says its piece once. */
     warn_if_channels_collide();
@@ -4844,6 +4887,7 @@ static void zb_work_task(void *arg)
         if (bits & ZBC_WORK_CHANNEL)    { channel_work(); }
         if (bits & ZBC_WORK_SURVEY)     { survey_work(); }
         if (bits & ZBC_WORK_GRAD)       { grad_work(); }
+        if (bits & ZBC_WORK_FADE)       { fade_work(); }
     }
 }
 
@@ -6550,10 +6594,13 @@ static portMUX_TYPE       s_move_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t            s_move_update_id;
 static uint8_t            s_move_tries;
 static int64_t            s_move_asked_us;   /* the coordinator's last request to itself */
-static bool               s_move_tell_thread; /* OpenThread was too busy to be told of the move */
+static bool               s_move_given_up;   /* staying where we are, once Thread knows */
+static uint8_t            s_thread_to;       /* the channel OpenThread has yet to be told, 0 none */
+static uint8_t            s_thread_tries;
 static esp_timer_handle_t s_channel_timer;
 
 static bool survey_busy(void);
+static void thread_tell(uint8_t channel, uint32_t delay_ms);
 
 static void move_set(zb_move_state_t state, uint8_t from, uint8_t to, bool boot)
 {
@@ -6680,13 +6727,39 @@ esp_err_t zb_move_channel(uint8_t channel)
     s_move_asked_us  = esp_timer_get_time();
     /* Keep Thread locked to Zigbee: schedule a Pending Dataset switch with a
      * matching ~8.5 s delay and open the radio mux transition window. */
-    s_move_tell_thread = thread_mgr_migrate_channel(channel, 8500) == ESP_ERR_TIMEOUT;
+    s_move_given_up = false;
+    thread_tell(channel, 8500);
     move_set(ZB_MOVE_ANNOUNCED, from, channel, false);
     esp_timer_stop(s_channel_timer);
     esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
     heap_watch_mark("zb_channel", channel);
     ESP_LOGW(TAG, "Moving the network from channel %u to %u (update id %u)", from, channel, update_id);
     return ESP_OK;
+}
+
+/* >>> host-test region: chan-move <<< */
+/* How often OpenThread is told of a channel, once a second, before the move ends
+ * without it: far past any time it was seen busy. */
+#define ZBC_THREAD_TELL_TRIES 60
+
+/* Tells OpenThread which channel to be on, and keeps the channel in s_thread_to
+ * when it did not take it - too busy, or the request failed - for channel_work to
+ * say again. Any other answer is that there is no Thread to tell. */
+static void thread_tell(uint8_t channel, uint32_t delay_ms)
+{
+    if (s_thread_to != channel) {
+        s_thread_tries = 0;
+    }
+    const esp_err_t err = thread_mgr_migrate_channel(channel, delay_ms);
+    s_thread_to = 0;
+    if (err != ESP_ERR_TIMEOUT && err != ESP_FAIL) {
+        return;
+    }
+    if (++s_thread_tries >= ZBC_THREAD_TELL_TRIES) {
+        ESP_LOGE(TAG, "Thread did not take channel %u after %u tries", channel, s_thread_tries);
+        return;
+    }
+    s_thread_to = channel;
 }
 
 /* zb_work_task: waits for the coordinator's own change, and asks again when it
@@ -6704,10 +6777,12 @@ static void channel_work(void)
     /* Untold, Thread would stay where it is, and the radio with it: the mux
      * lets Zigbee change channel only once Thread's move has opened the way. If
      * the stack has changed already, the radio follows with Thread, so soon;
-     * and until Thread has been told, the move is not over. */
-    if (s_move_tell_thread) {
-        s_move_tell_thread = thread_mgr_migrate_channel(m.to, now == m.to ? 1000 : 8500) == ESP_ERR_TIMEOUT;
-        if (s_move_tell_thread && now == m.to) {
+     * and until Thread has been told, the move is not over. The same for a move
+     * that was given up: Thread has gone ahead, and has to come back. */
+    if (s_thread_to) {
+        const uint8_t want = s_move_given_up && now != m.to ? now : m.to;
+        thread_tell(want, now == want ? 1000 : 8500);
+        if (s_thread_to && now == want) {
             esp_timer_stop(s_channel_timer);
             esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
             return;
@@ -6725,15 +6800,19 @@ static void channel_work(void)
         esp_timer_start_once(s_refresh_timer, 5 * 1000000ULL);
         return;
     }
-    if (esp_timer_get_time() - s_move_asked_us >= ZBC_CHANNEL_SELF_WAIT_US) {
-        if (s_move_tries >= ZBC_CHANNEL_SELF_TRIES) {
-            thread_mgr_migrate_channel(now, 1000);
-            thread_mgr_follow(now, s_net.pan_id);
-            move_set(ZB_MOVE_FAILED, m.from, m.to, m.boot);
-            ESP_LOGE(TAG, "Still on channel %u after asking %u times to move to %u", now,
-                     s_move_tries, m.to);
-            return;
-        }
+    if (!s_move_given_up && esp_timer_get_time() - s_move_asked_us >= ZBC_CHANNEL_SELF_WAIT_US &&
+        s_move_tries >= ZBC_CHANNEL_SELF_TRIES) {
+        s_move_given_up = true;
+        thread_tell(now, 1000);
+    }
+    if (s_move_given_up && !s_thread_to) {
+        thread_mgr_follow(now, s_net.pan_id);
+        move_set(ZB_MOVE_FAILED, m.from, m.to, m.boot);
+        ESP_LOGE(TAG, "Still on channel %u after asking %u times to move to %u", now,
+                 s_move_tries, m.to);
+        return;
+    }
+    if (!s_move_given_up && esp_timer_get_time() - s_move_asked_us >= ZBC_CHANNEL_SELF_WAIT_US) {
         ESP_LOGW(TAG, "Still on channel %u, asking again to move to %u", now, m.to);
         esp_zigbee_lock_acquire(portMAX_DELAY);
         send_channel_change_locked(0x0000, m.to, s_move_update_id);
@@ -6747,6 +6826,7 @@ static void channel_work(void)
     esp_timer_stop(s_channel_timer);
     esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
 }
+/* >>> end host-test region: chan-move <<< */
 
 /* The Zigbee task, at network-up from storage: the stack is back on the channel
  * it last saved, the lamps on the one the network was last moved to - after a
@@ -6762,6 +6842,7 @@ static bool channel_restore(void)
     ESP_LOGW(TAG, "Restored on channel %u, but the network was moved to %u: following it", have, want);
     s_move_update_id = settings_zigbee_update_id();
     s_move_tries     = 1;
+    s_move_given_up  = false;
     s_move_asked_us  = esp_timer_get_time();
     send_channel_change_locked(0x0000, want, s_move_update_id);
     move_set(ZB_MOVE_MOVING, have, want, true);
@@ -7184,6 +7265,10 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
         uint8_t ieee[ZBC_IEEE_LEN];
         for (int i = 0; i < ZBC_IEEE_LEN; i++) {
             ieee[i] = p->device_addr.u8[ZBC_IEEE_LEN - 1 - i];
+        }
+        /* Before its announce, which asks for the bindings. A rejoin keeps them. */
+        if (p->status == EZB_ZDO_UPDDEV_UNSECURE_JOIN) {
+            done_forget_device(ieee);
         }
         uint16_t before = p->short_addr;
         (void)device_db_short_by_ieee(ieee, &before);
@@ -8507,37 +8592,94 @@ esp_err_t zb_remove_device(const uint8_t ieee[ZBC_IEEE_LEN])
     esp_zigbee_lock_release();
 
     /* Drop it locally either way: the user asked for it gone, and an
-     * unreachable device would otherwise be impossible to remove. */
-    device_db_remove(ieee);
-    return esp_zigbee_err_to_esp(err);
+     * unreachable device would otherwise be impossible to remove. So the answer
+     * is whether the record went, not whether the device was told. */
+    if (err != EZB_ERR_NONE) {
+        ESP_LOGW(TAG, "0x%04x could not be asked to leave (0x%04x); removed here only", short_addr, err);
+    }
+    return device_db_remove(ieee);
 }
 
-esp_err_t zb_apply_onoff_transition(uint16_t ds)
+/* >>> host-test region: fade <<< */
+/* The fade time, on its way to every lamp that dims. All of them written in one
+ * go, some writes were refused by the stack or lost on air, and nobody noticed:
+ * those lamps went on switching at the old pace until their next restart. So the
+ * worker writes them one after the other, and again to the ones that have not
+ * answered. */
+#define ZBC_FADE_TRIES    3
+#define ZBC_FADE_AGAIN_US (5 * 1000000LL)
+
+/* The registry's lock is held, and the stack's. */
+static void fade_want_cb(const zbc_device_t *dev, void *ctx)
+{
+    (void)ctx;
+    for (int e = 0; e < dev->ep_count; e++) {
+        const int i = (dev->eps[e].features & ZBC_FEAT_LEVEL) ? done_row_make(dev->ieee, dev->eps[e].ep) : -1;
+        if (i >= 0) {
+            s_done[i].fade_left = ZBC_FADE_TRIES;
+            s_done[i].fade_out  = false;
+        }
+    }
+}
+
+esp_err_t zb_apply_onoff_transition(void)
 {
     if (!s_stack_started) {
         return ESP_ERR_INVALID_STATE;
     }
-    uint8_t (*ieees)[ZBC_IEEE_LEN] = calloc(CONFIG_ZBC_MAX_DEVICES, ZBC_IEEE_LEN);
-    if (!ieees) {
-        return ESP_ERR_NO_MEM;
-    }
-    const size_t n = device_db_list_ieee(ieees, CONFIG_ZBC_MAX_DEVICES);
-    for (size_t i = 0; i < n; i++) {
-        zbc_device_t dev;
-        if (!device_db_get(ieees[i], &dev) || !zbc_short_known(dev.short_addr)) {
-            continue;   /* restored from another network: 0xFFFF is broadcast */
-        }
-        esp_zigbee_lock_acquire(portMAX_DELAY);
-        for (int e = 0; e < dev.ep_count; e++) {
-            if (dev.eps[e].features & ZBC_FEAT_LEVEL) {
-                write_onoff_transition(dev.short_addr, dev.eps[e].ep, ds, true);
-            }
-        }
-        esp_zigbee_lock_release();
-    }
-    free(ieees);
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    device_db_for_each(fade_want_cb, NULL);
+    esp_zigbee_lock_release();
+    work_post(ZBC_WORK_FADE);
     return ESP_OK;
 }
+
+/* zb_work_task. A lamp that is out of reach keeps its tries, for the five-minute
+ * scan to come back to; one that restarts is told at its announce anyway. */
+static void fade_work(void)
+{
+    const uint16_t ds    = settings_transition_ds();
+    bool           again = false;
+    for (int i = 0; i < ZBC_DONE_ROWS && s_stack_started; i++) {
+        zbc_done_t *d    = &s_done[i];
+        bool        sent = false;
+        if (d->fade_left == 0) {
+            continue;
+        }
+        esp_zigbee_lock_acquire(portMAX_DELAY);
+        uint16_t addr;
+        if (!device_db_short_by_ieee(d->ieee, &addr)) {
+            d->fade_left = 0;            /* removed, or not on this network */
+        } else if (d->fade_left > 0 && !reach_is_gone(addr)) {
+            d->fade_left--;
+            d->fade_out = true;
+            write_onoff_transition(addr, d->ep, ds, true);
+            sent   = true;
+            again |= d->fade_left > 0;
+        }
+        esp_zigbee_lock_release();
+        if (sent) {
+            vTaskDelay(pdMS_TO_TICKS(ZBC_REFRESH_PACE_MS));
+        }
+    }
+    if (again) {
+        esp_timer_stop(s_fade_timer);
+        esp_timer_start_once(s_fade_timer, ZBC_FADE_AGAIN_US);
+    }
+}
+
+/* The Zigbee task: a lamp took the write or refused it. Either is an answer, but
+ * not to a fade time that was changed since and has not been written yet. */
+static void fade_answered(uint16_t short_addr, uint8_t ep)
+{
+    uint8_t   ieee[ZBC_IEEE_LEN];
+    const int i = ieee_of(short_addr, ieee) ? done_row(ieee, ep) : -1;
+    if (i >= 0 && s_done[i].fade_out) {
+        s_done[i].fade_left = 0;
+        s_done[i].fade_out  = false;
+    }
+}
+/* >>> end host-test region: fade <<< */
 
 void zb_get_forming(zb_forming_t *out)
 {
@@ -8734,6 +8876,7 @@ esp_err_t zb_coordinator_stop(void)
     esp_timer_stop(s_settle_timer);
     esp_timer_stop(s_refresh_timer);
     esp_timer_stop(s_near_timer);
+    esp_timer_stop(s_fade_timer);
     esp_timer_stop(s_retry_timer);
     esp_timer_stop(s_announce_timer);
     esp_timer_stop(s_ota_recheck_timer);
@@ -8801,6 +8944,12 @@ esp_err_t zb_coordinator_start(void)
         .name     = "zb_near",
     };
     ESP_ERROR_CHECK(esp_timer_create(&near_args, &s_near_timer));
+
+    const esp_timer_create_args_t fade_args = {
+        .callback = fade_timer_cb,
+        .name     = "zb_fade",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&fade_args, &s_fade_timer));
 
     const esp_timer_create_args_t channel_args = {
         .callback = channel_timer_cb,

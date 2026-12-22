@@ -402,19 +402,32 @@ const char *const ACCESS_NAMES[] = { "locked", "setup", "open", "failsafe" };
 /* Whether a request with no key gets in, and why. The setup portal is open on
  * purpose: the person on its network is within Wi-Fi range of the board, the
  * captive-portal browsers phones open throw cookies away, and a lock on the one
- * page that gets the box onto a network would be a lock on the only way back. */
+ * page that gets the box onto a network would be a lock on the only way back.
+ * Range is not permission for everything, though: see setup_stranger. */
 access_mode_t access_mode(void)
 {
     if (wifi_manager_mode() == WIFI_MGR_MODE_AP) {
         return ACCESS_SETUP;
     }
-    if (auth_key_count() == 0) {
+    if (auth_open()) {
         return ACCESS_OPEN;
     }
     if (auth_failsafe_left_s() > 0) {
         return ACCESS_FAILSAFE;
     }
     return ACCESS_LOCKED;
+}
+
+/* A caller let in by the hotspot alone, on a coordinator that has keys. The
+ * hotspot also comes up by itself, when the network is missing after a power cut,
+ * so what would outlast it is refused: a key made there opens the coordinator
+ * later, on the household's network. The routes that hand one out, take one away
+ * or replace the table ask this. Five presses on a button let the caller in, as
+ * they do on a network. */
+bool setup_stranger(httpd_req_t *req)
+{
+    return access_mode() == ACCESS_SETUP && !auth_open() && auth_failsafe_left_s() == 0 &&
+           auth_http_presented_key(req, NULL, NULL) == 0;
 }
 
 /* Every route but three is registered through this, with the real handler in
@@ -637,7 +650,7 @@ esp_err_t auth_session_post(httpd_req_t *req)
         }
         return send_session(req, &k, NULL);
     }
-    if (access_mode() == ACCESS_LOCKED) {
+    if (access_mode() == ACCESS_LOCKED || setup_stranger(req)) {
         return send_error(req, "401 Unauthorized", "locked");
     }
 

@@ -492,10 +492,13 @@ typedef struct {
 void zb_report_state(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, uint16_t features,
                      zb_report_state_t *out);
 
-/* Writes OnOffTransitionTime to every dimmable endpoint we know about. Plain
- * On/Off commands carry no transition of their own, so this is what decides
+/* Has the fade time (settings_transition_ds) written to every dimmable endpoint
+ * we know about, as OnOffTransitionTime, one after the other in the background.
+ * Plain On/Off commands carry no transition of their own, so this is what decides
  * whether switching a lamp fades or snaps. */
-esp_err_t zb_apply_onoff_transition(uint16_t ds);
+esp_err_t zb_apply_onoff_transition(void);
+/* Asks a device to leave and drops its record. An error is about the record: it
+ * is gone from here, but not from flash, and is back after a restart. */
 esp_err_t zb_remove_device(const uint8_t ieee[ZBC_IEEE_LEN]);
 void      zb_get_netinfo(zb_netinfo_t *out);
 

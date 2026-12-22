@@ -2022,6 +2022,10 @@ void buttons_forget_device(const uint8_t ieee[ZBC_BTN_IEEE_LEN])
         ESP_LOGI(TAG, "%d waiting action(s) for a deleted light dropped", n);
         zbc_state_bump();
     }
+    /* A key of the device is no button's any more. Left in the live table it was
+     * until the next restart: the remote, paired again, ran its old rules while
+     * the page showed the button without a source. */
+    buttons_reload();
 }
 
 void buttons_forget_delayed(uint16_t id)

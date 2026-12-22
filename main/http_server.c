@@ -1281,6 +1281,13 @@ static esp_err_t device_delete(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN
      * its rules and loses only its source. Rules that act on it lose it, and
      * what they left waiting goes. */
     buttons_forget_device(ieee);
+    /* Every table drops its row before it saves, so the device is gone from the
+     * page either way - until a restart reads the old table again. */
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Removing a device was not stored: %s", esp_err_to_name(err));
+        return send_error(req, "500 Internal Server Error",
+                          "removed, but that could not be stored: it is back after a restart");
+    }
     return send_ok(req, "200 OK");
 }
 
@@ -3676,7 +3683,7 @@ static esp_err_t settings_post(httpd_req_t *req)
         }
         /* Move-to commands carry the new value from here on, but switching a lamp
          * uses the lamp's own attribute, so push that out now. */
-        zb_apply_onoff_transition(ds);
+        zb_apply_onoff_transition();
     }
 
     /* Last, since it is the one that can still be refused: the network moves in
@@ -3970,6 +3977,12 @@ static esp_err_t backup_get(httpd_req_t *req)
 {
     char    list[32];
     uint8_t omit;
+    /* The hotspot has no password unless the build sets one, and the file has the
+     * household's Wi-Fi password in it. Not even with a key: it would go over the
+     * air in the clear. */
+    if (wifi_manager_mode() == WIFI_MGR_MODE_AP) {
+        return send_error(req, "403 Forbidden", "no backup over the setup hotspot - join a network first");
+    }
     if (!query_list(req, "omit", list, sizeof(list)) || !config_backup_parse_secrets(list, &omit)) {
         return send_error(req, "400 Bad Request", "omit takes wifi and auth");
     }
@@ -4025,6 +4038,9 @@ static esp_err_t restore_post(httpd_req_t *req)
 {
     char    list[32];
     uint8_t keep;
+    if (setup_stranger(req)) {           /* the file can bring keys of its own */
+        return send_error(req, "401 Unauthorized", "this needs a key, as the coordinator has one");
+    }
     if (!query_list(req, "keep", list, sizeof(list)) || !config_backup_parse_secrets(list, &keep)) {
         return send_error(req, "400 Bad Request", "keep takes wifi and auth");
     }
@@ -5004,6 +5020,9 @@ static esp_err_t auth_dispatch(httpd_req_t *req)
 {
     if (req->method != HTTP_GET) {
         ESP_LOGI(TAG, "<- %s", req->uri);
+    }
+    if (setup_stranger(req)) {
+        return send_error(req, "401 Unauthorized", "this needs a key, as the coordinator has one");
     }
     char what[8];
     if (!uri_segment(req->uri, 2, what, sizeof(what))) {

@@ -16,8 +16,17 @@ Press *Secure it* and this browser is given a key. The key is shown once, in gro
 <img src="images/access-key.jpg" width="320" alt="The key a browser is given when the coordinator is secured, shown once">
 
 *Settings → Access* lists every key with when it was last used, and revokes keys. Revoke the last
-one and the coordinator is open to everyone again. The Wi-Fi setup page never asks for a key, and a
-full factory reset erases the keys.
+one and the coordinator is open to everyone again. A full factory reset erases the keys.
+
+The Wi-Fi setup page never asks for a key, so that a coordinator can always be brought back onto a
+network. The rest of what the setup hotspot offers is limited, because anyone in range can join it:
+
+- A configuration backup is never sent over the hotspot, as it holds the Wi-Fi password.
+- Once the coordinator has a key, the hotspot asks for one before it lists, makes or revokes keys,
+  signs in a new browser or restores a backup.
+
+If the stored keys cannot be read, the coordinator stays locked and tries again. The failsafe below
+still lets you in, and a key made then replaces the old ones.
 
 The lock keeps out the rest of the household network. It does not protect against someone reading
 the traffic: the page is plain HTTP, so a key crosses the LAN unencrypted. The device stores only a
