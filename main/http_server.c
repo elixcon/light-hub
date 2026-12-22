@@ -36,6 +36,7 @@
 #include "http_server.h"
 #include "http_util.h"
 #include "http_wired.h"
+#include "name_copy.h"
 #include "node_proto.h"
 #include "light_db.h"
 #include "lighting.h"
@@ -1270,9 +1271,7 @@ static esp_err_t device_delete(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN
     if (err == ESP_ERR_NOT_FOUND) {
         return send_error(req, "404 Not Found", "unknown device");
     }
-    if (light_id) {
-        local_lights_reload();
-    }
+    const esp_err_t applied = light_id ? local_lights_reload() : ESP_OK;
     /* A device that is gone must not linger in a group and be commanded again,
      * nor leave a curve behind for whatever joins next. */
     lighting_forget_device(ieee);
@@ -1281,6 +1280,16 @@ static esp_err_t device_delete(httpd_req_t *req, const uint8_t ieee[ZBC_IEEE_LEN
      * its rules and loses only its source. Rules that act on it lose it, and
      * what they left waiting goes. */
     buttons_forget_device(ieee);
+    /* Every table drops its row before it saves, so the device is gone from the
+     * page either way - until a restart reads the old table again. */
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Removing a device was not stored: %s", esp_err_to_name(err));
+        return send_error(req, "500 Internal Server Error",
+                          "removed, but that could not be stored: it is back after a restart");
+    }
+    if (applied != ESP_OK) {
+        return send_error(req, "503 Service Unavailable", LIGHTS_NOT_APPLIED);
+    }
     return send_ok(req, "200 OK");
 }
 
@@ -1590,7 +1599,6 @@ static cJSON *group_to_json(const zbc_group_t *g)
     cJSON_AddStringToObject(jg, "name", g->name);
 
     cJSON *members = cJSON_CreateArray();
-    int known = 0, on_count = 0;
     for (int m = 0; m < g->member_count; m++) {
         char ieee[19];
         zbc_ieee_to_str(g->members[m].ieee, ieee);
@@ -1616,8 +1624,6 @@ static cJSON *group_to_json(const zbc_group_t *g)
             cJSON_AddNullToObject(jm, "on");
         } else {
             cJSON_AddBoolToObject(jm, "on", e->on_off == 1);
-            known++;
-            on_count += e->on_off == 1;
         }
         if (!e || e->level == ZBC_UNKNOWN) {
             cJSON_AddNullToObject(jm, "brightness_pct");
@@ -1628,11 +1634,14 @@ static cJSON *group_to_json(const zbc_group_t *g)
     }
     cJSON_AddItemToObject(jg, "members", members);
 
-    /* On/off is derived from the lamps, so a light switched elsewhere shows up. */
-    if (known == 0) {
+    /* On/off is derived from the lamps, so a light switched elsewhere shows up. As
+     * buttons and Matter read it, not from the reports above: a lamp unplugged
+     * while lit says "on" for good, and the page's switch would only send off. */
+    const int lit = lighting_group_lit(g);
+    if (lit == ZBC_UNKNOWN) {
         cJSON_AddNullToObject(jg, "on");
     } else {
-        cJSON_AddBoolToObject(jg, "on", on_count > 0);
+        cJSON_AddBoolToObject(jg, "on", lit == 1);
     }
     /* Brightness is the value the group was last commanded to, not an average of
      * its members: lamps settle a percent or two apart, and an average would
@@ -2057,7 +2066,7 @@ static const char *button_from_json(const cJSON *json, zbc_button_t *out, uint16
         if (name->valuestring[0] == '\0') {
             return "a button needs a name";
         }
-        strlcpy(out->name, name->valuestring, sizeof(out->name));
+        zbc_name_copy(out->name, name->valuestring, sizeof(out->name));
     }
 
     /* The source decides which half of the record means anything, so it is read
@@ -2534,13 +2543,13 @@ static esp_err_t remotes_get(httpd_req_t *req)
  * REST surface. The UI wants all three together, and on a single-threaded
  * server each would wait for the one before, each costing airtime. */
 /* What the page compares to decide whether its tables are current: the change
- * counter, and the number of devices still fresh - the one thing the page
- * derives (the "offline" badge, ten minutes after the last frame) that can
- * change with nothing else moving. Compared for equality only. */
+ * counter, and the two things that can change with nothing else moving - the
+ * number of devices still fresh (the "offline" badge, ten minutes after the last
+ * frame) and which rooms are lit. Compared for equality only. */
 static void state_rev_string(char *out, size_t len)
 {
-    snprintf(out, len, "%lu-%u", (unsigned long)zbc_state_rev(),
-             (unsigned)device_db_count_fresh(ZBC_OFFLINE_AFTER_US));
+    snprintf(out, len, "%lx-%lu-%u-%lx", (unsigned long)boot_nonce(), (unsigned long)zbc_state_rev(),
+             (unsigned)device_db_count_fresh(ZBC_OFFLINE_AFTER_US), (unsigned long)lighting_rooms_lit());
 }
 
 static esp_err_t state_get(httpd_req_t *req)
@@ -2554,7 +2563,7 @@ static esp_err_t state_get(httpd_req_t *req)
         return httpd_resp_send(req, BUSY, sizeof(BUSY) - 1);
     }
 
-    char rev[24];
+    char rev[STATE_REV_LEN];
     state_rev_string(rev, sizeof(rev));
 
     /* `?rev=` is what the page saw last time. Nothing new since: answer with
@@ -3676,7 +3685,7 @@ static esp_err_t settings_post(httpd_req_t *req)
         }
         /* Move-to commands carry the new value from here on, but switching a lamp
          * uses the lamp's own attribute, so push that out now. */
-        zb_apply_onoff_transition(ds);
+        zb_apply_onoff_transition();
     }
 
     /* Last, since it is the one that can still be refused: the network moves in
@@ -3970,6 +3979,12 @@ static esp_err_t backup_get(httpd_req_t *req)
 {
     char    list[32];
     uint8_t omit;
+    /* The hotspot has no password unless the build sets one, and the file has the
+     * household's Wi-Fi password in it. Not even with a key: it would go over the
+     * air in the clear. */
+    if (wifi_manager_mode() == WIFI_MGR_MODE_AP) {
+        return send_error(req, "403 Forbidden", "no backup over the setup hotspot - join a network first");
+    }
     if (!query_list(req, "omit", list, sizeof(list)) || !config_backup_parse_secrets(list, &omit)) {
         return send_error(req, "400 Bad Request", "omit takes wifi and auth");
     }
@@ -4957,7 +4972,7 @@ static esp_err_t auth_keys_post(httpd_req_t *req)
         }
         cJSON *n = cJSON_GetObjectItem(json, "name");
         if (cJSON_IsString(n)) {
-            strlcpy(name, n->valuestring, sizeof(name));
+            zbc_name_copy(name, n->valuestring, sizeof(name));
         }
         cJSON_Delete(json);
     }
@@ -5051,10 +5066,22 @@ static esp_err_t auth_dispatch(httpd_req_t *req)
  * guarded - a WLED client sends no key - so it answers nothing at all while the
  * interface is off, and while it is on it can do no more than a WLED could:
  * switch the one room and stream to it. */
+/* A page on the internet whose name now points here: see http_host_is_local. No key
+ * guards the WLED interface, on a secured coordinator either, so nothing else would stop
+ * it. Browsers name the page they send from; Home Assistant and the like do not, and may
+ * use whatever name their network has. */
+static bool wled_foreign_page(httpd_req_t *req)
+{
+    return httpd_req_get_hdr_value_len(req, "Origin") > 0 && foreign_host(req);
+}
+
 static esp_err_t wled_json_dispatch(httpd_req_t *req)
 {
     if (!settings_wled_on()) {
         return send_error(req, "404 Not Found", "the WLED interface is off");
+    }
+    if (wled_foreign_page(req)) {
+        return send_error(req, "403 Forbidden", "only for pages of this network");
     }
     char path[24] = "";
     const char *u = req->uri + strlen("/json");
@@ -5145,7 +5172,7 @@ static esp_err_t wled_ws_send_state(httpd_req_t *req)
  * visitor's browser (http_same_origin); failing here closes the socket. */
 static esp_err_t wled_ws_opened(httpd_req_t *req)
 {
-    if (!settings_wled_on() || !http_same_origin(req)) {
+    if (!settings_wled_on() || !http_same_origin(req) || wled_foreign_page(req)) {
         return ESP_FAIL;                   /* closes the socket */
     }
     return wled_ws_send_state(req);
@@ -5220,6 +5247,8 @@ esp_err_t http_server_start(void)
 
 /* The real handler rides in user_ctx and guarded() calls it - see guarded(). */
 #define GUARDED(u, m, h) { .uri = (u), .method = (m), .handler = guarded, .user_ctx = (void *)(h) }
+/* The same for a route that deals in keys - see guarded_key(). */
+#define GUARDED_KEY(u, m, h) { .uri = (u), .method = (m), .handler = guarded_key, .user_ctx = (void *)(h) }
 
     static const httpd_uri_t routes[] = {
         /* The only three routes a locked caller can reach, besides WLED's below
@@ -5243,9 +5272,9 @@ esp_err_t http_server_start(void)
           .is_websocket = true, .ws_post_handshake_cb = wled_ws_opened },
 #endif
 
-        GUARDED("/api/auth/*",        HTTP_GET,    auth_dispatch),
-        GUARDED("/api/auth/*",        HTTP_POST,   auth_dispatch),
-        GUARDED("/api/auth/*",        HTTP_DELETE, auth_dispatch),
+        GUARDED_KEY("/api/auth/*",    HTTP_GET,    auth_dispatch),
+        GUARDED_KEY("/api/auth/*",    HTTP_POST,   auth_dispatch),
+        GUARDED_KEY("/api/auth/*",    HTTP_DELETE, auth_dispatch),
         GUARDED("/api/status",        HTTP_GET,    status_get),
         GUARDED("/api/state",         HTTP_GET,    state_get),
         GUARDED("/api/devices",       HTTP_GET,    devices_get),
@@ -5275,14 +5304,14 @@ esp_err_t http_server_start(void)
         GUARDED("/api/factory_reset", HTTP_POST,   factory_reset_post),
 #if CONFIG_ZBC_CONFIG_BACKUP
         GUARDED("/api/backup",        HTTP_GET,    backup_get),
-        GUARDED("/api/restore",       HTTP_POST,   restore_post),
+        GUARDED_KEY("/api/restore",   HTTP_POST,   restore_post),   /* a file can bring keys of its own */
 #endif
         GUARDED("/api/restart",       HTTP_POST,   restart_post),
         GUARDED("/api/matter",        HTTP_GET,    matter_get),
         GUARDED("/api/matter/pair",   HTTP_GET,    matter_pair_get),
         GUARDED("/api/matter/*",      HTTP_POST,   matter_post_dispatch),
-        GUARDED("/api/update/prepare", HTTP_POST,  ota_handle_prepare),
-        GUARDED("/api/updater/*",     HTTP_POST,   updater_dispatch),
+        GUARDED_KEY("/api/update/prepare", HTTP_POST, ota_handle_prepare),   /* firmware outlasts the hotspot too */
+        GUARDED_KEY("/api/updater/*", HTTP_POST,   updater_dispatch),
         GUARDED("/api/zigbee/scan",   HTTP_GET,    zigbee_scan_get),
         GUARDED("/api/zigbee/scan",   HTTP_POST,   zigbee_scan_post),
         GUARDED("/api/zigbee/ota*",   HTTP_GET,    zigbee_ota_dispatch),
@@ -5297,7 +5326,7 @@ esp_err_t http_server_start(void)
          * platform uses, so the same upload works against either. The
          * coordinator cannot write the partition it runs from, so this hands
          * over to the updater - see ota.h. */
-        GUARDED("/update",            HTTP_POST,   ota_handle_handoff),
+        GUARDED_KEY("/update",        HTTP_POST,   ota_handle_handoff),
     };
 #undef GUARDED
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {

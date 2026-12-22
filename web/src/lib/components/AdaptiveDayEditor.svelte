@@ -5,6 +5,7 @@
 	 * adaptive.ts as it is edited; the coordinator's own figure for now is the
 	 * dot on it. Times here are this browser's, but for the sunrise and sunset
 	 * limits, which are read in the zone this page sends with the first one. */
+	import { onMount } from "svelte";
 	import * as Card from "$lib/components/ui/card";
 	import { Button } from "$lib/components/ui/button";
 	import { Input } from "$lib/components/ui/input";
@@ -14,12 +15,14 @@
 	import AdaptiveDay from "$lib/components/AdaptiveDay.svelte";
 	import { api, post } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
+	import { saver } from "$lib/saver.ts";
 	import { browserZone, offsetEast } from "$lib/tz.ts";
 	import { daySeries, dayAround, dropOn, fitShape, hhmm, localMinutes, parseHhmm, sampleAt, shapeX, SHAPES,
 	         usedDay, type Profile, type ShapePoint, type SunDay, type Window } from "$lib/adaptive.ts";
 	import type { Point } from "$lib/curves.ts";
 	import type { RoomDay, Settings } from "$lib/types.ts";
 
+	/* One room's: GroupView makes it anew for another room. */
 	let { groupId }: { groupId: number } = $props();
 
 	/* The shape curves hold the four end values and the points between; the
@@ -64,11 +67,10 @@
 		boxNow = r.now ?? null;
 		loaded = true;
 	}
-	$effect(() => {
-		const id = groupId;
-		loaded = false;
-		api<RoomDay>(`/api/groups/${id}/day`).then((r) => { if (id === groupId) apply(r); })
-			.catch((err: any) => toast(err.message));
+	const daySaver = saver(400);
+	onMount(() => {
+		api<RoomDay>(`/api/groups/${groupId}/day`).then((r) => apply(r)).catch((err: any) => toast(err.message));
+		return () => daySaver.flush();
 	});
 
 	/* The clock moves on between answers. */
@@ -123,17 +125,16 @@
 			sunrise: win(rise), sunset: win(set),
 		};
 	}
-	let saveTimer: ReturnType<typeof setTimeout> | undefined;
-	function save(delay = 400) {
-		edits++;
-		clearTimeout(saveTimer);
-		saveTimer = setTimeout(async () => {
-			const at = edits;
+	/* The room and its day as they are at the edit: the page may have been left by
+	 * the time the wait is over. */
+	function save(delay?: number) {
+		const at = ++edits, id = groupId, day = body(), needsZone = !zone && anyLimit;
+		daySaver.put(async () => {
 			try {
 				/* The limits are clock times in the coordinator's zone, which is
 				 * this browser's until it has one. */
-				if (!zone && anyLimit) await post<Settings>("/api/settings", { time_zone: browser });
-				const r = await post<RoomDay>(`/api/groups/${groupId}/day`, body());
+				if (needsZone) await post<Settings>("/api/settings", { time_zone: browser });
+				const r = await post<RoomDay>(`/api/groups/${id}/day`, day);
 				apply(r, at === edits);
 			} catch (err: any) { toast(err.message); }
 		}, delay);

@@ -47,30 +47,34 @@
 	}
 
 
-	function describe(r: Check | null, name: string): Outcome {
-		const host = app.status?.wifi.hostname || "zigbee";
+	function describe(r: Check | null, name: string, typed: boolean): Outcome {
+		const host = app.status?.wifi.hostname || (app.noun === "node" ? "light-node" : "zigbee");
 		switch (r?.state) {
 		case "joined":
-			return { text: `${name} took the password. The coordinator got ${r.ip} and is restarting onto it: rejoin your own Wi-Fi and open http://${host}.local${r.ip ? ` or http://${r.ip}` : ""}.`, bad: false, anyway: false };
+			return { text: `${name} took the password. The ${app.noun} got ${r.ip} and is restarting onto it: rejoin your own Wi-Fi and open http://${host}.local${r.ip ? ` or http://${r.ip}` : ""}.`, bad: false, anyway: false };
 		case "wrong_password":
 			return { text: `Wrong password for ${name}. Nothing was saved; the hotspot stays.`, bad: true, anyway: false };
+		case "security":
+			return { text: typed
+				? `${name} uses security older than WPA2, which the ${app.noun} does not join. Set the router to WPA2 or WPA3.`
+				: `${name} needs a password.`, bad: true, anyway: false };
 		case "not_found":
-			return { text: `${name} was not found. Check the name, and that the network is 2.4 GHz — the coordinator cannot see 5 GHz.`, bad: true, anyway: true };
+			return { text: `${name} was not found. Check the name, and that the network is 2.4 GHz — the ${app.noun} cannot see 5 GHz.`, bad: true, anyway: true };
 		case "no_address":
-			return { text: `The password is right, but ${name} gave the coordinator no address.`, bad: true, anyway: true };
+			return { text: `The password is right, but ${name} gave the ${app.noun} no address.`, bad: true, anyway: true };
 		case "not_saved":
-			return { text: `The coordinator got onto ${name} but could not store it. Try again.`, bad: true, anyway: false };
+			return { text: `The ${app.noun} got onto ${name} but could not store it. Try again.`, bad: true, anyway: false };
 		case "failed":
 			return { text: `Could not join ${name} (reason ${r!.reason}).`, bad: true, anyway: true };
 		default:
 			/* Never heard back. The coordinator decides by itself, so either it got on
 			 * and is restarting - and this hotspot goes away - or it did not. */
-			return { text: `No answer while checking ${name}. If this hotspot goes away, the coordinator got on and is restarting onto your Wi-Fi; if it is still here, try again.`, bad: true, anyway: false };
+			return { text: `No answer while checking ${name}. If this hotspot goes away, the ${app.noun} got on and is restarting onto your Wi-Fi; if it is still here, try again.`, bad: true, anyway: false };
 		}
 	}
 
 	async function check() {
-		const name = ssid.trim();
+		const name = ssid.trim(), typed = pass !== "";
 		if (!name) { toast("Pick a network first"); return; }
 		saving = true;
 		try { await post("/api/wifi/test", { ssid: name, password: pass }); }
@@ -89,7 +93,7 @@
 		}
 		saving = false;
 		joined = r?.state === "joined";
-		outcome = describe(r, name);
+		outcome = describe(r, name, typed);
 	}
 </script>
 

@@ -1904,6 +1904,21 @@ bool mctl_get(uint16_t id, mctl_state_t *out)
     return true;
 }
 
+bool mctl_gone(uint16_t id)
+{
+    const int64_t now  = now_us();
+    bool          gone = false;
+    portENTER_CRITICAL(&s_mux);
+    for (const auto & l : s_lamps) {
+        if (l.used && l.id == id) {
+            gone = mctl_refuses(s_nodes[l.node].up, s_nodes[l.node].down_since_us, now);
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return gone;
+}
+
 bool mctl_remote_online(uint16_t id, int64_t *last_seen_us)
 {
     bool    up   = false;

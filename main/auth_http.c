@@ -69,3 +69,45 @@ bool http_same_origin(httpd_req_t *req)
     const char *o = strstr(origin, "://");   /* "null", too long or malformed: not ours */
     return o && strcasecmp(o + 3, host) == 0;
 }
+
+/* >>> host-test region: host-local <<< */
+/* A name on the internet can be pointed at an address in this network once its page has
+ * loaded (DNS rebinding). To the browser that page and the hub are then one site, so
+ * http_same_origin passes, and without a key nothing else would stop it. The Host header
+ * still carries the name. So only what a stranger cannot register is taken: an address, a
+ * name without a dot, and the suffixes routers and mDNS use. */
+static bool host_is_local(const char *host)
+{
+    static const char *const SUFFIXES[] = {
+        ".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".fritz.box",
+    };
+    if (host[0] == '[') {
+        return true;               /* an IPv6 address */
+    }
+    size_t len = strcspn(host, ":");
+    if (len > 0 && host[len - 1] == '.') {
+        len--;                     /* the root's dot */
+    }
+    if (len == 0) {
+        return false;
+    }
+    if (strspn(host, "0123456789.") >= len || !memchr(host, '.', len)) {
+        return true;
+    }
+    for (size_t i = 0; i < sizeof(SUFFIXES) / sizeof(SUFFIXES[0]); i++) {
+        const size_t n = strlen(SUFFIXES[i]);
+        if (len > n && strncasecmp(host + len - n, SUFFIXES[i], n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+/* >>> end host-test region: host-local <<< */
+
+bool http_host_is_local(httpd_req_t *req)
+{
+    char            host[96];
+    const esp_err_t err = httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host));
+    /* No browser leaves it out. One too long to read is a name, and not one of ours. */
+    return err == ESP_ERR_NOT_FOUND || (err == ESP_OK && host_is_local(host));
+}

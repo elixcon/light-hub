@@ -487,9 +487,62 @@ static void test_a_unique_id_fits_and_is_unique(void)
     ok(strcmp(a, b) != 0, "two endpoints of one device differ");
 }
 
+/* OnWithTimedOff: the time runs out, is lengthened, and is cut short. */
+static void test_a_timed_on_ends(void)
+{
+    const int64_t S = 1000000;
+    mb_timer_t    t = { 0 };
+    int64_t       now = 1000 * S;
+
+    ok(mb_timer_on(&t, false, 300, 50, false, now), "a dark light comes on");
+    ok(!mb_timer_due(&t, now + 29 * S), "not off before its 30 s");
+    ok(mb_timer_due(&t, now + 30 * S), "off after them");
+    ok(!mb_timer_due(&t, now + 31 * S), "once");
+    ok(mb_timer_on(&t, false, 300, 50, false, now + 32 * S), "its own off holds nothing back");
+
+    /* Again while it runs: longer, never shorter. */
+    t = (mb_timer_t){ 0 };
+    mb_timer_on(&t, false, 300, 50, false, now);
+    ok(mb_timer_on(&t, false, 100, 50, true, now + 5 * S), "taken while lit");
+    ok(!mb_timer_due(&t, now + 29 * S), "a shorter time does not cut the first");
+    mb_timer_on(&t, false, 300, 50, true, now + 20 * S);
+    ok(!mb_timer_due(&t, now + 49 * S) && mb_timer_due(&t, now + 50 * S), "motion again starts the time over");
+
+    /* Only for a light that is on. */
+    t = (mb_timer_t){ 0 };
+    ok(!mb_timer_on(&t, true, 300, 0, false, now) && !mb_timer_due(&t, now + 100 * S), "a dark light is left dark");
+    ok(mb_timer_on(&t, true, 300, 0, true, now) && mb_timer_due(&t, now + 30 * S), "a lit one is given the time");
+
+    /* Switched off by hand: left alone for OffWaitTime, 5 s here. */
+    t = (mb_timer_t){ 0 };
+    mb_timer_on(&t, false, 300, 50, false, now);
+    mb_timer_cut(&t, now + 10 * S);
+    ok(!mb_timer_due(&t, now + 30 * S), "nothing left to end");
+    ok(!mb_timer_on(&t, false, 300, 50, false, now + 12 * S), "the sensor does not bring it back at once");
+    ok(mb_timer_on(&t, false, 300, 50, false, now + 16 * S), "but later it does");
+    mb_timer_cut(&t, now + 20 * S);
+    ok(mb_timer_on(&t, false, 300, 50, true, now + 21 * S), "nor is a light somebody switched on held back");
+    t = (mb_timer_t){ 0 };
+    mb_timer_cut(&t, now);
+    ok(mb_timer_on(&t, false, 300, 50, false, now + 1), "an off without a time holds nothing back");
+
+    /* 0xFFFF is no end at all, and ends a time that ran; 0 is no time. */
+    t = (mb_timer_t){ 0 };
+    mb_timer_on(&t, false, 300, 50, false, now);
+    ok(mb_timer_on(&t, false, MB_TIME_FOREVER, 50, true, now) && !mb_timer_due(&t, now + 100000 * S), "on for good");
+    ok(mb_timer_on(&t, false, 0, 0, false, now) && !mb_timer_due(&t, now + 100000 * S), "no time given, none kept");
+
+    /* A light that has not come on yet is not one switched off by hand. */
+    t = (mb_timer_t){ 0 };
+    ok(!mb_timer_watch(&t, now), "no time, nothing to watch");
+    mb_timer_on(&t, false, 300, 50, false, now);
+    ok(!mb_timer_watch(&t, now + S) && mb_timer_watch(&t, now + 4 * S), "watched once it has had time to light");
+}
+
 int main(void)
 {
     test_turn_on_follows_the_room_setting();
+    test_a_timed_on_ends();
     test_a_transition_of_0_gets_the_fade_setting();
     test_a_dark_group_stays_dark();
     test_an_on_followed_by_a_brightness_is_one_request();

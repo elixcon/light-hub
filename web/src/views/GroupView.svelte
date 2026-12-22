@@ -9,7 +9,7 @@
 	import type { AdaptiveExpose, TurnOn } from "$lib/types.ts";
 	import ViewHeader from "$lib/components/ViewHeader.svelte";
 	import AdaptiveDayEditor from "$lib/components/AdaptiveDayEditor.svelte";
-	import { data, findGroup, refresh } from "$lib/state.svelte.ts";
+	import { app, data, findGroup, refresh } from "$lib/state.svelte.ts";
 	import { lightChoices } from "$lib/buttons.ts";
 	import { api, post, patch, del } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
@@ -123,7 +123,7 @@
 <ViewHeader title={g ? g.name : "Room"} back="/groups" />
 
 {#if !g}
-	<p class="text-muted-foreground mt-6 text-sm">This room is gone.</p>
+	<p class="text-muted-foreground mt-6 text-sm">{app.firstLoad ? "Loading…" : "This room is gone."}</p>
 {:else}
 	<Card.Root class="mt-4">
 		<Card.Content class="flex flex-col gap-5">
@@ -174,6 +174,8 @@
 		</Card.Content>
 	</Card.Root>
 	{#if savedExpose() !== "off"}
-		<AdaptiveDayEditor groupId={g.id} />
+		{#key g.id}
+			<AdaptiveDayEditor groupId={g.id} />
+		{/key}
 	{/if}
 {/if}

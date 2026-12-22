@@ -150,7 +150,7 @@ const curves = {
 };
 let permit = 0, seq = 10, boot = Date.now();
 const remotes = [{ seq: 9, ieee: devices[3].ieee, ep: 1, key: 0, event: "click", ago_ms: 45000, name: "Hue button" }];
-const auth = { mode: "open", authorized: true, keys: 0, failsafe_left_s: 0, current: null };
+const auth = { mode: "open", authorized: true, keys: 0, failsafe_left_s: 0, needs_key: false, current: null };
 /* The one Zigbee device firmware stream. MOCK_LAYOUT=old shows a box that still
  * has the unused partition for it. A notified device "downloads" it over a minute. */
 const zota = { layout: process.env.MOCK_LAYOUT === "old" ? "old" : "current", source: null, fetching: false, image: null, target: null, transfer: null, queries: 3, refused: 3, error: null,
@@ -174,14 +174,15 @@ const rawBody = (req) => new Promise((r) => { const parts = []; req.on("data", (
 /* GET /mock/ap puts the page in setup-hotspot mode, where a network is checked
  * before it is saved: password "wrong" is refused, a name not in the scan is not
  * found, anything else joins after 3 s. */
-let wifiMode = "sta";
+let wifiMode = "sta", pressedHotspot = false;
 let wifiCheck = null;
 const wifiCheckState = () => {
   if (!wifiCheck) return { state: "idle", ssid: "", reason: 0, ip: null };
   const c = wifiCheck, done = Date.now() - c.at > 3000;
   const state = !done ? "checking" : c.password === "wrong" ? "wrong_password"
+    : c.ssid === "elixcon" && !c.password ? "security"
     : !["elixcon", "Guest"].includes(c.ssid) ? "not_found" : "joined";
-  const reason = { wrong_password: 15, not_found: 201 }[state] ?? 0;
+  const reason = { wrong_password: 15, not_found: 201, security: 210 }[state] ?? 0;
   return { state, ssid: c.ssid, reason, ip: state === "joined" ? "192.168.1.77" : null };
 };
 /* The Zigbee channel and moving it (zb_move_channel): announced for 9 s, then
@@ -211,7 +212,7 @@ const surveyNow = () => {
       { channel: 15, pan_id: 2072, ext_pan_id: "0x2380c446750c8a81", permit_join: false },
       { channel: 20, pan_id: 21086, ext_pan_id: "0x98a316fffe717cfc", permit_join: false }] : [] };
 };
-const status = () => ({ name: "Living Room Hub", wifi: { mode: wifiMode, connected: true, ssid: "elixcon", ip: "192.168.1.42", hostname: "living-room-hub", rssi: -61, channel: 6, weak_uplink: false, temporary_hotspot: false },
+const status = () => ({ name: "Living Room Hub", wifi: { mode: wifiMode, connected: true, ssid: "elixcon", ip: "192.168.1.42", hostname: "living-room-hub", rssi: -61, channel: 6, weak_uplink: false, temporary_hotspot: pressedHotspot, home_ssid: "elixcon", returns_in_s: 540 },
   zigbee: { network_up: true, pan_id: 0x5fb3, channel: (moveNow(), zbChannel), channel_move: moveNow(), permit_join_remaining_s: Math.max(0, Math.round((permit - Date.now()) / 1000)), ieee: "0x404ccafffe5a1b2c", radio: { cmd_undelivered: 0, read_undelivered: 1, cmd_retried_later: 0, went_quiet: 0, corrections: 0, gate_timeouts: 0 }, ota: zotaStatus() },
   thread: { running: true, network_name: "light-hub", channel: zbChannel, pan_id: "0x5FB4", role: "leader", child_count: 1, srp_hosts: 1,
     ota: { state: "idle", ring: 0, buffered: 0, source: null, image: null, error: null, target: null, need_offset: null, need_len: null, fetches: 0, fetch_errors: 0, wait_stalls: 0, transfer: null, check: null, queries: 0, refused: 0, last_query: null } },
@@ -271,6 +272,9 @@ http.createServer(async (req, res) => {
   if (u.pathname === "/api/state") { const s = adaptiveNow().adaptive_now; groups.forEach((g) => syncGroup(g, s)); const st = status(); return json(res, 200, { status: { ...st, thread: { running: st.thread.running, ota: st.thread.ota } }, devices, groups, buttons, remotes, auth }); }
   if (u.pathname === "/api/status") return json(res, 200, status());
   if (u.pathname === "/api/auth") return json(res, 200, auth);
+  if (auth.needs_key && u.pathname === "/api/auth/session" && !(await body(req)).key) return json(res, 403, { error: "this needs a key: sign in under Settings first" });
+  if (auth.needs_key && u.pathname === "/api/auth/session") { Object.assign(auth, { needs_key: false, current: { id: 1, name: "Chrome" } }); return json(res, 200, { id: 1, name: "Chrome on macOS", issued: false }); }
+  if (auth.needs_key && u.pathname.startsWith("/api/auth/")) return json(res, 403, { error: "this needs a key: sign in under Settings first" });
   if (u.pathname === "/api/auth/keys" && m === "GET") return json(res, 200, { keys: [{ id: 1, kind: "browser", name: "Chrome on macOS", last_used_s_ago: 3, current: true }, { id: 2, kind: "api", name: "Home Assistant", last_used_s_ago: -1, current: false }], max: 8 });
   if (u.pathname === "/api/auth/keys" && m === "POST") return json(res, 201, { id: 3, name: (await body(req)).name, issued: true, key: "K7M2Q-9XH4T-R3WZP-6NBVA" });
   if (u.pathname === "/api/auth/session") { auth.mode = "locked"; auth.keys = 1; auth.current = { id: 1, name: "Chrome" }; return json(res, 201, { id: 1, name: "Chrome on macOS", issued: true, key: "K7M2Q-9XH4T-R3WZP-6NBVA" }); }
@@ -310,6 +314,8 @@ http.createServer(async (req, res) => {
   }
   if (p[0] === "api" && p[1] === "matter" && p[2] === "nodes" && p[4] === "rescan") return json(res, 202, { ok: true });
   if (u.pathname === "/mock/ap") { wifiMode = "ap"; return json(res, 200, { ok: true }); }
+  /* The hotspot from ten presses, on a coordinator that has keys. */
+  if (u.pathname === "/mock/ap_keys") { wifiMode = "ap"; pressedHotspot = true; Object.assign(auth, { mode: "setup", keys: 1, needs_key: true, current: null }); return json(res, 200, { ok: true }); }
   if (u.pathname === "/api/wifi/test" && m === "POST") {
     if (wifiMode !== "ap") return json(res, 409, { error: "a network can only be checked from the setup hotspot" });
     const b = await body(req); wifiCheck = { ssid: b.ssid, password: b.password, at: Date.now() }; return json(res, 202, { ok: true });

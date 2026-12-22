@@ -9,17 +9,23 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_app_desc.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "lwip/sockets.h"
 
 #include "auth.h"
 #include "auth_http.h"
 #include "crash_log.h"
 #include "heap_watch.h"
+#include "name_copy.h"
 #include "ota.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "http";
+
+static const char FOREIGN_HOST[] = "open this page by its IP address or its .local name: a name from the internet "
+                                   "is only let in with a key";
 
 extern const uint8_t index_html_start[] asm("_binary_index_html_gz_start");
 extern const uint8_t index_html_end[]   asm("_binary_index_html_gz_end");
@@ -402,13 +408,14 @@ const char *const ACCESS_NAMES[] = { "locked", "setup", "open", "failsafe" };
 /* Whether a request with no key gets in, and why. The setup portal is open on
  * purpose: the person on its network is within Wi-Fi range of the board, the
  * captive-portal browsers phones open throw cookies away, and a lock on the one
- * page that gets the box onto a network would be a lock on the only way back. */
+ * page that gets the box onto a network would be a lock on the only way back.
+ * Range is not permission for everything, though: see guarded_key. */
 access_mode_t access_mode(void)
 {
     if (wifi_manager_mode() == WIFI_MGR_MODE_AP) {
         return ACCESS_SETUP;
     }
-    if (auth_key_count() == 0) {
+    if (auth_open()) {
         return ACCESS_OPEN;
     }
     if (auth_failsafe_left_s() > 0) {
@@ -417,41 +424,129 @@ access_mode_t access_mode(void)
     return ACCESS_LOCKED;
 }
 
+/* A caller let in by the hotspot alone, on a coordinator that has keys. The
+ * hotspot also comes up by itself, when the network is missing after a power cut,
+ * so what would outlast it is refused: a key made there opens the coordinator
+ * later, on the household's network. Five presses on a button let the caller in,
+ * as they do on a network. */
+static bool setup_stranger(httpd_req_t *req)
+{
+    return access_mode() == ACCESS_SETUP && !auth_open() && auth_failsafe_left_s() == 0 &&
+           auth_http_presented_key(req, NULL, NULL) == 0;
+}
+
+/* Takes in what is left of a body once the request has been answered. The server does
+ * that by itself, but for as long as the client keeps sending, and it has one task: a
+ * byte now and then after a refusal would hold it for good. Closing at once instead
+ * would lose the answer, since a client still sending sees a broken connection. So a
+ * while, and then the connection is dropped (ESP_FAIL). */
+#define BODY_LEFT_US (15 * 1000000LL)
+
+static __attribute__((noinline)) esp_err_t body_done(httpd_req_t *req, esp_err_t err)
+{
+    if (err != ESP_OK || req->content_len == 0) {
+        return err;
+    }
+    const int            fd    = httpd_req_to_sockfd(req);
+    const struct timeval brief = { .tv_sec = 2 };
+    struct timeval       was   = { .tv_sec = 20 };
+    socklen_t            len   = sizeof(was);
+    getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &was, &len);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &brief, sizeof(brief));
+    const int64_t deadline = esp_timer_get_time() + BODY_LEFT_US;
+    char          buf[256];
+    int           n;
+    do {
+        n = httpd_req_recv(req, buf, sizeof(buf));
+    } while (n > 0 && esp_timer_get_time() < deadline);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &was, sizeof(was));
+    return n == 0 ? ESP_OK : ESP_FAIL;
+}
+
+/* The upload reads its reason from a header, and its body has to stay ESPHome's - see
+ * ota.c. */
+static esp_err_t refuse(httpd_req_t *req, const char *status, const char *why, const char *upload_why)
+{
+    if (strncmp(req->uri, "/update", 7) == 0) {
+        httpd_resp_set_hdr(req, "X-Ota-Error", upload_why);
+    }
+    return body_done(req, send_error(req, status, why));
+}
+
+/* What no route takes, whoever sends it. False when the request has been answered. */
+static bool well_formed(httpd_req_t *req, esp_err_t *ret)
+{
+    static const char SITE[] = "a request from another site";
+    if (req->method == HTTP_GET || req->method == HTTP_HEAD) {
+        return true;
+    }
+    if (!http_same_origin(req)) {
+        *ret = refuse(req, "403 Forbidden", SITE, SITE);
+        return false;
+    }
+    /* The server takes a chunked body for none at all, and to a factory reset no body
+     * means "everything". Its chunks would be read as the next request, so the
+     * connection goes too. */
+    if (httpd_req_get_hdr_value_len(req, "Transfer-Encoding") > 0) {
+        send_error(req, "411 Length Required", "send the body with a Content-Length, not in chunks");
+        *ret = ESP_FAIL;
+        return false;
+    }
+    return true;
+}
+
+bool foreign_host(httpd_req_t *req)
+{
+    return access_mode() != ACCESS_SETUP && !http_host_is_local(req) &&
+           auth_http_presented_key(req, NULL, NULL) == 0;
+}
+
 /* Every route but three is registered through this, with the real handler in
  * user_ctx - so a route added later cannot forget to check, which a line at the
  * top of each handler could. */
 esp_err_t guarded(httpd_req_t *req)
 {
-    if (req->method != HTTP_GET && req->method != HTTP_HEAD && !http_same_origin(req)) {
-        return send_error(req, "403 Forbidden", "a request from another site");
+    esp_err_t err;
+    if (!well_formed(req, &err)) {
+        return err;
     }
     const uint16_t id = auth_http_presented_key(req, NULL, NULL);
     if (id) {
         auth_touch(id);
     } else if (access_mode() == ACCESS_LOCKED) {
-        /* The upload reads its reason from this header, and its body has to stay
-         * ESPHome's - see ota.c. */
-        if (strncmp(req->uri, "/update", 7) == 0) {
-            httpd_resp_set_hdr(req, "X-Ota-Error", "This browser is not signed in to the coordinator");
-        }
-        return send_error(req, "401 Unauthorized", "locked");
+        return refuse(req, "401 Unauthorized", "locked", "This browser is not signed in to the coordinator");
+    } else if (foreign_host(req)) {
+        return refuse(req, "403 Forbidden", FOREIGN_HOST, FOREIGN_HOST);
     }
     heap_watch_request_begin();
-    const esp_err_t err = ((route_fn_t)req->user_ctx)(req);
+    err = ((route_fn_t)req->user_ctx)(req);
     heap_watch_request_end(req);
-    return err;
+    return body_done(req, err);
+}
+
+/* guarded() for the routes that hand out a key, take one away, or replace the table or
+ * the firmware: being in range of the hotspot is not enough for them. 403, since the
+ * page takes 401 for a lock on all of it. */
+esp_err_t guarded_key(httpd_req_t *req)
+{
+    if (setup_stranger(req)) {
+        static const char WHY[] = "this needs a key: sign in under Settings first";
+        return refuse(req, "403 Forbidden", WHY, WHY);
+    }
+    return guarded(req);
 }
 
 /* The three routes a locked caller reaches, measured like the guarded ones. */
 esp_err_t watched(httpd_req_t *req)
 {
-    if (req->method != HTTP_GET && req->method != HTTP_HEAD && !http_same_origin(req)) {
-        return send_error(req, "403 Forbidden", "a request from another site");
+    esp_err_t err;
+    if (!well_formed(req, &err)) {
+        return err;
     }
     heap_watch_request_begin();
-    const esp_err_t err = ((route_fn_t)req->user_ctx)(req);
+    err = ((route_fn_t)req->user_ctx)(req);
     heap_watch_request_end(req);
-    return err;
+    return body_done(req, err);
 }
 
 const char *name_from_json(const cJSON *json)
@@ -494,6 +589,8 @@ cJSON *auth_json(httpd_req_t *req)
     cJSON_AddStringToObject(a, "mode", ACCESS_NAMES[mode]);
     cJSON_AddBoolToObject(a, "authorized", id != 0 || mode != ACCESS_LOCKED);
     cJSON_AddNumberToObject(a, "keys", auth_key_count());
+    /* In by the hotspot, and turned away by the routes of guarded_key(). */
+    cJSON_AddBoolToObject(a, "needs_key", setup_stranger(req));
     cJSON_AddNumberToObject(a, "failsafe_left_s", auth_failsafe_left_s());
     if (id && auth_get(id, &k)) {
         cJSON *cur = cJSON_AddObjectToObject(a, "current");
@@ -543,6 +640,14 @@ esp_err_t index_get(httpd_req_t *req)
     /* The page changes with every firmware image, and a browser left to guess
      * keeps showing the old one after an update. */
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+
+    /* Browsers keep a cookie for 400 days at most, whatever it asks for, so one in use
+     * starts again each time the page is opened. */
+    char cookie[96], canon[ZBC_AUTH_KEY_CANON_LEN];
+    bool from_cookie = false;
+    if (auth_http_presented_key(req, &from_cookie, canon) && from_cookie) {
+        auth_http_set_cookie(req, cookie, sizeof(cookie), canon);
+    }
 
     char have[32];
     if (httpd_req_get_hdr_value_str(req, "If-None-Match", have, sizeof(have)) == ESP_OK &&
@@ -602,7 +707,7 @@ esp_err_t auth_session_post(httpd_req_t *req)
         cJSON *n = cJSON_GetObjectItem(json, "name");
         cJSON *t = cJSON_GetObjectItem(json, "key");
         if (cJSON_IsString(n)) {
-            strlcpy(name, n->valuestring, sizeof(name));
+            zbc_name_copy(name, n->valuestring, sizeof(name));
         }
         if (cJSON_IsString(t)) {
             strlcpy(typed, t->valuestring, sizeof(typed));
@@ -637,8 +742,11 @@ esp_err_t auth_session_post(httpd_req_t *req)
         }
         return send_session(req, &k, NULL);
     }
-    if (access_mode() == ACCESS_LOCKED) {
+    if (access_mode() == ACCESS_LOCKED || setup_stranger(req)) {
         return send_error(req, "401 Unauthorized", "locked");
+    }
+    if (foreign_host(req)) {
+        return send_error(req, "403 Forbidden", FOREIGN_HOST);
     }
 
     char shown[ZBC_AUTH_KEY_SHOWN_LEN];
@@ -714,13 +822,12 @@ esp_err_t wifi_post(httpd_req_t *req)
     }
 
     ESP_LOGI(TAG, "New Wi-Fi credentials stored, restarting");
+    wifi_manager_before_joining();
     send_ok(req, "200 OK");
     xTaskCreate(reboot_task, "reboot", 3072, NULL, 5, NULL);
     return ESP_OK;
 }
 
-/* POST /api/wifi/resume - ends a button-started setup hotspot early, restarting
- * onto the network that is still stored. */
 /* POST /api/wifi/test {"ssid", "password"} - tries a network from the setup
  * hotspot before storing it (see wifi_manager_test); GET /api/wifi/test says how
  * it went. The page polls the GET: the hotspot hops to the network's channel as
@@ -761,6 +868,7 @@ esp_err_t wifi_test_get(httpd_req_t *req)
         [WIFI_TEST_JOINED] = "joined",       [WIFI_TEST_WRONG_PASSWORD] = "wrong_password",
         [WIFI_TEST_NOT_FOUND] = "not_found", [WIFI_TEST_NO_ADDRESS] = "no_address",
         [WIFI_TEST_FAILED] = "failed",       [WIFI_TEST_NOT_SAVED] = "not_saved",
+        [WIFI_TEST_SECURITY] = "security",
     };
     wifi_test_status_t t;
     wifi_manager_test_status(&t);
@@ -776,6 +884,8 @@ esp_err_t wifi_test_get(httpd_req_t *req)
     return send_json(req, root, "200 OK");
 }
 
+/* POST /api/wifi/resume - ends a button-started setup hotspot early, restarting
+ * onto the network that is still stored. */
 esp_err_t wifi_resume_post(httpd_req_t *req)
 {
     wifi_mgr_status_t wifi;
@@ -784,6 +894,7 @@ esp_err_t wifi_resume_post(httpd_req_t *req)
         return send_error(req, "409 Conflict", "the setup hotspot was not started by the button");
     }
     ESP_LOGI(TAG, "Leaving the setup hotspot for \"%s\"", wifi.home_ssid);
+    wifi_manager_before_joining();
     send_ok(req, "200 OK");
     xTaskCreate(reboot_task, "reboot", 3072, NULL, 5, NULL);
     return ESP_OK;
@@ -811,6 +922,9 @@ esp_err_t updater_dispatch(httpd_req_t *req)
 esp_err_t not_found(httpd_req_t *req, httpd_err_code_t err)
 {
     (void)err;
+    if (httpd_req_get_hdr_value_len(req, "Transfer-Encoding") > 0) {
+        return ESP_FAIL;   /* see well_formed() */
+    }
     wifi_mgr_status_t wifi;
     wifi_manager_get_status(&wifi);
     if (wifi.mode == WIFI_MGR_MODE_AP && req->method == HTTP_GET) {
@@ -820,7 +934,7 @@ esp_err_t not_found(httpd_req_t *req, httpd_err_code_t err)
     }
     httpd_resp_set_status(req, "404 Not Found");
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"error\":\"not found\"}");
+    return body_done(req, httpd_resp_sendstr(req, "{\"error\":\"not found\"}"));
 }
 
 /* This firmware and the updater beside it. */
@@ -871,9 +985,18 @@ void stream_firmware_status(json_stream_t *js, bool *first)
     json_stream_member(js, first, "build", cJSON_CreateString(build));
 }
 
+uint32_t boot_nonce(void)
+{
+    static uint32_t n;
+    while (n == 0) {
+        n = esp_random();
+    }
+    return n;
+}
+
 bool rev_unchanged(httpd_req_t *req, const char *rev)
 {
-    char query[64], seen[24];
+    char query[STATE_REV_LEN + 32], seen[STATE_REV_LEN];
     return httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
            httpd_query_key_value(query, "rev", seen, sizeof(seen)) == ESP_OK && strcmp(seen, rev) == 0;
 }

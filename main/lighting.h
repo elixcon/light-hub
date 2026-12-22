@@ -104,10 +104,20 @@ void      lighting_forget_device(const uint8_t ieee[ZBC_IEEE_LEN]);
  * endpoint next. */
 void      lighting_forget_endpoint(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep);
 
-/* True if any member of the group is currently known to be on: by its own word,
- * or by ours while that is too recent for its word to have caught up - a room
- * switched off a moment ago is off, though its last report still says on. */
+/* Whether the group is lit: 1 when any member is known to be on, 0 when none is
+ * and at least one is known to be off, ZBC_UNKNOWN when nobody knows. A member is
+ * known by its own word, or by ours while that is too recent for its word to have
+ * caught up - a room switched off a moment ago is off, though its last report
+ * still says on. Not a member that is out of reach, nor one that has said nothing
+ * since it was told to go off: an unplugged lamp would hold the room at "on" for
+ * good. */
+int       lighting_group_lit(const zbc_group_t *g);
 bool      lighting_group_any_on(const zbc_group_t *g);
+
+/* lighting_group_lit of every room, in one number to compare for equality. It
+ * changes with time alone, too: our word runs out, a lamp falls out of reach. For
+ * the web page's revision; the HTTP task only. */
+uint32_t  lighting_rooms_lit(void);
 
 /* Fans out over the group's members. ESP_ERR_NOT_FOUND for an unknown group,
  * ESP_ERR_NOT_SUPPORTED when no member can dim, ESP_ERR_INVALID_STATE when the

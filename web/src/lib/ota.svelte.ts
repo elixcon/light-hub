@@ -10,7 +10,7 @@
  * and hung. Module state, so navigating away from Settings and back does not
  * lose the bar. */
 import { toast } from "./toast.svelte.ts";
-import { refresh, setPaused } from "./state.svelte.ts";
+import { app, refresh, setPaused } from "./state.svelte.ts";
 import { sleep } from "./utils.ts";
 
 export const ota = $state({
@@ -62,15 +62,15 @@ export async function uploadFirmware(file: File) {
       const r = await fetch("/api/update/prepare", { method: "POST" });
       if (!r.ok) {
         const body = await r.json().catch(() => ({}));
-        stop(body.error || `The coordinator refused the update (${r.status})`);
+        stop(body.error || `The ${app.noun} refused the update (${r.status})`);
         return;
       }
     } catch {
-      stop("The coordinator did not answer");
+      stop(`The ${app.noun} did not answer`);
       return;
     }
     if (!(await waitForUpdater(90_000))) {
-      stop("The updater did not answer. The coordinator starts again by itself within ten minutes.");
+      stop(`The updater did not answer. The ${app.noun} starts again by itself within ten minutes.`);
       return;
     }
   }
@@ -141,7 +141,7 @@ export function uploadUpdater(file: File): Promise<boolean> {
     };
     xhr.onload = () => {
       if (xhr.status === 200) { done(true, "Updater replaced and verified"); return; }
-      let why = `the coordinator refused it (${xhr.status})`;
+      let why = `the ${app.noun} refused it (${xhr.status})`;
       try { why = JSON.parse(xhr.responseText).error || why; } catch { /* not JSON */ }
       done(false, `Updater not replaced: ${why}`);
     };
@@ -164,7 +164,7 @@ export async function runUpdater() {
     const r = await fetch("/api/updater/run", { method: "POST" });
     if (!r.ok) {
       const body = await r.json().catch(() => ({}));
-      throw new Error(body.error || `the coordinator refused (${r.status})`);
+      throw new Error(body.error || `the ${app.noun} refused (${r.status})`);
     }
   } catch (err: any) {
     ota.busy = false;
@@ -198,7 +198,7 @@ export async function runUpdater() {
   }
   ota.busy = false;
   ota.fraction = 0;
-  ota.message = "The coordinator has not answered for three minutes.";
+  ota.message = `The ${app.noun} has not answered for three minutes.`;
   setPaused(false);
   refresh();
 }

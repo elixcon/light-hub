@@ -56,7 +56,9 @@
 		{:else if route.name === "lights"}
 			<LightsView />
 		{:else if route.name === "light"}
-			<LightView ieee={route.params.ieee} ep={Number(route.params.ep)} />
+			{#key `${route.params.ieee}/${route.params.ep}`}
+				<LightView ieee={route.params.ieee} ep={Number(route.params.ep)} />
+			{/key}
 		{:else if route.name === "remotes"}
 			<RemotesView />
 		{:else if route.name === "remote"}

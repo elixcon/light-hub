@@ -75,6 +75,10 @@ A device the coordinator has marked as gone shows as *No Response* in the contro
 that also happens after ten minutes without a word from it. A remote or a sensor sleeps between
 presses, so silence alone does not mark it.
 
+A controller can switch a room or a light on for a set time (Matter's *On With Timed Off*, meant for
+motion sensors and staircases). The coordinator keeps the time and fades the lights off when it is
+over. Motion again extends it, and switching the lights off by hand ends it.
+
 A colour change that sweeps (a controller's colour loop, or a held colour-temperature button) is
 not carried out. The light keeps its colour, and the controller's slider goes back to it.
 

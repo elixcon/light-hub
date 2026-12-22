@@ -10,6 +10,12 @@ Whatever the access mode, a `POST`, `PATCH` or `DELETE` whose `Origin` header na
 answers `403`: a browser sends one with every cross-site request, so another web page cannot change
 anything here from a visitor's browser. Scripts and `curl` send no `Origin` and are not affected.
 
+A caller without a key also has to use an address of the local network: an IP address, a name without
+a dot, or one ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain` or `.fritz.box`.
+Any other `Host` gets `403`, since a page on the internet can point its own name at an address in your
+network. With a key any name works, such as a reverse proxy's. A body has to come with a `Content-Length`:
+one sent in chunks gets `411`.
+
 ## Examples
 
 ```sh
@@ -60,14 +66,16 @@ sensor's `motion`, with `reports_clear` saying whether the sensor reports the en
 (see [motion sensors](buttons-and-remotes.md#motion-sensors)). An endpoint shown in Matter on its
 own has `"matter": true` (see [Matter](matter.md#devices-on-their-own)).
 
-A group's `on` comes from its lights, so a light switched elsewhere still shows. Its
-`brightness_pct` is the value the group was last set to, because lamps settle a percent or two apart
+A group's `on` comes from its lights, so a light switched elsewhere still shows. For up to six
+seconds after a command it is what the lights were told, and after that what they report. A light
+that is out of reach does not keep its group on, and `on` is `null` while no light's state is known.
+The group's `brightness_pct` is the value the group was last set to, because lamps settle a percent or two apart
 and an average would never match the slider. A group `toggle` is decided once for the whole group,
 not per light.
 
 The web page polls `GET /api/state` instead of the separate routes, because `esp_http_server`
 answers one request at a time and each request costs airtime the Zigbee network needs. `rev` names
-the state the tables were built from. Pass it back as `GET /api/state?rev=...`, and if nothing has
+the state the tables were built from; it changes with every restart, and its form is not fixed. Pass it back as `GET /api/state?rev=...`, and if nothing has
 changed the answer is `{status, auth, rev, unchanged: true}` with no tables, which is what most
 polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tables in `heap`, and with only
 `running` and `ota` in `thread`: the rest is only on `/api/status`.
@@ -76,10 +84,10 @@ polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tab
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/auth` | no key needed: `mode` (`open`, `locked`, `failsafe`, `setup`), whether this caller is `authorized`, seconds left in the failsafe |
-| `POST` | `/api/auth/session` | no key needed: `{"key":"…"}` signs this browser in with a key; with no body while access is open, issues a new browser key (`issued`, `key`) |
+| `GET` | `/api/auth` | no key needed: `mode` (`open`, `locked`, `failsafe`, `setup`), whether this caller is `authorized`, seconds left in the failsafe, and `needs_key`: over the setup hotspot, that this caller has no key and the coordinator wants one for keys, a restore and firmware |
+| `POST` | `/api/auth/session` | no key needed: `{"key":"…"}` signs this browser in with a key; with no body while access is open, issues a new browser key (`issued`, `key`). Over the setup hotspot a coordinator that has keys issues none without one |
 | `GET` | `/` | the web page |
-| `GET` | `/api/auth/keys` | every key: `id`, `kind`, `name`, `last_used_s_ago`, and which one is `current` |
+| `GET` | `/api/auth/keys` | (this route and the two below want a key over the setup hotspot too, once there is one) every key: `id`, `kind`, `name`, `last_used_s_ago`, and which one is `current` |
 | `POST` | `/api/auth/keys` | `{"name":"Home Assistant"}` creates an API key; the `key` is in this response only |
 | `DELETE` | `/api/auth/keys/{id}` | revokes a key; answers the resulting `mode` |
 | `POST` | `/api/auth/lock` | closes the failsafe window early |
@@ -98,13 +106,13 @@ polls get. Its `status` is `/api/status` without the `CONFIG_ZBC_HEAP_WATCH` tab
 | `POST` | `/api/devices/{ieee}/ep/{ep}/effect` | `{"effect":"aurora","speed":128}` starts one of the endpoint's `effects`, speed 0-255 (128 when left out); `{"effect":"none"}` ends it. `409` for an effect the light does not offer, `400` for a name nobody knows |
 | `PATCH` | `/api/devices/{ieee}` | `{"name":"Desk lamp"}` and/or, for a BILRESA wheel, `{"all_channels":true\|false}`: whether its channels 2 and 3 [act as channel 1](buttons-and-remotes.md#bilresa-remotes-e2489-dual-button--e2490-scroll-wheel-matter-over-thread); `409` for any other device |
 | `POST` | `/api/devices/{ieee}/wifi` | `{"minutes":15}`, optional: asks a [Light Node](light-node.md) to open Wi-Fi until that many minutes without a request. Answers `202`, and `409` for any other device. Its control endpoint then shows `node_wifi` (`off`, `joining`, `station` or `hotspot`) and `node_ip` |
-| `DELETE` | `/api/devices/{ieee}` | asks a lamp to leave and forgets the device (a sleepy remote or sensor is only forgotten); a wired light gives its pin back; a Matter lamp is forgotten, and its device is told to forget the coordinator (RemoveFabric) when it was the device's last lamp |
+| `DELETE` | `/api/devices/{ieee}` | asks a lamp to leave and forgets the device (a sleepy remote or sensor is only forgotten); a wired light gives its pin back; a Matter lamp is forgotten, and its device is told to forget the coordinator (RemoveFabric) when it was the device's last lamp. `500` when the change could not be stored: the device is gone until the next restart |
 | `POST` | `/api/devices/{ieee}/ep/{ep}/matter` | `{"expose":true\|false}`: shows a Zigbee lamp, a remote's endpoint (one accessory, with a switch per button set up on it) or a motion sensor in Matter on its own, besides its rooms. Off by default, and taken at once. `409` for a wired light, a Matter lamp or an endpoint that is none of the three, `507` when there is no room left |
 | `GET` | `/api/devices/{ieee}/ep/{ep}/curves` | this light's response curves |
 | `POST` | `/api/devices/{ieee}/ep/{ep}/curves` | replaces them: `level` points, `chroma` stops; a `null` member clears that part |
 | `DELETE` | `/api/devices/{ieee}/ep/{ep}/curves` | back to passing the brightness straight through |
 | `POST` | `/api/lights` | `{"name":"Porch"}` creates a wired light, answers `id`, `ieee` and `ep` |
-| `POST` | `/api/lights/{id}/compare` | for an RGBW strip's [calibration](wired-lights.md#calibration): `{"red":100,"green":92,"blue":105}` shows the white LED on the first half and the same white from red, green and blue at those values on the second, for five minutes or until any command to the light; `{"off":true}` ends it. Saving `calibration` ends it too. Answers `202`; `409` for any other light or a strip with no data pin |
+| `POST` | `/api/lights/{id}/compare` | for an RGBW strip's [calibration](wired-lights.md#calibration): `{"red":100,"green":92,"blue":105}` shows the white LED on the first half and the same white from red, green and blue at those values on the second, for five minutes or until any command to the light; `{"off":true}` ends it. Saving `calibration` ends it too. Answers `202`; `409` for any other light, a strip with no data pin, or while the overheat protection holds the lights off |
 | `PATCH` | `/api/lights/{id}` | its wiring, any subset: `name`, `gpio`, `active_low`, `power_on` (`off`/`on`/`last`), `kind` (`onoff`/`dim`/`cwww`/`cwnwww`/`strip`), for an [LED strip](wired-lights.md#led-strips) `pixels` (1-300), `order` (`grb`/`rgb`/`brg`/`rbg`/`gbr`/`bgr`), `rgbw`, `reversed`, `layout` (`line`/`loop`/`mirrored`, see [rings](wired-lights.md#rings)), `first_led` (0 to `pixels` - 1, the LED a ring's first colour is at), `cold_kelvin` and `warm_kelvin` (its range), `white_kelvin` (an RGBW strip's white LED, 1000-10000) and `calibration` (`{"red","green","blue"}`, per cent 25-255, see [calibration](wired-lights.md#calibration)), `pwm_hz` (100-19531) for a dimmable or tunable-white light, and for tunable white `gpio_warm`, `cold_kelvin`, `warm_kelvin`, `mix` (`constant`/`full`/`custom`) and `mix_curves` (`{"cold"|"neutral"|"warm": {"points": [[x, y], ...]} \| null}`, x 1 = warm LEDs to 100 = cold, y percent, see [wired lights](wired-lights.md#mixing)), plus `gpio_neutral` and `neutral_kelvin` for three channels; switched and removed through `/api/devices` like any lamp |
 
 ## Rooms
@@ -148,13 +156,13 @@ Rooms are called groups in the API.
 | `POST` | `/api/zigbee/scan` | starts a channel survey (`202`; `409` while the network is not up or a move or survey runs) |
 | `GET` | `/api/zigbee/scan` | the survey: `state` (`idle`/`running`/`done`/`failed`), `channels` (each energy scan's reading in dBm, per channel 11-26) and the other Zigbee `networks` heard |
 | `POST` | `/api/wifi` | `{"ssid":"…","password":"…"}`, then reboots |
-| `POST` | `/api/wifi/test` | from the setup hotspot only: `{"ssid":"…","password":"…"}` tries the network first, stores it and restarts onto it once it has an address; `GET` says how it went |
+| `POST` | `/api/wifi/test` | from the setup hotspot only: `{"ssid":"…","password":"…"}` tries the network first, stores it and restarts onto it once it has an address; `GET` says how it went, in `state`: `checking`, `joined`, `wrong_password`, `security` (it wants a password, or offers nothing newer than WPA), `not_found`, `no_address`, `not_saved` or `failed` |
 | `POST` | `/api/wifi/resume` | leaves a setup hotspot started by ten button presses, back onto the stored network; `/api/status` shows `temporary_hotspot`, `home_ssid` and `returns_in_s` while one runs |
 | `POST` | `/api/restart` | restarts the coordinator, erasing nothing; `409` while a new image is on trial and Wi-Fi has not come up (the restart would roll it back). Built with `CONFIG_ZBC_CRASH_TEST`, `{"crash": "abort"}`, `{"crash": "fault"}` or `{"crash": "stack"}` crashes it instead, to test `last_crash` |
 | `DELETE` | `/api/wifi` | on a [Light Node](light-node.md) only: forgets the stored network and restarts. `200` |
 | `POST` | `/api/factory_reset` | forgets the Zigbee network, devices, Wi-Fi, Matter controllers, Matter lamps and remotes, and access keys (no body, or `{"scope":"all"}`); `{"scope":"zigbee"}` keeps Wi-Fi, Matter and the keys. Neither makes a new Thread network: its name, PAN ID and key stay. `400` for any other scope, `409` while the Zigbee network is not running, as in the setup hotspot, because leaving it needs the stack - nothing is erased in either case |
-| `GET` | `/api/backup` | (with `CONFIG_ZBC_CONFIG_BACKUP`, on by default; `/api/settings` says `"backup"`) the configuration as a file (JSON Lines, `application/x-ndjson`): settings, devices and their names, rooms, curves, buttons, wired lights, Matter lamps and remotes, Adaptive Lighting, the Wi-Fi network with its password in plain text, and the access keys as their hashes. Not the Zigbee network, its channel, the Thread network, or the Matter controllers. `?omit=wifi,auth` leaves either secret out, and the file's header says so (`omitted`); any other name answers `400` |
-| `POST` | `/api/restore` | (with `CONFIG_ZBC_CONFIG_BACKUP`) a file from `GET /api/backup` as the raw body, up to 64 KB. Checked whole and staged; then the coordinator restarts and the boot replaces the configuration with the file's - a setting or table the file does not have is removed. `?keep=wifi,auth` keeps this coordinator's Wi-Fi or keys, and so does a file that left them out; a file with no Wi-Fi never removes it. Answers `{"ok":true,"addresses_kept":…,"entries":…,"skipped":…,"wifi":…,"auth":…}`: `addresses_kept` false means the file is from another Zigbee network, and its devices are offline until paired again here. `400` with the reason for a file it will not restore (cut short, damaged, a table from a newer firmware), `409` while the Zigbee network is not up, `413` above 64 KB, `507` without room in flash to stage it - nothing changes in any of those |
+| `GET` | `/api/backup` | (with `CONFIG_ZBC_CONFIG_BACKUP`, on by default; `/api/settings` says `"backup"`) the configuration as a file (JSON Lines, `application/x-ndjson`): settings, devices and their names, rooms, curves, buttons, wired lights, Matter lamps and remotes, Adaptive Lighting, the Wi-Fi network with its password in plain text, and the access keys as their hashes. Not the Zigbee network, its channel, the Thread network, or the Matter controllers. `?omit=wifi,auth` leaves either secret out, and the file's header says so (`omitted`); any other name answers `400`. Over the setup hotspot always `403` |
+| `POST` | `/api/restore` | (with `CONFIG_ZBC_CONFIG_BACKUP`) a file from `GET /api/backup` as the raw body, up to 64 KB. Checked whole and staged; then the coordinator restarts and the boot replaces the configuration with the file's - a setting or table the file does not have is removed. `?keep=wifi,auth` keeps this coordinator's Wi-Fi or keys, and so does a file that left them out; a file with no Wi-Fi never removes it. Over the setup hotspot a coordinator that has keys wants one (`401`). Answers `{"ok":true,"addresses_kept":…,"entries":…,"skipped":…,"wifi":…,"auth":…}`: `addresses_kept` false means the file is from another Zigbee network, and its devices are offline until paired again here. `400` with the reason for a file it will not restore (cut short, damaged, a table from a newer firmware), `409` while the Zigbee network is not up, `413` above 64 KB, `507` without room in flash to stage it - nothing changes in any of those |
 
 ## WLED
 
@@ -189,8 +197,8 @@ See [Firmware updates](updates.md), [Updating Zigbee devices](zigbee-device-upda
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/update/prepare` | restarts into the updater, `202`; poll `/api/status` until it says `"updater": true`, then upload |
-| `POST` | `/update` | multipart firmware upload, ESPHome's shape; the coordinator answers `503` and restarts into the updater, which takes the retried upload. A refused file gets `400` and the reason in `X-Ota-Error`: not an app image, or one from an older ESP-IDF than the bootloader's ([updates](updates.md#going-back-to-an-older-version)) |
+| `POST` | `/api/update/prepare` | (this route and the three below want a key over the setup hotspot too, once there is one) restarts into the updater, `202`; poll `/api/status` until it says `"updater": true`, then upload |
+| `POST` | `/update` | multipart firmware upload, ESPHome's shape; the coordinator answers `503` and restarts into the updater, which takes the retried upload. A refused file gets `400` and the reason in `X-Ota-Error`: not an app image, one for another chip, or one from an older ESP-IDF than the bootloader's ([updates](updates.md#going-back-to-an-older-version)) |
 | `POST` | `/api/updater/image` | multipart `elixcon_light_hub_updater.bin`: replaces and checks the updater while the coordinator runs; `/api/status` `ota.updater_valid` says whether it is whole. `400` without writing anything for an updater from an older ESP-IDF than the bootloader's |
 | `POST` | `/api/updater/run` | restarts through the updater and straight back, `202`; how a coordinator on an older partition table gets the new one (`ota.layout` is `"old"`, and `ota.layout_reclaim_kb` is what that gives to the coordinator's firmware) |
 | `GET` | `/api/zigbee/ota` | the active Zigbee device firmware stream, buffer status (`ring`, `buffered`, `source`), target, transfer and last query: the same object as `zigbee.ota` in `/api/status` |

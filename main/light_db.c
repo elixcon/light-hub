@@ -8,6 +8,7 @@
 #include "nvs.h"
 
 #include "light_db.h"
+#include "name_copy.h"
 #include "state_rev.h"
 
 static const char *TAG = "light_db";
@@ -309,11 +310,14 @@ esp_err_t light_db_create(const char *name, uint16_t *out_id)
     slot->gpio   = -1;                  /* not wired up until someone picks a pin */
     slot->boot   = ZBC_LIGHT_BOOT_OFF;
     set_tunable_defaults(slot);
-    strlcpy(slot->name, name, sizeof(slot->name));
+    zbc_name_copy(slot->name, name, sizeof(slot->name));
     if (out_id) {
         *out_id = slot->id;
     }
     esp_err_t err = ldb_save_locked();
+    if (err != ESP_OK) {
+        memset(slot, 0, sizeof(*slot));   /* answered as refused, so it is not there */
+    }
     LDB_UNLOCK();
     return err;
 }
@@ -362,6 +366,7 @@ esp_err_t light_db_set(uint16_t id, const zbc_light_t *in)
         LDB_UNLOCK();
         return ESP_ERR_NOT_FOUND;
     }
+    const zbc_light_t was = *l;
     *l        = *in;
     l->in_use = true;
     l->id     = id;                     /* the key is ours, not the caller's */
@@ -369,6 +374,9 @@ esp_err_t light_db_set(uint16_t id, const zbc_light_t *in)
         l->strip_pixels = ZBC_STRIP_PIXELS_DEFAULT;
     }
     esp_err_t err = ldb_save_locked();
+    if (err != ESP_OK) {
+        *l = was;                       /* or the refused change is applied by the next reload */
+    }
     LDB_UNLOCK();
     return err;
 }
@@ -384,8 +392,13 @@ esp_err_t light_db_rename(uint16_t id, const char *name)
         LDB_UNLOCK();
         return ESP_ERR_NOT_FOUND;
     }
-    strlcpy(l->name, name, sizeof(l->name));
+    char was[sizeof(l->name)];
+    memcpy(was, l->name, sizeof(was));
+    zbc_name_copy(l->name, name, sizeof(l->name));
     esp_err_t err = ldb_save_locked();
+    if (err != ESP_OK) {
+        memcpy(l->name, was, sizeof(was));
+    }
     LDB_UNLOCK();
     return err;
 }
@@ -571,7 +584,10 @@ bool light_db_load_state(uint16_t id, zbc_light_state_t *out)
     return found;
 }
 
-void light_db_save_state(uint16_t id, const zbc_light_state_t *st)
+/* What a light is doing is stored some time after it did it, by a task of its own, and
+ * the light may be gone by then. Its id is given out again, so a state written after it
+ * would be the next light's: these run under the table's lock, for a light that is in it. */
+static void write_state(uint16_t id, const zbc_light_state_t *st)
 {
     /* Only written when it changed: a rewrite of the same value still costs a
      * flash entry, and a light is switched many times a day. */
@@ -612,7 +628,7 @@ bool light_db_load_gradient(uint16_t id, zbc_gradient_t *out)
     return found;
 }
 
-void light_db_save_gradient(uint16_t id, const zbc_gradient_t *g)
+static void write_gradient(uint16_t id, const zbc_gradient_t *g)
 {
     const bool     none = !zbc_gradient_valid(g);
     zbc_gradient_t now, want;
@@ -660,7 +676,7 @@ bool light_db_load_effect(uint16_t id, uint8_t *effect, uint8_t *speed)
     return found;
 }
 
-void light_db_save_effect(uint16_t id, uint8_t effect, uint8_t speed)
+static void write_effect(uint16_t id, uint8_t effect, uint8_t speed)
 {
     const bool none = effect == ZBC_EFFECT_NONE || effect >= ZBC_EFFECT_COUNT;
     uint8_t    e, sp;
@@ -678,6 +694,33 @@ void light_db_save_effect(uint16_t id, uint8_t effect, uint8_t speed)
         nvs_commit(nvs);
     }
     nvs_close(nvs);
+}
+
+void light_db_save_state(uint16_t id, const zbc_light_state_t *st)
+{
+    LDB_LOCK();
+    if (find_by_id(id)) {
+        write_state(id, st);
+    }
+    LDB_UNLOCK();
+}
+
+void light_db_save_gradient(uint16_t id, const zbc_gradient_t *g)
+{
+    LDB_LOCK();
+    if (find_by_id(id)) {
+        write_gradient(id, g);
+    }
+    LDB_UNLOCK();
+}
+
+void light_db_save_effect(uint16_t id, uint8_t effect, uint8_t speed)
+{
+    LDB_LOCK();
+    if (find_by_id(id)) {
+        write_effect(id, effect, speed);
+    }
+    LDB_UNLOCK();
 }
 
 esp_err_t light_db_erase(void)

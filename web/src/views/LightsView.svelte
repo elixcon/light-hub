@@ -15,7 +15,15 @@
 	import { stateLabel } from "$lib/format.ts";
 	import { lightColour, lampAttrs } from "$lib/glow.ts";
 	import { isSensorEp } from "$lib/sensors.ts";
-	import type { Device } from "$lib/types.ts";
+	import { lightPins, noPins } from "$lib/wiring.ts";
+	import type { Device, LightKind } from "$lib/types.ts";
+
+	const KINDS: Partial<Record<LightKind, string>> = { cwnwww: "three-channel white", cwww: "tunable white", dim: "dimmable" };
+	function wiredText(d: Device) {
+		const kind = KINDS[d.kind ?? "onoff"], pins = lightPins(d);
+		if (!pins) return `${kind ?? "wired"} · ${noPins(d)}`;
+		return kind ? `${pins} · ${kind} · ${d.pwm_hz} Hz${d.pwm_phase ? ` · ${d.pwm_phase}°` : ""}` : `${pins} · wired`;
+	}
 
 	/* A device that arrived while the page was open is "just joined" until the
 	 * page is next loaded; the poll fills the set on its first pass. */
@@ -91,13 +99,7 @@
 								</div>
 								<div class="text-muted-foreground mt-0.5 truncate text-xs">{d.source !== "gpio"
 								? [d.manufacturer, d.model].filter(Boolean).join(" · ") || d.ieee
-								: d.kind === "cwnwww"
-									? (d.gpio == null || d.gpio_neutral == null || d.gpio_warm == null ? "three-channel white · pins not chosen yet" : `GPIO ${d.gpio} + ${d.gpio_neutral} + ${d.gpio_warm} · three-channel white · ${d.pwm_hz} Hz${d.pwm_phase ? ` · ${d.pwm_phase}°` : ""}`)
-								: d.kind === "cwww"
-									? (d.gpio == null || d.gpio_warm == null ? "tunable white · pins not chosen yet" : `GPIO ${d.gpio} + ${d.gpio_warm} · tunable white · ${d.pwm_hz} Hz${d.pwm_phase ? ` · ${d.pwm_phase}°` : ""}`)
-									: d.kind === "dim"
-										? (d.gpio == null ? "dimmable · no pin yet" : `GPIO ${d.gpio} · dimmable · ${d.pwm_hz} Hz${d.pwm_phase ? ` · ${d.pwm_phase}°` : ""}`)
-										: (d.gpio == null ? "wired · no pin yet" : `GPIO ${d.gpio} · wired`)}</div>
+								: wiredText(d)}</div>
 							</div>
 							<Button variant="ghost" size="icon" aria-label="Settings for {d.name}" onclick={() => navigate(`/lights/${d.ieee}/${e.ep}`)}><Pencil /></Button>
 						</div>

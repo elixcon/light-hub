@@ -11,6 +11,7 @@
 
 #include "button_db.h"
 #include "gradient.h"
+#include "name_copy.h"
 #include "state_rev.h"
 #include "remote.h"
 
@@ -286,6 +287,33 @@ static int find_index(uint16_t id)
     return -1;
 }
 
+/* On a Light Node, how many ids there are: see button_db_wired_only. 0 on a hub. */
+static uint16_t s_max_id;
+
+void button_db_wired_only(uint16_t max_id)
+{
+    s_max_id = max_id;
+}
+
+/* The id of a new button: one more than the highest, so that an old one is not soon
+ * another button's, or the lowest free one where they are few or have run out. */
+static uint16_t new_id(void)
+{
+    uint16_t next = 1;
+    for (int i = 0; !s_max_id && i < s_table.hdr.count; i++) {
+        if (s_table.head[i].id >= next) {
+            next = s_table.head[i].id + 1;
+        }
+    }
+    if (next == 0) {
+        next = 1;                  /* the highest was 0xFFFF, and 0 is no id */
+    }
+    while (find_index(next) >= 0) {
+        next++;
+    }
+    return next;
+}
+
 static int head_total(const bdb_head_t *h)
 {
     int total = 0;
@@ -509,8 +537,16 @@ static int table_load(const uint8_t *blob, zbc_button_t *b)
             ESP_LOGW(TAG, "Discarding stored button %u: out of range", b->id);
             continue;
         }
+        if (s_max_id && b->src != ZBC_BTN_SRC_GPIO) {
+            continue;              /* a hub's, for a remote or a sensor */
+        }
         if (!append_locked(b)) {
             dropped++;
+        }
+    }
+    for (int i = 0; s_max_id && i < s_table.hdr.count; i++) {
+        if (s_table.head[i].id > s_max_id) {
+            s_table.head[i].id = new_id();
         }
     }
     return dropped;
@@ -666,19 +702,7 @@ esp_err_t button_db_create(const char *name, uint16_t *out_id)
         ESP_LOGE(TAG, "Button table full (%d)", CONFIG_ZBC_MAX_BUTTONS);
         return ESP_ERR_NO_MEM;
     }
-    uint16_t next = 1;
-    for (int i = 0; i < s_table.hdr.count; i++) {
-        if (s_table.head[i].id >= next) {
-            next = s_table.head[i].id + 1;
-        }
-    }
-    if (next == 0) {
-        /* The highest id was 0xFFFF and 0 is no id: the lowest free one. */
-        next = 1;
-        while (find_index(next) >= 0) {
-            next++;
-        }
-    }
+    const uint16_t next = new_id();
 
     /* No rules yet, so nothing in the pool moves. */
     bdb_head_t *h = &s_table.head[s_table.hdr.count++];
@@ -687,12 +711,15 @@ esp_err_t button_db_create(const char *name, uint16_t *out_id)
     h->gpio     = -1;                  /* not wired up until someone picks a pin */
     h->pull     = ZBC_PULL_UP;         /* a button to GND is what almost everyone wires */
     h->inverted = true;
-    strlcpy(h->name, name, sizeof(h->name));
+    zbc_name_copy(h->name, name, sizeof(h->name));
 
     if (out_id) {
         *out_id = h->id;
     }
     esp_err_t err = bdb_save_locked();
+    if (err != ESP_OK) {
+        s_table.hdr.count--;           /* answered as refused, so it is not there */
+    }
     BDB_UNLOCK();
     return err;
 }
@@ -731,8 +758,8 @@ static bool button_ranges_ok(const zbc_button_t *b)
 /* Validation lives here rather than in the HTTP layer so a bad record cannot be
  * stored by any other route either. The pin itself is checked by the caller,
  * which is the only place that knows what this chip has. */
-static bool valid_button(const zbc_button_t *in)
-{
+static __attribute__((noinline)) bool valid_button(const zbc_button_t *in)
+{   /* a copy of a button on the stack, which button_db_set has one of too */
     if (!in->name[0] || in->pull >= ZBC_PULL_DOWN + 1 || in->src >= ZBC_BTN_SRC_COUNT) {
         return false;
     }
@@ -825,6 +852,8 @@ esp_err_t button_db_set(uint16_t id, const zbc_button_t *in)
         BDB_UNLOCK();
         return ESP_ERR_NOT_FOUND;
     }
+    zbc_button_t was;
+    copy_out(i, &was);
     if (!table_set(i, in)) {
         ESP_LOGW(TAG, "No room for %d rule(s) on button %u: %d of %d in use",
                  button_db_rule_total(in), id, s_table.hdr.rules, CONFIG_ZBC_BUTTON_POOL);
@@ -832,6 +861,9 @@ esp_err_t button_db_set(uint16_t id, const zbc_button_t *in)
         return ESP_ERR_NO_MEM;
     }
     esp_err_t err = bdb_save_locked();
+    if (err != ESP_OK) {
+        table_set(i, &was);            /* it fits: it was there a moment ago */
+    }
     BDB_UNLOCK();
     return err;
 }

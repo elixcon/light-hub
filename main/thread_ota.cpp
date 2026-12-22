@@ -2126,7 +2126,8 @@ cJSON *thread_ota_status_json(void)
 
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "state", state_name(&st, &xfer, now));
-    ota_stream_add_json(o, &st, xfer.fail_reason);
+    /* The reason outlives its phase in s_xfer: the last update's is not this one's. */
+    ota_stream_add_json(o, &st, xfer.phase == XFER_FAILED ? xfer.fail_reason : "");
 
     if (st.have) {
         cJSON *img = cJSON_AddObjectToObject(o, "image");

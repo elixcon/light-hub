@@ -97,10 +97,11 @@ typedef enum {
 
 typedef struct {
     uint8_t  ep;            /* endpoint number */
+    int8_t   on_off;        /* 1 on, 0 off, ZBC_UNKNOWN. Here to leave no gap: there are 256 of these */
     uint16_t device_id;     /* HA device id from the simple descriptor */
     uint16_t features;      /* ZBC_FEAT_* */
-    int8_t   on_off;        /* 1 on, 0 off, ZBC_UNKNOWN */
     int16_t  level;         /* 0-254, ZBC_UNKNOWN */
+    uint32_t on_off_s;      /* when the lamp last said on_off, seconds since boot; 0 never. Not stored */
     int32_t  ct_mireds;     /* current colour temperature, ZBC_UNKNOWN */
     int32_t  ct_min_mireds; /* coolest the lamp can go, ZBC_UNKNOWN */
     int32_t  ct_max_mireds; /* warmest the lamp can go, ZBC_UNKNOWN */

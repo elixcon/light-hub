@@ -20,6 +20,7 @@
 #define ZBC_FEAT_COLOR_HS   (1u << 3)
 #define ZBC_FEAT_COLOR_XY   (1u << 4)
 
+#include "../main/name_copy.h"
 #include "mctl-disc.inc"
 
 static int failures;

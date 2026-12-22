@@ -10,8 +10,9 @@
  * page shows without a save - a lamp's report, a button's pin, a remote's
  * press, a wired light switching - bumps it too. Anything shown by the page
  * that changes without passing through here is shown stale until something
- * else moves; the composite in http_server.c covers the one such thing, a
- * device going stale after ten minutes of silence.
+ * else moves; the composite in http_server.c covers the two such things, a
+ * device going stale after ten minutes of silence and a room's on or off, which
+ * also depends on how long ago a lamp was told something.
  *
  * A leaf: nothing but an atomic, callable from any task and from a spinlock
  * or an esp_timer callback. */

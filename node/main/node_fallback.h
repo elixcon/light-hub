@@ -15,6 +15,10 @@
  *   for the presses after it. Were it the press itself, the first press after the hub
  *   came back would toggle here and there.
  *
+ * And a toggle undone: the first press of an outage does nothing for seconds, so it is
+ * pressed again. Both are lost, and both acted on would leave the light as it was. So a
+ * press takes over from the ones of its key still waiting, and only the last acts.
+ *
  * Only a press or a switch's flip has a local action. A leaf: no ESP-IDF, so
  * test_fallback drives it. */
 #pragma once

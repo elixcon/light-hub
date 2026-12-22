@@ -122,12 +122,17 @@ esp_err_t led_strip_out_new(int gpio, bool invert, int symbols, led_strip_out_t 
     return ESP_OK;
 }
 
+void led_strip_out_wait(led_strip_out_t *s)
+{
+    rmt_tx_wait_all_done(s->chan, 50);
+}
+
 void led_strip_out_del(led_strip_out_t *s)
 {
     if (!s) {
         return;
     }
-    rmt_tx_wait_all_done(s->chan, 50);
+    led_strip_out_wait(s);
     rmt_disable(s->chan);
     rmt_del_encoder(s->enc);
     rmt_del_channel(s->chan);

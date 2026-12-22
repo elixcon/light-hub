@@ -60,6 +60,12 @@ void auth_touch(uint16_t id);
 
 size_t auth_key_count(void);
 
+/* Whether nobody needs a key, because none is stored. Not the same as a count of
+ * 0: keys that are stored but could not be read keep the coordinator locked. The
+ * read is tried again at every call until it succeeds, and a key made in the
+ * failsafe window replaces them. */
+bool auth_open(void);
+
 /* Makes a new key. `shown_out` (ZBC_AUTH_KEY_SHOWN_LEN) receives it with
  * dashes - the one and only time it exists outside this call. An empty name
  * gets a default. ESP_ERR_NO_MEM when the table is full. */

@@ -527,6 +527,8 @@ export interface AuthState {
   authorized: boolean;
   keys: number;
   failsafe_left_s: number;
+  /* Let in by the setup hotspot alone: keys, firmware and a restore still want one. */
+  needs_key?: boolean;
   current: { id: number; name: string } | null;
 }
 

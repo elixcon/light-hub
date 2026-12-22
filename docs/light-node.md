@@ -75,7 +75,8 @@ A new node has no Zigbee network, so it does two things at once:
 2. It tries to join a network about every 30 seconds.
 
 Add your lights and buttons on its page. Then on the hub's *Lights* page press **+** and **Pair a light**. It joins
-within half a minute, and Wi-Fi closes two minutes after the page was last used.
+within half a minute, and Wi-Fi closes two minutes after the page was last used. On its setup hotspot it turns Zigbee
+off again about 45 s after joining, when the hub has read what it is, so that phones can use the hotspot.
 
 A node joins **any** Zigbee network that is open for pairing, so do not leave yours open near a neighbour's.
 
@@ -83,7 +84,8 @@ A node joins **any** Zigbee network that is open for pairing, so do not leave yo
 
 On the hub, open one of the node's lights, or the node under Remotes, and press **Open Wi-Fi to configure
 it**. The node restarts onto Wi-Fi, which blinks its lights for about a second and brings them back as they
-were, and the hub shows a link to its page. The modes are:
+were, as every restart does except a crash or a power cut. The hub then shows a link to its page. Asked again while its
+Wi-Fi is open, the node keeps it open for another 15 minutes and does not restart. The modes are:
 
 | Situation | Wi-Fi | Zigbee |
 |---|---|---|
@@ -111,7 +113,7 @@ the flash is erased at the start of the next boot.
 ## Buttons and the hub
 
 A press goes to the hub, whose rules decide what it means. On the hub's Remotes page the node is a remote, and
-each button is a key, found by pressing it. A click goes out as the button comes up, and a press that follows within
+each button is a key, found by pressing it: *Key 0* to *Key 7*, and the button's page on the node says which. A click goes out as the button comes up, and a press that follows within
 0.3 s makes a double, as on a hub's own buttons. A key with double-press rules waits those 0.3 s before it acts on a
 click, and one without acts at once and takes two quick taps as two presses.
 
@@ -119,7 +121,7 @@ A button can name one of the node's lights to toggle when the hub cannot be reac
 page on the node. While the hub is out, the first press takes a few seconds (6.4 s measured) because the node
 is still trying to reach it, and later presses are immediate (about 30 ms). When the hub comes back, the first
 press still toggles at the node, which is how the node learns the hub is back, and later presses are the hub's
-again. Only short presses and switch flips work this way. A hold does nothing while the hub is out.
+again. Pressed again before the first press has given up, the light toggles once, for the last press. Only short presses and switch flips work this way. A hold does nothing while the hub is out.
 
 ## Updating it
 
@@ -139,6 +141,10 @@ From a node on a test board, under a hub on the same desk:
 - Choosing a parent: after a restart a node asks for a strong one and steps down about every 6 dB, which takes about
   2.7 s a step. It chose the hub at -39 dBm over the plug at -47 dBm on all of 9 boots, joining 5.6-10.7 s after each;
   without this it landed on either. A first join has no such demand. `zigbee.parent` in `/api/status` shows the result.
+- Losing the router it hangs on: the node notices after 8 minutes without an answer, then looks for its network every
+  30 s and joins again through whoever answers. With the hub off and the limit at 2 minutes for the test, it was back
+  through the plug 36 s after noticing, and the hub reached it there once it was on again. With nobody answering it
+  stays as it is, and a hub that comes back finds it at once.
 - A quick double press on real switches: the hub heard the second press 117 and 207 ms after the first click.
 
 Open:
@@ -164,7 +170,4 @@ Open:
   same moment, which fits a neighbour scan listing the node, but that was not confirmed. `node_wifi` said `hotspot`
   throughout, so read that rather than `online`.
 - **Current draw** has not been measured.
-- **A plain restart can lose a brightness.** A light set to start off saves no level, as on a hub, so a restart that is
-  not a change of mode, such as storing a Wi-Fi network, takes it back to the last one saved. The hub reads what it finds
-  when the node comes back.
 - The overheat sensor cannot be set on the node's page yet. A board that was a hub keeps its setting.

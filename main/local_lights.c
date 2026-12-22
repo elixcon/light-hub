@@ -9,6 +9,7 @@
 #include "driver/ledc.h"
 #include "driver/mcpwm_prelude.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_rom_gpio.h"
 #include "esp_timer.h"
 #include "hal/ledc_periph.h"
@@ -721,6 +722,13 @@ static void ramp_settle(ramp_t *r, int64_t v)
 {
     *r = (ramp_t){ .from = v, .to = v, .t0 = 0, .t1 = 0, .shape = RAMP_LINEAR };
 }
+
+/* A linear ramp's two ends brought into a range, without stopping it. */
+static void ramp_clamp(ramp_t *r, int64_t lo, int64_t hi)
+{
+    r->from = r->from < lo ? lo : r->from > hi ? hi : r->from;
+    r->to   = r->to < lo ? lo : r->to > hi ? hi : r->to;
+}
 /* >>> end host-test region: ramp <<< */
 
 /* ------------------------------------------------------------ LED strips
@@ -1114,7 +1122,14 @@ static void strip_fx_setup(strip_fx_t *fx, const strip_model_t *m, int effect, u
  * slider moves nothing but the speed. */
 static uint32_t strip_fx_retime(const strip_fx_t *was, const strip_fx_t *now, uint32_t t_ms)
 {
-    return was->period_ms ? (uint32_t)((uint64_t)t_ms * now->period_ms / was->period_ms) : t_ms;
+    if (!was->period_ms || !now->period_ms) {
+        return t_ms;
+    }
+    /* A slower effect takes longer for as many cycles, and after a day at full speed
+     * that no longer fits. Whole cycles are dropped then, which moves nothing. */
+    const uint32_t cycles = (t_ms / was->period_ms) % (UINT32_MAX / now->period_ms);
+    const uint64_t part   = (uint64_t)(t_ms % was->period_ms) * now->period_ms / was->period_ms;
+    return (uint32_t)(cycles * (uint64_t)now->period_ms + part);
 }
 
 /* A well-mixed 32 bits of two numbers. */
@@ -1292,6 +1307,7 @@ static void strip_bytes_blend(const uint8_t *a, uint8_t *b, size_t len, uint32_t
 
 /* How often a lit strip is sent the frame it already shows - see led_strip_out.h. */
 #define STRIP_REFRESH_US  1000000LL
+#define STRIP_DARK_REPEATS 3
 /* A comparison for calibration (local_light_compare) ends on its own after this. */
 #define STRIP_COMPARE_US  (5 * 60 * 1000000LL)
 /* An effect comes in, goes, or gives way to another over this. */
@@ -1326,6 +1342,7 @@ typedef struct {
     bool             animating;       /* an effect runs lit, or blends: a frame every FX_FRAME_US */
     bool             sent_lit;        /* the last frame lit anything: sent again every second */
     bool             sent_blend;      /* the last frame was blended: one more once the blend is over */
+    uint8_t          dark_left;       /* how often the dark frame is still sent again */
     uint32_t         sent_duty, sent_mix;
     int64_t          sent_us;
     int64_t          save_due;        /* 0: the colour and the effect are as stored */
@@ -1384,7 +1401,14 @@ static uint16_t          s_timer_hz[ZBC_PWM_TIMERS];
 /* Pins configured here, so one that stops being used is handed back rather than
  * left driven. Separate from buttons.c's table: the HTTP layer refuses a pin
  * either kind already holds, so the two never claim the same one. */
-static bool              s_owned[SOC_GPIO_PIN_COUNT];
+/* The pins the lights have, and which level leaves each one's light dark. */
+enum { PIN_FREE, PIN_DARK_LOW, PIN_DARK_HIGH };
+static uint8_t           s_owned[SOC_GPIO_PIN_COUNT];
+
+static void own_pin(int gpio, bool active_low)
+{
+    s_owned[gpio] = active_low ? PIN_DARK_HIGH : PIN_DARK_LOW;
+}
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t      s_task;
 static local_lights_fade_stats_t s_fade_stats;   /* fade_task's, under s_lock */
@@ -1710,6 +1734,9 @@ static void apply_strip_locked(live_light_t *l, int64_t now)
         mix = STRIP_MIX_ONE;
     }
     const bool comparing = s->compare_until != 0;
+    if (!comparing && !l->on) {
+        ramp_settle(&s->fx_blend, STRIP_MIX_ONE);   /* off is dark now, not blended into */
+    }
     const bool effect    = !comparing && s->fx.effect != ZBC_EFFECT_NONE;
     const bool blending  = !comparing && ramp_active(&s->fx_blend, now);
     const bool lit       = comparing || duty > 0;
@@ -1717,7 +1744,10 @@ static void apply_strip_locked(live_light_t *l, int64_t now)
     const bool changed = s->stale || (s->sent_blend && !blending) ||
                          (!comparing && (duty != s->sent_duty || mix != s->sent_mix ||
                                          (s->animating && now - s->sent_us >= FX_FRAME_US)));
-    const bool refresh = lit && now - s->sent_us >= STRIP_REFRESH_US;
+    /* A frame cut short by a late interrupt leaves the pixels behind the cut as they
+     * were, and nobody looks again at a strip that is off: the dark frame is repeated a
+     * few times too. */
+    const bool refresh = (lit || s->dark_left) && now - s->sent_us >= STRIP_REFRESH_US;
     if (!changed && !refresh) {
         return;
     }
@@ -1740,6 +1770,7 @@ static void apply_strip_locked(live_light_t *l, int64_t now)
         s->stale = true;
         return;
     }
+    s->dark_left  = lit ? 0 : s->sent_lit ? STRIP_DARK_REPEATS : s->dark_left ? s->dark_left - 1 : 0;
     s->stale      = false;
     s->sent_lit   = lit;
     s->sent_blend = blending;
@@ -1810,7 +1841,7 @@ static void fade_task(void *arg)
                 strip_t *s = l->strip;
                 if (s->stale || s->animating) {
                     active = true;      /* a frame was still going out, or an effect runs: again next tick */
-                } else if (s->sent_lit) {
+                } else if (s->sent_lit || s->dark_left) {
                     const int64_t due = s->sent_us + STRIP_REFRESH_US;
                     if (!next_due || due < next_due) {
                         next_due = due;
@@ -1906,8 +1937,11 @@ static void boot_state(const zbc_light_t *c, live_light_t *l, int64_t now)
     /* Too hot: off whatever the power-on setting says. */
     l->on         = !s_held && zbc_light_boot_on(s_resume_once ? ZBC_LIGHT_BOOT_LAST : c->boot,
                                                  stored ? st.on : -1);
-    l->remembered = stored && st.level ? st.level : 254;
-    const uint32_t m = stored && st.mireds >= l->cold_m && st.mireds <= l->warm_m
+    /* A light that starts off stores nothing (mark_dirty), so what there is was left by
+     * another setting or an earlier restart, however long ago. */
+    const bool recent = stored && (s_resume_once || c->boot != ZBC_LIGHT_BOOT_OFF);
+    l->remembered = recent && st.level ? st.level : 254;
+    const uint32_t m = recent && st.mireds >= l->cold_m && st.mireds <= l->warm_m
                            ? st.mireds : (l->cold_m + l->warm_m) / 2;
     ramp_settle(&l->level, (int64_t)l->remembered * 1000);
     ramp_settle(&l->mireds, m);
@@ -2173,11 +2207,35 @@ static void stop_channel_locked(const live_light_t *l, int k)
     }
 }
 
-void local_lights_reload(void)
+static void save_waiting(void);
+
+/* The last frame of a strip that is let go. Its LEDs hold their colour for as long as
+ * they have power, so whatever the lights after it do not draw over goes dark first. */
+static void strip_let_go_locked(const live_light_t *l, const live_light_t *next, size_t n)
+{
+    strip_t *s       = l->strip;
+    bool     covered = false;
+    for (size_t i = 0; i < n && !covered; i++) {
+        const strip_t *t = next[i].used ? next[i].strip : NULL;
+        covered = t && next[i].gpio == l->gpio && next[i].active_low == l->active_low &&
+                  t->model.rgbw == s->model.rgbw && t->len >= s->len;
+    }
+    if (s->out && !covered) {
+        led_strip_out_wait(s->out);
+        memset(s->buf, 0, s->len);
+        led_strip_out_send(s->out, s->buf, s->len);
+    }
+    led_strip_out_del(s->out);          /* once that frame is out */
+    free(s);
+}
+
+esp_err_t local_lights_reload(void)
 {
     if (!s_lock) {
-        return;
+        return ESP_OK;
     }
+    /* A light that is rewired starts from what is stored. */
+    save_waiting();
     /* The table and the lights built from it are ~3.3 KB at eight lights, so they
      * are on the heap for the reload's length, not on the caller's stack: a
      * light's PATCH runs this on httpd's 6 KB, and as locals they made a 3.5 KB
@@ -2189,7 +2247,7 @@ void local_lights_reload(void)
     } *buf = malloc(sizeof(*buf));
     if (!buf) {
         ESP_LOGW(TAG, "no memory to apply the wired lights' table");
-        return;
+        return ESP_ERR_NO_MEM;
     }
     zbc_light_t  *cfg  = buf->cfg;
     live_light_t *next = buf->next;
@@ -2283,9 +2341,12 @@ void local_lights_reload(void)
             l->mireds      = old->mireds;
             l->dirty_since = old->dirty_since;
             if (pwm || strip) {
-                /* The two colour temperatures may have moved. */
-                const int64_t m = ramp_now(&l->mireds, now);
-                ramp_settle(&l->mireds, m < l->cold_m ? l->cold_m : (m > l->warm_m ? l->warm_m : m));
+                /* The two colour temperatures may have moved. A colour on its way goes
+                 * on: this runs for every light when any one of them is saved. */
+                ramp_clamp(&l->mireds, l->cold_m, l->warm_m);
+            }
+            if (old->boot != l->boot) {
+                mark_dirty(l, now);     /* from now on its state is stored: this one first */
             }
         } else {
             boot_state(c, l, now);
@@ -2315,6 +2376,7 @@ void local_lights_reload(void)
                 s->len     = len;
                 s->snap    = s->buf + len;
                 s->geom    = (strip_geom_t){ .pixels = c->strip_pixels, .flags = c->strip_flags };
+                s->dark_left = STRIP_DARK_REPEATS;   /* the LEDs may have kept a colour over a restart */
                 ramp_settle(&s->mix, STRIP_MIX_ONE);
                 ramp_settle(&s->fx_blend, STRIP_MIX_ONE);
                 if (was) {
@@ -2376,15 +2438,17 @@ void local_lights_reload(void)
             kept = next[i].used && next[i].strip == o;
         }
         if (o && !kept) {
-            led_strip_out_del(o->out);
-            free(o);
+            strip_let_go_locked(&s_live[j], next, n);
             s_live[j].strip = NULL;
         }
     }
     for (int pin = 0; pin < SOC_GPIO_PIN_COUNT; pin++) {
         if (s_owned[pin] && !wanted[pin]) {
+            /* That leaves it pulled up, which switches on whatever an active-high pin
+             * drives through no more than a weak pull-down of its own. */
             gpio_reset_pin(pin);
-            s_owned[pin] = false;
+            gpio_set_pull_mode(pin, s_owned[pin] == PIN_DARK_HIGH ? GPIO_PULLUP_ONLY : GPIO_PULLDOWN_ONLY);
+            s_owned[pin] = PIN_FREE;
         }
     }
 
@@ -2462,7 +2526,7 @@ void local_lights_reload(void)
              * responds without needing a power cycle. */
             gpio_hold_dis((gpio_num_t)l->gpio);
             drive(l->gpio, l->on, l->active_low);
-            s_owned[l->gpio] = true;
+            own_pin(l->gpio, l->active_low);
             if (l->boot == ZBC_LIGHT_BOOT_LAST) {
                 light_db_save_state(l->id, &(zbc_light_state_t){ .on = l->on });
             }
@@ -2473,7 +2537,8 @@ void local_lights_reload(void)
             if (!s->out && led_strip_out_new(l->gpio, l->active_low, s->symbols * 48, &s->out) != ESP_OK) {
                 continue;               /* no channel: dark, and commands answer "not wired up" */
             }
-            s_owned[l->gpio] = true;
+            gpio_hold_dis((gpio_num_t)l->gpio);   /* as for a relay above */
+            own_pin(l->gpio, l->active_low);
             l->configured    = true;
             apply_strip_locked(l, now);
             continue;
@@ -2500,14 +2565,14 @@ void local_lights_reload(void)
             for (int k = 0; k < bound; k++) {
                 if (is_mc_channel(l->ch[k])) {
                     mc_unbind_locked(l->pin[k], l->ch[k], l->active_low);
-                    s_owned[l->pin[k]] = true;
+                    own_pin(l->pin[k], l->active_low);
                 }
             }
             continue;
         }
         for (int k = 0; k < l->nch; k++) {
             gpio_hold_dis((gpio_num_t)l->pin[k]);
-            s_owned[l->pin[k]] = true;
+            own_pin(l->pin[k], l->active_low);
         }
         l->configured = true;
         l->sent_valid = false;
@@ -2519,6 +2584,7 @@ void local_lights_reload(void)
     xSemaphoreGive(s_lock);
     free(buf);
     wake();
+    return ESP_OK;
 }
 
 void local_lights_resume_once(void)
@@ -2526,9 +2592,12 @@ void local_lights_resume_once(void)
     s_resume_once = true;
 }
 
-void local_lights_save_all(void)
+/* Stores where every light is, or only what the fade task has yet to (`waiting`): it
+ * leaves a light ten quiet seconds first. */
+static void save_states(bool waiting)
 {
-    if (!s_lock) {
+    /* Bounded: this is on the way into a restart, which must not hang on a light. */
+    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
         return;
     }
     uint16_t          ids[CONFIG_ZBC_MAX_LIGHTS];
@@ -2537,10 +2606,9 @@ void local_lights_save_all(void)
     zbc_gradient_t    grads[LED_STRIP_OUT_MAX];
     uint8_t           gfx[LED_STRIP_OUT_MAX][2];
     int               n = 0, gn = 0;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < CONFIG_ZBC_MAX_LIGHTS; i++) {
         live_light_t *l = &s_live[i];
-        if (l->used && l->strip && gn < LED_STRIP_OUT_MAX) {
+        if (l->used && l->strip && gn < LED_STRIP_OUT_MAX && (!waiting || l->strip->save_due)) {
             gids[gn]   = l->id;
             grads[gn]  = l->strip->ct ? (zbc_gradient_t){ 0 } : l->strip->shown;
             gfx[gn][0] = l->strip->fx.effect;
@@ -2548,12 +2616,13 @@ void local_lights_save_all(void)
             gn++;
             l->strip->save_due = 0;
         }
-        if (l->used) {
+        if (l->used && (!waiting || l->dirty_since)) {
             ids[n]    = l->id;
             states[n] = (zbc_light_state_t){
                 .on = l->on && !l->off_at_end, .level = l->remembered, .mireds = (uint16_t)l->mireds.to,
             };
             n++;
+            l->dirty_since = 0;
         }
     }
     xSemaphoreGive(s_lock);
@@ -2564,6 +2633,21 @@ void local_lights_save_all(void)
         light_db_save_gradient(gids[i], &grads[i]);
         light_db_save_effect(gids[i], gfx[i][0], gfx[i][1]);
     }
+}
+
+static void save_waiting(void)
+{
+    save_states(true);
+}
+
+void local_lights_save_all(void)
+{
+    save_states(false);
+}
+
+__attribute__((weak)) void local_lights_before_restart(void)
+{
+    save_waiting();
 }
 
 esp_err_t local_lights_start(void)
@@ -2587,6 +2671,9 @@ esp_err_t local_lights_start(void)
     if (xTaskCreate(fade_task, "lights", 2560, NULL, 6, &s_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
+    if (esp_register_shutdown_handler(local_lights_before_restart) != ESP_OK) {
+        ESP_LOGW(TAG, "No restart hook: a light changed just before a restart comes back as it was before");
+    }
     local_lights_reload();
     s_resume_once = false;
     return ESP_OK;
@@ -2609,6 +2696,14 @@ void local_lights_hold(bool held)
         const int64_t now = esp_timer_get_time();
         for (size_t i = 0; i < CONFIG_ZBC_MAX_LIGHTS; i++) {
             live_light_t *l = &s_live[i];
+            if (l->used && l->strip && l->strip->compare_until) {
+                /* Being calibrated, it is lit whatever its state says. */
+                l->strip->compare_until = 0;
+                l->strip->stale         = true;
+                if (!l->on) {
+                    apply_locked(l, now);
+                }
+            }
             if (!l->used || (!l->on && !l->off_at_end)) {
                 continue;
             }
@@ -3063,9 +3158,10 @@ esp_err_t local_light_compare(uint16_t id, const uint8_t gain_pct[3], bool on)
         return err;
     }
     strip_t *s = l->strip;
-    if (!s->model.rgbw) {
+    if (!s->model.rgbw || (on && s_held)) {
+        const bool rgbw = s->model.rgbw;
         xSemaphoreGive(s_lock);
-        return ESP_ERR_NOT_SUPPORTED;
+        return rgbw ? ESP_ERR_NOT_ALLOWED : ESP_ERR_NOT_SUPPORTED;
     }
     if (on) {
         zbc_led_model_t m;

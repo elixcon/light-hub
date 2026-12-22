@@ -53,6 +53,7 @@
 #include <esp_matter.h>
 
 #include "device_db.h"
+#include "name_copy.h"
 #include "heap_watch.h"
 #include "matter_ble.h"
 #include "matter_priv.h"
@@ -195,20 +196,6 @@ static uint16_t mctl_disc_features(const mctl_disc_ep_t *e)
     return f;
 }
 
-/* Copies a name without splitting a UTF-8 character at the cut. */
-static void mctl_disc_copy(char *out, size_t cap, const char *in)
-{
-    size_t n = strlen(in);
-    if (n >= cap) {
-        n = cap - 1;
-        while (n > 0 && ((unsigned char)in[n] & 0xC0) == 0x80) {
-            n--;              /* back off to the start of the cut character */
-        }
-    }
-    memcpy(out, in, n);
-    out[n] = '\0';
-}
-
 /* What the lamp is called here to begin with. Behind a hub, what the hub calls it
  * - "Kitchen ceiling", which somebody typed into the hub's app - and failing that
  * its product. On a device of its own, the name the device carries, or its
@@ -227,16 +214,16 @@ static void mctl_disc_name(const mctl_disc_ep_t *e, const mctl_disc_node_t *n, i
     }
     /* A name a person gave the lamp in the hub's app is used as it is. */
     if (base == e->label) {
-        mctl_disc_copy(out, cap, base);
+        zbc_name_copy(out, base, cap);
         return;
     }
     if (lamps_on_node > 1) {
         char tmp[MCTL_DISC_STR + 8];
         snprintf(tmp, sizeof(tmp), "%s %u", base, (unsigned)e->ep);
-        mctl_disc_copy(out, cap, tmp);
+        zbc_name_copy(out, tmp, cap);
         return;
     }
-    mctl_disc_copy(out, cap, base);
+    zbc_name_copy(out, base, cap);
 }
 
 /* Maker and model: the lamp's own behind a hub, where the hub says them, and the
@@ -256,7 +243,7 @@ static void mctl_disc_remote_name(const mctl_disc_node_t *n, char *out, size_t c
     if (!base[0]) {
         base = "Matter remote";
     }
-    mctl_disc_copy(out, cap, base);
+    zbc_name_copy(out, base, cap);
 }
 /* >>> end host-test region: mctl-disc <<< */
 
@@ -412,6 +399,10 @@ int64_t       s_srp_deadline_us;
  * build does not otherwise pull in). */
 uint8_t       s_nonce[32];
 uint8_t       s_lamp_fabric;
+/* The device that has our fabric now, until the pairing has ended well: one that
+ * fails from there on leaves a device that belongs to a box not listing it, and
+ * that only a factory reset frees. See release_unlisted. */
+NodeId        s_bound_node = kUndefinedNodeId;
 /* The lamp's certificate, between the CSR step that makes it and the AddNOC that
  * sends it. Static rather than on the heap: one pairing at a time, 400 bytes. */
 uint8_t       s_noc[Credentials::kMaxCHIPCertLength];
@@ -461,6 +452,7 @@ uint32_t current_gen()
 
 void timeout_cb(System::Layer *, void *);
 void srp_poll_cb(System::Layer *, void *);
+void release_unlisted();
 
 /* Releases everything the pairing holds. Deferred to its own event, never run
  * inside a PASE or invoke callback: the object calling us is still on the stack. */
@@ -482,6 +474,7 @@ void cleanup_work(intptr_t)
     s_on_case_fail.Cancel();
     DeviceLayer::SystemLayer().CancelTimer(timeout_cb, nullptr);
     DeviceLayer::SystemLayer().CancelTimer(srp_poll_cb, nullptr);
+    release_unlisted();
     if (matter_ble_is_active()) {
         matter_ble_stop_async(nullptr, 0);
     }
@@ -587,6 +580,12 @@ void case_connected(void *, Messaging::ExchangeManager &, const SessionHandle & 
     }
     s_case_session.Grab(session);
     set_step(ST_COMPLETE);
+    /* From here, not from the answer: that can be lost, and the device keeps our
+     * fabric all the same. One that never got the command drops the fabric by
+     * itself when its fail-safe runs out; being told to does it no harm. */
+    portENTER_CRITICAL(&s_mux);
+    s_bound_node = s_p.node;
+    portEXIT_CRITICAL(&s_mux);
     invoke(session, GeneralCommissioning::Commands::CommissioningComplete::Type(), "CommissioningComplete failed",
            on_complete);
 }
@@ -1881,18 +1880,46 @@ void drop_discoverer_soon()
     (void)DeviceLayer::PlatformMgr().ScheduleWork(drop_discoverer, 0);
 }
 
-void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
+/* Tells a device whose pairing failed after it took our fabric to forget us
+ * again. Not while its endpoints are still being read, which a pairing that timed
+ * out does not stop: on_discovered decides then, since they may yet be stored. */
+void release_unlisted()
 {
-    if (err != CHIP_NO_ERROR) {
-        fail("could not read the device's endpoints", err);
+    if (s_bound_node == kUndefinedNodeId || (s_disc && s_disc->busy && s_disc->node == s_bound_node)) {
         return;
     }
-    if (lamps == 0 && remotes == 0) {
-        /* Paired, and of no use here: tell it to forget us again rather than
-         * leave a fabric behind in its table. */
-        mctl_remove_node(node, s_lamp_fabric);
-        finish(MCTL_PAIR_FAILED, s_disc && s_disc->full ? "this box has no room for another Matter device"
-                                                        : "that device has no light or switch on it");
+    ESP_LOGW(TAG, "Telling node 0x%016" PRIx64 " to forget us: its pairing did not finish", s_bound_node);
+    mctl_release_node(s_bound_node, s_lamp_fabric);
+    s_bound_node = kUndefinedNodeId;
+}
+
+/* From s_disc, which is there until its own event drops it. */
+void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
+{
+    /* The pairing may have timed out during the read, and another begun: that one
+     * is not this answer's to end. */
+    portENTER_CRITICAL(&s_mux);
+    const bool current = s_p.state == MCTL_PAIR_RUNNING && s_p.node == node;
+    portEXIT_CRITICAL(&s_mux);
+    if (node == s_bound_node) {
+        s_bound_node = kUndefinedNodeId;
+    }
+    if (err != CHIP_NO_ERROR || (lamps == 0 && remotes == 0)) {
+        if (current) {
+            if (err != CHIP_NO_ERROR) {
+                fail("could not read the device's endpoints", err);
+            } else {
+                finish(MCTL_PAIR_FAILED, s_disc->full ? "this box has no room for another Matter device"
+                                                      : "that device has no light or switch on it");
+            }
+        }
+        /* Paired, and not listed here: it is told to forget us again rather than
+         * left with a fabric in its table that nobody uses. */
+        mctl_release_node(node, s_disc->lamp_fabric);
+        return;
+    }
+    if (!current) {
+        mctl::ctl_reload_now();
         return;
     }
     bool was_ble = false;
@@ -1916,7 +1943,7 @@ void copy_span(char *out, size_t cap, const CharSpan & in)
 {
     size_t n = in.size() < cap - 1 ? in.size() : cap - 1;
     /* A cut inside a UTF-8 character would leave half of it behind, so a cut
-     * backs off to the start of the character it falls in - as mctl_disc_copy
+     * backs off to the start of the character it falls in - as zbc_name_copy
      * does. A name that fits is copied whole: "Café" keeps its é. */
     if (n < in.size()) {
         while (n > 0 && ((unsigned char)in.data()[n] & 0xC0) == 0x80) {

@@ -133,7 +133,7 @@
 <ViewHeader title={live ? live.name : "Button"} back={home} />
 
 {#if !live}
-	<p class="text-muted-foreground mt-6 text-sm">This button is gone.</p>
+	<p class="text-muted-foreground mt-6 text-sm">{app.firstLoad ? "Loading…" : "This button is gone."}</p>
 {:else}
 	<Card.Root class="mt-4">
 		<Card.Content class="flex flex-col gap-5">

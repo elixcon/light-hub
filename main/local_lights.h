@@ -46,11 +46,16 @@ esp_err_t local_lights_start(void);
  * otherwise, and which that setting ignores at any other boot. */
 void      local_lights_save_all(void);
 void      local_lights_resume_once(void);
+/* Runs on the way into every planned restart. As it is, it stores what the lights that
+ * come back as they were have not stored yet; the node has its own. */
+void      local_lights_before_restart(void);
 
 /* Re-reads light_db, re-plans the PWM timers and channels, and reconfigures what
  * changed, handing back any pin no longer used. A light whose wiring did not
  * change keeps its state, so saving the editor does not flash it. */
-void      local_lights_reload(void);
+/* ESP_ERR_NO_MEM when it could not be done: nothing changed then, and what is in the
+ * table takes effect at the next reload or restart. */
+esp_err_t local_lights_reload(void);
 
 /* Every call answers ESP_ERR_NOT_FOUND for an unknown light and
  * ESP_ERR_INVALID_STATE for one that is not wired up yet. The level calls answer
@@ -110,7 +115,8 @@ bool      local_light_effect(uint16_t id, uint8_t *effect, uint8_t *speed);
  * LED alone and the rest the same light from red, green and blue at
  * `gain_pct` (percent, 0 is 100), whatever it showed, until this is called
  * with `on` false, five minutes pass, the light is saved or any command
- * reaches it. ESP_ERR_NOT_SUPPORTED for a light that is not an RGBW strip. */
+ * reaches it. ESP_ERR_NOT_SUPPORTED for a light that is not an RGBW strip,
+ * ESP_ERR_NOT_ALLOWED while the lights are held off (local_lights_hold). */
 esp_err_t local_light_compare(uint16_t id, const uint8_t gain_pct[3], bool on);
 /* Ends a level ramp where it has got to. A fade out is left to finish. */
 esp_err_t local_light_stop(uint16_t id);

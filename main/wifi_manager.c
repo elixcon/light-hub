@@ -3,6 +3,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -40,8 +41,12 @@ static esp_netif_t      *s_netif_sta;
 static esp_netif_t      *s_netif_ap;
 static int               s_fail_count;
 static bool              s_ever_connected;
-static esp_timer_handle_t s_retry_timer;
-static esp_timer_handle_t s_dhcp_timer;
+/* The driver calls the timers lead to can wait for the Wi-Fi task, and every esp_timer
+ * callback shares its task with the 10 ms button sampler. So a timer only posts an
+ * event, and wifi_event_handler does the work on the event loop. */
+ESP_EVENT_DEFINE_BASE(ZBC_WIFI_TIMER);
+enum { TIMER_RETRY, TIMER_DHCP, TIMER_FALLBACK, TIMER_RETURN, TIMER_COUNT };
+static esp_timer_handle_t s_timer[TIMER_COUNT];
 static bool              s_mdns_started;
 static bool              s_wifi_started;
 /* -1 until the signal has been judged once, so a association that is weak from
@@ -50,7 +55,6 @@ static int               s_weak_logged = -1;
 /* A hotspot started by the button, while a network is stored, goes back to that
  * network by itself: at s_return_at_us, pushed back a minute at a time while a
  * device is still on it, but never past s_return_deadline_us. */
-static esp_timer_handle_t s_return_timer;
 static int64_t           s_return_at_us;
 static int64_t           s_return_deadline_us;
 
@@ -60,10 +64,14 @@ static int64_t           s_return_deadline_us;
  * network the moment a join succeeds, so a router that comes back slower than
  * the box after a power cut does not leave it stuck as a hotspot. */
 #define FALLBACK_RETRY_S 60
-static esp_timer_handle_t s_fallback_timer;
+/* A device on the hotspot holds those tries off, since somebody may be typing a
+ * password on it - but a phone that joins open networks by itself stays for good. */
+#define FALLBACK_HELD_MAX_S (15 * 60)
+static int64_t           s_fallback_held_us;   /* since when one has, 0 for not */
 static bool              s_fallback;
 
 static void start_ap_mode(bool fallback);
+static void join_failed(void);
 static bool load_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len);
 
 /* How every join is set up - the boot's, the fallback AP's retries and a check
@@ -99,7 +107,7 @@ static void sta_config(wifi_config_t *cfg, const char *ssid, const char *pass)
  * The verdicts are Espressif's: a failed 4-way handshake or authentication is a
  * wrong password, "no AP found" is a name that is not there (or not 2.4 GHz),
  * anything else is tried again up to WIFI_TEST_TRIES. Past the handshake the
- * password is right, and the rest is DHCP: s_dhcp_timer gives it the same 20 s
+ * password is right, and the rest is DHCP: s_timer[TIMER_DHCP] gives it the same 20 s
  * a boot does. Success stores the network and restarts onto it after
  * WIFI_TEST_RESTART_MS, which is what the page's poll has to read "joined".
  *
@@ -126,6 +134,11 @@ static wifi_test_state_t test_verdict(uint8_t reason)
         return WIFI_TEST_WRONG_PASSWORD;
     case WIFI_REASON_NO_AP_FOUND:
         return WIFI_TEST_NOT_FOUND;
+    /* There, but it wants a password and none was typed, or it is weaker than WPA2,
+     * which the driver refuses once there is one. */
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+        return WIFI_TEST_SECURITY;
     default:
         return WIFI_TEST_RUNNING;    /* no verdict: try again */
     }
@@ -144,16 +157,28 @@ static void test_finished(void)
         sta_config(&cfg, ssid, pass);
         esp_wifi_set_config(WIFI_IF_STA, &cfg);
     }
-    esp_timer_start_once(s_fallback_timer, (uint64_t)FALLBACK_RETRY_S * 1000000ULL);
+    esp_timer_start_once(s_timer[TIMER_FALLBACK], (uint64_t)FALLBACK_RETRY_S * 1000000ULL);
+}
+
+__attribute__((weak)) void wifi_manager_before_joining(void)
+{
 }
 
 /* 3072 bytes, not 2048: in the coordinator this restart is what confirms a
- * freshly flashed image (ota.c's confirm_on_restart runs on this stack). */
-static void test_restart_task(void *arg)
+ * freshly flashed image (ota.c's confirm_on_restart runs on this stack), and in the
+ * node it stores the lights. */
+static void restart_task(void *arg)
 {
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(WIFI_TEST_RESTART_MS));
+    vTaskDelay(pdMS_TO_TICKS((uint32_t)(uintptr_t)arg));
     esp_restart();
+}
+
+/* From the event loop, whose stack is not made for that. */
+static void restart_in(uint32_t ms)
+{
+    if (xTaskCreate(restart_task, "wifi_restart", 3072, (void *)(uintptr_t)ms, 5, NULL) != pdPASS) {
+        esp_restart();
+    }
 }
 
 /* Neither this nor test_note_joined() counts anything while the check is still
@@ -197,11 +222,22 @@ static bool test_note_disconnect(uint8_t reason)
 
     if (again) {
         ESP_LOGI(TAG, "Check of \"%s\": disconnected (reason %d), trying again", ssid, reason);
-        esp_wifi_connect();
+        const esp_err_t err = esp_wifi_connect();
+        if (err == ESP_OK) {
+            return true;
+        }
+        /* No event follows a try that never started, so the check would never end. */
+        ESP_LOGW(TAG, "Check of \"%s\" could not go on (%s)", ssid, esp_err_to_name(err));
+        portENTER_CRITICAL(&s_test_mux);
+        s_test.st.state = WIFI_TEST_FAILED;
+        memset(s_test.pass, 0, sizeof(s_test.pass));
+        portEXIT_CRITICAL(&s_test_mux);
+        test_finished();
     } else {
         ESP_LOGW(TAG, "Check of \"%s\" failed: %s (reason %d)", ssid,
                  now == WIFI_TEST_WRONG_PASSWORD ? "wrong password"
                  : now == WIFI_TEST_NOT_FOUND    ? "network not found"
+                 : now == WIFI_TEST_SECURITY     ? "its security does not fit"
                  : now == WIFI_TEST_NO_ADDRESS   ? "no address from DHCP"
                                                  : "could not join",
                  reason);
@@ -230,7 +266,7 @@ static bool test_note_joined(const esp_ip4_addr_t *ip)
     if (!running) {
         return false;
     }
-    esp_timer_stop(s_dhcp_timer);
+    esp_timer_stop(s_timer[TIMER_DHCP]);
     const esp_err_t err = wifi_manager_set_credentials(ssid, pass);
     memset(pass, 0, sizeof(pass));
     portENTER_CRITICAL(&s_test_mux);
@@ -245,14 +281,20 @@ static bool test_note_joined(const esp_ip4_addr_t *ip)
     }
     ESP_LOGW(TAG, "Check of \"%s\" joined (got " IPSTR "); stored, restarting onto it in %d s",
              ssid, IP2STR(ip), WIFI_TEST_RESTART_MS / 1000);
-    xTaskCreate(test_restart_task, "wifi_test_rst", 3072, NULL, 5, NULL);
+    wifi_manager_before_joining();
+    restart_in(WIFI_TEST_RESTART_MS);
     return true;
 }
 
-static void retry_connect_cb(void *arg)
+/* A try at the stored network. One the driver will not even start brings no event, so
+ * it counts as failed here; ignored, it would have been the last. */
+static void join(void)
 {
-    (void)arg;
-    esp_wifi_connect();
+    const esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not start joining (%s)", esp_err_to_name(err));
+        join_failed();
+    }
 }
 
 static void schedule_reconnect(void)
@@ -263,16 +305,15 @@ static void schedule_reconnect(void)
         delay_s = 30;
     }
     ESP_LOGI(TAG, "Reconnecting in %d s (attempt %d)", delay_s, s_fail_count + 1);
-    esp_timer_stop(s_retry_timer);
-    ESP_ERROR_CHECK(esp_timer_start_once(s_retry_timer, (uint64_t)delay_s * 1000000ULL));
+    esp_timer_stop(s_timer[TIMER_RETRY]);
+    ESP_ERROR_CHECK(esp_timer_start_once(s_timer[TIMER_RETRY], (uint64_t)delay_s * 1000000ULL));
 }
 
 /* An association that never turns into a lease leaves the coordinator on the
  * network but unreachable, and nothing in the Wi-Fi stack complains. Give DHCP
  * a deadline, say what state it is in, and start over on another BSSID. */
-static void dhcp_deadline_cb(void *arg)
+static void dhcp_deadline(void)
 {
-    (void)arg;
     if (s_status.connected) {
         return;
     }
@@ -326,43 +367,146 @@ static void log_visible_networks(void *arg)
     vTaskDelete(NULL);
 }
 
-/* esp_timer context: esp_wifi_connect() only posts to the Wi-Fi task, and the
- * driver call is the same one the return timer makes. */
-static void fallback_retry_cb(void *arg)
+/* >>> host-test region: held <<< */
+/* Whether a device on the hotspot (`busy`) still holds off the next try at the stored
+ * network. `*since` is when it began to, 0 while nobody does. Past the longest wait one
+ * try goes through and the wait starts again, so a phone that never leaves delays the
+ * way back and does not end it. */
+static bool fallback_held(bool busy, int64_t now, int64_t *since)
 {
-    (void)arg;
+    if (!busy) {
+        *since = 0;
+        return false;
+    }
+    if (*since == 0) {
+        *since = now;
+    }
+    if (now - *since < FALLBACK_HELD_MAX_S * 1000000LL) {
+        return true;
+    }
+    *since = now;
+    return false;
+}
+/* >>> end host-test region: held <<< */
+
+static void fallback_retry(void)
+{
+    portENTER_CRITICAL(&s_test_mux);
+    const bool checking = s_test.st.state == WIFI_TEST_RUNNING || s_test.st.state == WIFI_TEST_JOINED;
+    portEXIT_CRITICAL(&s_test_mux);
+    if (!s_fallback || checking) {
+        return;   /* test_finished() starts the tries again */
+    }
     wifi_sta_list_t sta;
     /* Somebody is on the hotspot, most likely typing a password; a scan now
      * would take the AP off its channel under them. Look again in a minute. */
-    if (esp_wifi_ap_get_sta_list(&sta) == ESP_OK && sta.num > 0) {
-        esp_timer_start_once(s_fallback_timer, (uint64_t)FALLBACK_RETRY_S * 1000000ULL);
+    const bool busy = esp_wifi_ap_get_sta_list(&sta) == ESP_OK && sta.num > 0;
+    if (!fallback_held(busy, esp_timer_get_time(), &s_fallback_held_us)) {
+        ESP_LOGI(TAG, "Trying the stored network \"%s\" again from the fallback AP", s_status.home_ssid);
+        const esp_err_t err = esp_wifi_connect();
+        if (err == ESP_OK) {
+            return;   /* the disconnect, or the address, says how it went */
+        }
+        ESP_LOGW(TAG, "Could not start joining (%s)", esp_err_to_name(err));
+    }
+    esp_timer_start_once(s_timer[TIMER_FALLBACK], (uint64_t)FALLBACK_RETRY_S * 1000000ULL);
+}
+
+static void hotspot_return(void)
+{
+    const int64_t   now = esp_timer_get_time();
+    wifi_sta_list_t sta;
+    /* Somebody is on it, most likely half way through typing a password. Wait a
+     * minute at a time - but not for ever: a phone that auto-joins an open network
+     * and stays would otherwise keep the box off its own network indefinitely. */
+    if (now + 60 * 1000000LL <= s_return_deadline_us && esp_wifi_ap_get_sta_list(&sta) == ESP_OK &&
+        sta.num > 0) {
+        s_return_at_us = now + 60 * 1000000LL;
+        esp_timer_start_once(s_timer[TIMER_RETURN], 60 * 1000000ULL);
+        ESP_LOGI(TAG, "%d device(s) still on the setup hotspot; going back in a minute", sta.num);
         return;
     }
-    ESP_LOGI(TAG, "Trying the stored network \"%s\" again from the fallback AP", s_status.home_ssid);
-    esp_wifi_connect();
+    ESP_LOGW(TAG, "No new network was saved; restarting onto \"%s\"", s_status.home_ssid);
+    restart_in(0);
+}
+
+static void timer_cb(void *arg)
+{
+    const int which = (int)(intptr_t)arg;
+    if (esp_event_post(ZBC_WIFI_TIMER, which, NULL, 0, 0) != ESP_OK) {
+        esp_timer_start_once(s_timer[which], 1000000);   /* the loop is full: in a second */
+    }
+}
+
+static void timer_due(int32_t which)
+{
+    switch (which) {
+    case TIMER_RETRY:
+        /* Not when the hotspot opened between the timer and here. */
+        if (s_status.mode == WIFI_MGR_MODE_STA) {
+            join();
+        }
+        break;
+    case TIMER_DHCP:
+        dhcp_deadline();
+        break;
+    case TIMER_FALLBACK:
+        fallback_retry();
+        break;
+    case TIMER_RETURN:
+        hotspot_return();
+        break;
+    default:
+        break;
+    }
+}
+
+static void join_failed(void)
+{
+    if (!s_ever_connected && s_fail_count == 2) {
+        xTaskCreate(log_visible_networks, "wifi_scan_log", 4096, NULL, 4, NULL);
+    }
+    /* Counted after a loss as well as before the first join, so reconnects
+     * back off too: each attempt scans all thirteen channels with Wi-Fi
+     * holding the shared antenna for most of a second, and a retry every
+     * second during a router outage starves the 802.15.4 radio, remotes
+     * and buttons with it. Only the AP fallback is reserved for a box that
+     * has never got on: a network that worked is coming back, and a
+     * hotspot would take Zigbee down. */
+    if (s_fail_count < STA_MAX_FAILS_BEFORE_AP) {
+        s_fail_count++;
+    }
+    if (!s_ever_connected && s_fail_count >= STA_MAX_FAILS_BEFORE_AP) {
+        ESP_LOGW(TAG, "Could not join stored network, opening provisioning AP");
+        start_ap_mode(true);
+        return;
+    }
+    schedule_reconnect();
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
-    if (base == WIFI_EVENT) {
+    if (base == ZBC_WIFI_TIMER) {
+        timer_due(id);
+    } else if (base == WIFI_EVENT) {
         switch (id) {
         case WIFI_EVENT_STA_START:
             /* Only in station mode. The interface also starts under the
              * provisioning AP (APSTA, so the setup page can scan), and a fallback
              * AP still carries the stored credentials; joining from under the AP
              * would fail and re-enter start_ap_mode. The fallback's own retries
-             * come from fallback_retry_cb. */
+             * come from fallback_retry. */
             if (s_status.mode == WIFI_MGR_MODE_STA) {
-                esp_wifi_connect();
+                join();
             }
             break;
         case WIFI_EVENT_STA_CONNECTED: {
             wifi_event_sta_connected_t *ev = data;
             ESP_LOGI(TAG, "Associated with \"%.*s\" on channel %d", ev->ssid_len,
                      (const char *)ev->ssid, ev->channel);
-            esp_timer_stop(s_dhcp_timer);
-            esp_timer_start_once(s_dhcp_timer, 20 * 1000000ULL);
+            esp_timer_stop(s_timer[TIMER_DHCP]);
+            esp_timer_start_once(s_timer[TIMER_DHCP], 20 * 1000000ULL);
             test_note_associated();
             break;
         }
@@ -370,7 +514,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             wifi_event_sta_disconnected_t *ev = data;
             /* The deadline was this association's; left running it would end
              * whichever attempt comes next. */
-            esp_timer_stop(s_dhcp_timer);
+            esp_timer_stop(s_timer[TIMER_DHCP]);
             s_status.connected = false;
             s_status.ip[0]     = '\0';
             s_weak_logged      = -1;
@@ -383,29 +527,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
                  * stays up; ask again in a minute. Any other AP has no network
                  * to try and nothing to do here. */
                 if (s_fallback) {
-                    esp_timer_start_once(s_fallback_timer, (uint64_t)FALLBACK_RETRY_S * 1000000ULL);
+                    esp_timer_start_once(s_timer[TIMER_FALLBACK], (uint64_t)FALLBACK_RETRY_S * 1000000ULL);
                 }
                 break;
             }
-            if (!s_ever_connected && s_fail_count == 2) {
-                xTaskCreate(log_visible_networks, "wifi_scan_log", 4096, NULL, 4, NULL);
-            }
-            /* Counted after a loss as well as before the first join, so reconnects
-             * back off too: each attempt scans all thirteen channels with Wi-Fi
-             * holding the shared antenna for most of a second, and a retry every
-             * second during a router outage starves the 802.15.4 radio, remotes
-             * and buttons with it. Only the AP fallback is reserved for a box that
-             * has never got on: a network that worked is coming back, and a
-             * hotspot would take Zigbee down. */
-            if (s_fail_count < STA_MAX_FAILS_BEFORE_AP) {
-                s_fail_count++;
-            }
-            if (!s_ever_connected && s_fail_count >= STA_MAX_FAILS_BEFORE_AP) {
-                ESP_LOGW(TAG, "Could not join stored network, opening provisioning AP");
-                start_ap_mode(true);
-                break;
-            }
-            schedule_reconnect();
+            join_failed();
             break;
         }
         case WIFI_EVENT_AP_STACONNECTED:
@@ -432,14 +558,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
              * lands on this network. */
             ESP_LOGW(TAG, "Stored network \"%s\" is reachable again (got " IPSTR "); restarting onto it",
                      s_status.home_ssid, IP2STR(&ev->ip_info.ip));
-            vTaskDelay(pdMS_TO_TICKS(200));
-            esp_restart();
+            wifi_manager_before_joining();
+            restart_in(200);
             return;
         }
         s_fail_count          = 0;
         s_status.connected    = true;
         snprintf(s_status.ip, sizeof(s_status.ip), IPSTR, IP2STR(&ev->ip_info.ip));
-        esp_timer_stop(s_dhcp_timer);
+        esp_timer_stop(s_timer[TIMER_DHCP]);
         ESP_LOGI(TAG, "Got IP %s", s_status.ip);
         start_mdns();
     }
@@ -471,8 +597,8 @@ static void start_ap_mode(bool fallback)
         cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
     }
 
-    esp_timer_stop(s_retry_timer);
-    esp_timer_stop(s_dhcp_timer);
+    esp_timer_stop(s_timer[TIMER_RETRY]);
+    esp_timer_stop(s_timer[TIMER_DHCP]);
     /* The 802.15.4 receiver never idles, and clients cannot associate with the
      * SoftAP while it holds the shared antenna. */
     zb_coordinator_stop();
@@ -512,14 +638,7 @@ static void start_ap_mode(bool fallback)
     captive_dns_start();
 
     if (fallback) {
-        if (!s_fallback_timer) {
-            const esp_timer_create_args_t args = {
-                .callback = fallback_retry_cb,
-                .name     = "wifi_fallback",
-            };
-            ESP_ERROR_CHECK(esp_timer_create(&args, &s_fallback_timer));
-        }
-        esp_timer_start_once(s_fallback_timer, (uint64_t)FALLBACK_RETRY_S * 1000000ULL);
+        esp_timer_start_once(s_timer[TIMER_FALLBACK], (uint64_t)FALLBACK_RETRY_S * 1000000ULL);
         ESP_LOGW(TAG, "Will keep trying \"%s\" every %d s and restart onto it when it answers",
                  s_status.home_ssid, FALLBACK_RETRY_S);
     }
@@ -562,15 +681,25 @@ esp_err_t wifi_manager_set_credentials(const char *ssid, const char *password)
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_str(nvs, WIFI_NVS_SSID, ssid);
-    if (err == ESP_OK) {
-        err = nvs_set_str(nvs, WIFI_NVS_PASS, password ? password : "");
+    char   old[65] = {0};
+    size_t len     = sizeof(old);
+    if (nvs_get_str(nvs, WIFI_NVS_PASS, old, &len) != ESP_OK) {
+        old[0] = '\0';
     }
+    /* The larger one first: with too little room it is the one that fails, and nothing
+     * has changed. A name that fails after it puts the password back, since one network's
+     * name with the other's password joins neither. */
+    err = nvs_set_str(nvs, WIFI_NVS_PASS, password ? password : "");
     if (err == ESP_OK) {
-        err = nvs_commit(nvs);
+        err = nvs_set_str(nvs, WIFI_NVS_SSID, ssid);
+        if (err != ESP_OK && nvs_set_str(nvs, WIFI_NVS_PASS, old) != ESP_OK) {
+            ESP_LOGE(TAG, "The stored network lost its password");
+        }
     }
+    memset(old, 0, sizeof(old));
+    const esp_err_t committed = nvs_commit(nvs);
     nvs_close(nvs);
-    return err;
+    return err == ESP_OK ? committed : err;
 }
 
 esp_err_t wifi_manager_erase_credentials(void)
@@ -634,27 +763,6 @@ static bool take_setup_flag(void)
     }
     nvs_close(nvs);
     return set;
-}
-
-/* esp_timer context. No lock is taken, so the rule about the button sampler does
- * not bite; a restart is the end of everything anyway. */
-static void hotspot_return_cb(void *arg)
-{
-    (void)arg;
-    const int64_t   now = esp_timer_get_time();
-    wifi_sta_list_t sta;
-    /* Somebody is on it, most likely half way through typing a password. Wait a
-     * minute at a time - but not for ever: a phone that auto-joins an open network
-     * and stays would otherwise keep the box off its own network indefinitely. */
-    if (now + 60 * 1000000LL <= s_return_deadline_us && esp_wifi_ap_get_sta_list(&sta) == ESP_OK &&
-        sta.num > 0) {
-        s_return_at_us = now + 60 * 1000000LL;
-        esp_timer_start_once(s_return_timer, 60 * 1000000ULL);
-        ESP_LOGI(TAG, "%d device(s) still on the setup hotspot; going back in a minute", sta.num);
-        return;
-    }
-    ESP_LOGW(TAG, "No new network was saved; restarting onto \"%s\"", s_status.home_ssid);
-    esp_restart();
 }
 
 esp_err_t wifi_manager_scan(wifi_ap_record_t **records, uint16_t *count)
@@ -729,7 +837,7 @@ esp_err_t wifi_manager_test(const char *ssid, const char *password)
 
     if (s_fallback) {
         /* Its retries stop for the check, and one in flight is ended. */
-        esp_timer_stop(s_fallback_timer);
+        esp_timer_stop(s_timer[TIMER_FALLBACK]);
         esp_wifi_disconnect();
     }
     wifi_config_t cfg;
@@ -813,6 +921,7 @@ esp_err_t wifi_manager_start(void)
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(ZBC_WIFI_TIMER, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     /* Scan the whole 2.4 GHz band the way a phone does. ESP-IDF's default world
      * safe mode covers only channels 1-11, so an access point on 12 or 13 does
@@ -827,17 +936,10 @@ esp_err_t wifi_manager_start(void)
     };
     ESP_ERROR_CHECK(esp_wifi_set_country(&country));
 
-    const esp_timer_create_args_t timer_args = {
-        .callback = retry_connect_cb,
-        .name     = "wifi_retry",
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_retry_timer));
-
-    const esp_timer_create_args_t dhcp_timer_args = {
-        .callback = dhcp_deadline_cb,
-        .name     = "wifi_dhcp",
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&dhcp_timer_args, &s_dhcp_timer));
+    for (int i = 0; i < TIMER_COUNT; i++) {
+        const esp_timer_create_args_t args = { .callback = timer_cb, .arg = (void *)(intptr_t)i, .name = "wifi" };
+        ESP_ERROR_CHECK(esp_timer_create(&args, &s_timer[i]));
+    }
 
     char ssid[33] = {0}, pass[65] = {0};
     bool have_creds = load_credentials(ssid, sizeof(ssid), pass, sizeof(pass));
@@ -859,18 +961,13 @@ esp_err_t wifi_manager_start(void)
         if (have_creds) {
             /* Asked for by ten button presses. Saving a network through the setup
              * page restarts onto that one; doing nothing restarts onto this one. */
-            const esp_timer_create_args_t return_args = {
-                .callback = hotspot_return_cb,
-                .name     = "wifi_return",
-            };
-            ESP_ERROR_CHECK(esp_timer_create(&return_args, &s_return_timer));
             const int64_t now    = esp_timer_get_time();
             const int64_t wait   = (int64_t)CONFIG_ZBC_SETUP_HOTSPOT_S * 1000000;
             s_return_at_us       = now + wait;
             s_return_deadline_us = now + wait * 3;
             s_status.temporary   = true;
             strlcpy(s_status.home_ssid, ssid, sizeof(s_status.home_ssid));
-            ESP_ERROR_CHECK(esp_timer_start_once(s_return_timer, (uint64_t)wait));
+            ESP_ERROR_CHECK(esp_timer_start_once(s_timer[TIMER_RETURN], (uint64_t)wait));
             ESP_LOGW(TAG, "Setup hotspot started by the button; back to \"%s\" in %d s unless a network is saved",
                      ssid, CONFIG_ZBC_SETUP_HOTSPOT_S);
         }

@@ -17,7 +17,7 @@
 	import MatterExposeRow from "$lib/components/MatterExposeRow.svelte";
 	import WheelChannelsRow from "$lib/components/WheelChannelsRow.svelte";
 	import { isNode } from "$lib/utils.ts";
-	import { data, refresh } from "$lib/state.svelte.ts";
+	import { app, data, refresh } from "$lib/state.svelte.ts";
 	import { navigate } from "$lib/router.svelte.ts";
 	import { post, patch, del } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
@@ -130,7 +130,7 @@
 <ViewHeader title={c ? remoteTitle(c) : "Remote"} back="/remotes" />
 
 {#if !c}
-	<p class="text-muted-foreground mt-6 text-sm">This remote is gone.</p>
+	<p class="text-muted-foreground mt-6 text-sm">{app.firstLoad ? "Loading…" : "This remote is gone."}</p>
 {:else}
 	{#if c.device}<NodeWifiCard device={c.device} />{/if}
 

@@ -27,11 +27,6 @@ static const char *TAG = "updater_http";
 extern const char page_start[] asm("_binary_page_html_gz_start");
 extern const char page_end[] asm("_binary_page_html_gz_end");
 
-static bool setup_or_open(void)
-{
-    return wifi_manager_mode() == WIFI_MGR_MODE_AP || auth_key_count() == 0;
-}
-
 /* Every caller changes something, so a page of another site is refused first:
  * with no key stored this would otherwise be open to a cross-site form
  * (http_same_origin) - one that starts a conversion rewrites the bootloader. */
@@ -45,7 +40,7 @@ static bool authorized(httpd_req_t *req)
         auth_touch(id);
         return true;
     }
-    return setup_or_open();
+    return wifi_manager_mode() == WIFI_MGR_MODE_AP || (auth_open() && http_host_is_local(req));
 }
 
 static esp_err_t send_json(httpd_req_t *req, const char *status, const char *body)

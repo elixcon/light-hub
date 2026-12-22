@@ -6,6 +6,7 @@
 	interface Chip { text: string; bad: boolean }
 	const chips = $derived.by((): Chip[] => {
 		const s = app.status;
+		if (app.refused) return [{ text: "Refused", bad: true }];
 		if (app.unreachable) return [{ text: "Coordinator unreachable", bad: true }];
 		if (app.busy) return [{ text: "Pairing a Matter device", bad: false }];
 		if (!s) return [{ text: "Connecting…", bad: false }];

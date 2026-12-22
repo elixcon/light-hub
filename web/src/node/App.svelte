@@ -5,6 +5,7 @@
 	import { onMount } from "svelte";
 	import Toast from "$lib/components/Toast.svelte";
 	import ConfirmDialog from "$lib/components/ConfirmDialog.svelte";
+	import KeyDialog from "$lib/components/KeyDialog.svelte";
 	import LockScreen from "$lib/components/LockScreen.svelte";
 	import PageHeader from "$lib/components/PageHeader.svelte";
 	import NavBar from "$lib/components/NavBar.svelte";
@@ -23,11 +24,13 @@
 	const minutes = $derived(node && node.window_left_s >= 0 ? Math.ceil(node.window_left_s / 60) : null);
 	const chips = $derived.by(() => {
 		const s = app.status;
+		if (app.refused) return [{ text: "Refused", bad: true }];
 		if (app.unreachable) return [{ text: "Node unreachable", bad: true }];
 		if (!s) return [{ text: "Connecting…", bad: false }];
 		const out = [];
 		out.push(s.zigbee.network_up
 			? { text: `On Zigbee, channel ${s.zigbee.channel}`, bad: false }
+			: node?.mode === "hotspot" ? { text: "Zigbee off until the hotspot closes", bad: false }
 			: { text: "Looking for a hub", bad: true });
 		if (s.wifi.mode === "ap") out.push({ text: "Setup hotspot", bad: false });
 		else if (s.wifi.connected) out.push({ text: `${s.wifi.ssid} · ${s.wifi.ip}`, bad: false });
@@ -46,7 +49,9 @@
 	<main class="mx-auto max-w-[640px] px-4 pb-28 pt-4 md:max-w-[900px] md:pb-16 md:pt-20">
 		<PageHeader {chips} />
 		{#if route.name === "light"}
-			<LightView ieee={route.params.ieee} ep={Number(route.params.ep)} node />
+			{#key `${route.params.ieee}/${route.params.ep}`}
+				<LightView ieee={route.params.ieee} ep={Number(route.params.ep)} node />
+			{/key}
 		{:else if route.name === "remote-button"}
 			<NodeButton id={Number(route.params.id)} />
 		{:else if route.name === "settings" || route.name === "wifi"}
@@ -58,3 +63,4 @@
 {/if}
 <Toast />
 <ConfirmDialog />
+<KeyDialog />

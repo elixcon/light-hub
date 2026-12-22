@@ -8,6 +8,7 @@
 #if CONFIG_ZBC_THREAD
 #include "esp_vfs_eventfd.h"
 #endif
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #include "al_db.h"
@@ -43,6 +44,26 @@ extern const uint8_t own_table_start[] asm("_binary_partition_table_full_bin_sta
 extern const uint8_t own_table_end[]   asm("_binary_partition_table_full_bin_end");
 
 static const char *TAG = "main";
+
+/* A board that was a Light Node before still carries what the node keeps (node_store.c):
+ * that the network in flash is its own, and that it is paired. A node installed on it
+ * again would believe both, and start as an end device on a coordinator's network. */
+static void forget_node_role(void)
+{
+    nvs_handle_t nvs;
+    uint8_t      role;
+    if (nvs_open("node", NVS_READONLY, &nvs) != ESP_OK) {
+        return;                    /* never was one: opened for writing, it would be made */
+    }
+    const bool was_node = nvs_get_u8(nvs, "role", &role) == ESP_OK;
+    nvs_close(nvs);
+    if (was_node && nvs_open("node", NVS_READWRITE, &nvs) == ESP_OK) {
+        ESP_LOGW(TAG, "This board was a Light Node; forgetting that");
+        nvs_erase_all(nvs);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+}
 
 void app_main(void)
 {
@@ -115,6 +136,10 @@ void app_main(void)
      * return below, so a trial image running the setup portal still confirms
      * on its uptime fallback rather than being rolled back. */
     ota_init();
+    /* Not while on trial: rolled back, the board is that node again. */
+    if (!ota_pending_verify()) {
+        forget_node_role();
+    }
 
     /* Before the wired lights are driven to their power-on state: a board that
      * starts too hot, or with a broken overheat sensor, never switches one on. */

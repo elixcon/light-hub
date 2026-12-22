@@ -62,6 +62,9 @@ const char *button_wiring_from_json(const cJSON *json, zbc_button_t *b);
 cJSON *thermal_json(void);
 cJSON *wired_json(void);
 
+/* The answer when local_lights_reload() had no memory to carry a change out. */
+extern const char LIGHTS_NOT_APPLIED[];
+
 /* POST /api/lights, PATCH /api/lights/{id}. */
 esp_err_t light_dispatch(httpd_req_t *req);
 

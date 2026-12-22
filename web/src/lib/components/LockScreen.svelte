@@ -1,24 +1,13 @@
 <script lang="ts">
 	/* A full page, not a dialog: there is nothing behind it to come back to. */
-	import { Button } from "$lib/components/ui/button";
-	import { Input } from "$lib/components/ui/input";
-	import { Label } from "$lib/components/ui/label";
-	import { auth, signInWithKey } from "$lib/auth.svelte.ts";
-	let key = $state("");
-	$effect(() => { if (!auth.locked) key = ""; });
+	import KeyForm from "./KeyForm.svelte";
+	import { app } from "$lib/state.svelte.ts";
 </script>
 
 <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
 	<div class="bg-card w-full max-w-sm rounded-xl p-6">
-		<h2 class="text-xl font-semibold tracking-tight">This coordinator is locked</h2>
-		<p class="text-muted-foreground mt-2 text-sm">Press one of its buttons <b>5 times, about once a second</b> — the BOOT button on the board, a wired switch or a paired remote. This page unlocks by itself.</p>
-		<Label for="lockKey" class="mt-5 mb-2 block">Or enter a key</Label>
-		<Input id="lockKey" bind:value={key} autocomplete="off" autocapitalize="characters" spellcheck={false}
-			placeholder="XXXXX-XXXXX-XXXXX-XXXXX" class="font-mono tracking-wider"
-			onkeydown={(e) => { if (e.key === "Enter") signInWithKey(key); }} />
-		{#if auth.message}<div class="text-destructive mt-2 text-sm">{auth.message}</div>{/if}
-		<div class="mt-4 flex justify-end">
-			<Button disabled={auth.signingIn} onclick={() => signInWithKey(key)}>Sign in</Button>
-		</div>
+		<h2 class="text-xl font-semibold tracking-tight">This {app.noun} is locked</h2>
+		<p class="text-muted-foreground mt-2 mb-5 text-sm">Press one of its buttons <b>5 times, about once a second</b> — the BOOT button on the board{app.noun === "node" ? " or a switch wired to it" : ", a wired switch or a paired remote"}. This page unlocks by itself.</p>
+		<KeyForm label="Or enter a key" />
 	</div>
 </div>

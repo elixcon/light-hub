@@ -8,8 +8,8 @@
 	import { onDestroy } from "svelte";
 	import * as Card from "$lib/components/ui/card";
 	import { Button } from "$lib/components/ui/button";
-	import { post, patch } from "$lib/api.ts";
-	import { sendThrottled, refresh } from "$lib/state.svelte.ts";
+	import { patch } from "$lib/api.ts";
+	import { sendCommand, sendThrottled, dropThrottled, refresh } from "$lib/state.svelte.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 
 	type Gains = { red: number; green: number; blue: number };
@@ -20,37 +20,43 @@
 	 * the stored ones before that, as each poll brings them. */
 	let edit = $state<Gains | null>(null);
 	let comparing = $state(false);
+	let saving = $state(false);
 	const shown = $derived<Gains>(edit ?? { red: cal?.red ?? 100, green: cal?.green ?? 100, blue: cal?.blue ?? 100 });
 	const path = $derived(`/api/lights/${id}/compare`);
 
+	/* Everything here goes through the page's one queue: a slider's value still
+	 * waiting would otherwise start the comparison again after it was ended. */
 	async function start() {
 		const g = { ...shown };
-		try { await post(path, g); edit = g; comparing = true; }
+		try { await sendCommand(path, g); edit = g; comparing = true; }
 		catch (err: any) { toast(err.message); }
 	}
 	function move(ch: keyof Gains, v: number) {
 		edit = { ...shown, [ch]: v };
-		if (comparing) sendThrottled(path, edit, 200);
+		if (comparing && !saving) sendThrottled(path, edit, 200);
 	}
 	function reset() {
 		edit = { red: 100, green: 100, blue: 100 };
-		if (comparing) sendThrottled(path, edit, 0);
+		if (comparing && !saving) sendThrottled(path, edit, 0);
 	}
 	/* Storing the calibration reloads the strip, which ends the comparison. */
 	async function save() {
+		saving = true;
+		dropThrottled(path);
 		try {
-			await patch(`/api/lights/${id}`, { calibration: shown });
+			await sendCommand(`/api/lights/${id}`, { calibration: shown }, patch);
 			comparing = false;
 			await refresh();
 			edit = null;
 		} catch (err: any) { toast(err.message); }
+		finally { saving = false; }
 	}
 	async function cancel() {
 		comparing = false;
 		edit = null;
-		try { await post(path, { off: true }); } catch (err: any) { toast(err.message); }
+		try { await sendCommand(path, { off: true }); } catch (err: any) { toast(err.message); }
 	}
-	onDestroy(() => { if (comparing) post(path, { off: true }).catch(() => {}); });
+	onDestroy(() => { if (comparing) sendCommand(path, { off: true }).catch(() => {}); });
 </script>
 
 <Card.Root class="mt-4">
@@ -68,12 +74,12 @@
 		{/each}
 		<div class="flex flex-wrap gap-2">
 			{#if comparing}
-				<Button size="sm" onclick={save}>Save</Button>
-				<Button variant="outline" size="sm" onclick={cancel}>Cancel</Button>
+				<Button size="sm" disabled={saving} onclick={save}>Save</Button>
+				<Button variant="outline" size="sm" disabled={saving} onclick={cancel}>Cancel</Button>
 			{:else}
 				<Button variant="secondary" size="sm" onclick={start}>Compare</Button>
 				{#if edit}
-					<Button variant="outline" size="sm" onclick={save}>Save</Button>
+					<Button variant="outline" size="sm" disabled={saving} onclick={save}>Save</Button>
 					<Button variant="ghost" size="sm" onclick={() => (edit = null)}>Undo</Button>
 				{/if}
 			{/if}

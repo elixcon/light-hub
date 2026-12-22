@@ -48,6 +48,8 @@ typedef struct led_strip_out led_strip_out_t;
 esp_err_t led_strip_out_new(int gpio, bool invert, int symbols, led_strip_out_t **out);
 /* Waits for a frame in flight, then lets the pin and the channel go. */
 void      led_strip_out_del(led_strip_out_t *s);
+/* Waits for a frame in flight. */
+void      led_strip_out_wait(led_strip_out_t *s);
 /* Whether a frame is still going out. */
 bool      led_strip_out_busy(led_strip_out_t *s);
 /* Sends `len` bytes, most significant bit first, and the pause that latches
@@ -63,6 +65,7 @@ static inline esp_err_t led_strip_out_new(int gpio, bool invert, int symbols, le
     return ESP_ERR_NOT_SUPPORTED;
 }
 static inline void      led_strip_out_del(led_strip_out_t *s) { (void)s; }
+static inline void      led_strip_out_wait(led_strip_out_t *s) { (void)s; }
 static inline bool      led_strip_out_busy(led_strip_out_t *s) { (void)s; return false; }
 static inline esp_err_t led_strip_out_send(led_strip_out_t *s, const uint8_t *data, size_t len)
 {

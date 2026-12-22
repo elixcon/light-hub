@@ -23,7 +23,12 @@
 	$effect(() => { if (!channels.includes(sel)) sel = channels[0]; });
 
 	const presets = $derived(presetsFor(three, coldK, neutralK, warmK));
-	const ensure = (): Point[] => (curves[sel] ??= structuredClone(presets["Constant total"][sel] ?? [[1, 0], [100, 0]]));
+	/* Read back after storing: what `??=` gives is the plain array, and points moved in
+	 * that are not drawn. */
+	const ensure = (): Point[] => {
+		curves[sel] ??= structuredClone(presets["Constant total"][sel] ?? [[1, 0], [100, 0]]);
+		return curves[sel]!;
+	};
 	const peers = $derived(channels.filter((ch) => ch !== sel)
 		.map((ch) => ({ name: CHANNEL_NAMES[ch], points: curves[ch] ?? [[1, 0], [100, 0]] })));
 	const cursor = $derived(kelvin ? mixPosition(kelvin, coldK, warmK) : null);

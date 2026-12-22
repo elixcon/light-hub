@@ -12,7 +12,7 @@
 	import GestureEditor from "$lib/components/GestureEditor.svelte";
 	import SensorState from "$lib/components/SensorState.svelte";
 	import MatterExposeRow from "$lib/components/MatterExposeRow.svelte";
-	import { data, refresh, schedule } from "$lib/state.svelte.ts";
+	import { app, data, refresh, schedule } from "$lib/state.svelte.ts";
 	import { navigate } from "$lib/router.svelte.ts";
 	import { api, post, patch, del } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
@@ -129,7 +129,7 @@
 <ViewHeader title={c?.device?.name ?? rec?.name ?? "Sensor"} back="/sensors" />
 
 {#if !c}
-	<p class="text-muted-foreground mt-6 text-sm">This sensor is gone.</p>
+	<p class="text-muted-foreground mt-6 text-sm">{app.firstLoad ? "Loading…" : "This sensor is gone."}</p>
 {:else}
 	<Card.Root class="mt-4">
 		<Card.Content class="flex flex-col gap-5">

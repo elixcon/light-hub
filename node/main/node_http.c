@@ -36,6 +36,8 @@
 
 static const char *TAG = "node_http";
 
+static const char NOT_SAVED[] = "removed, but that could not be stored: it is back after the next restart";
+
 static const char *const MODE_NAMES[]  = { "zigbee", "station", "hotspot", "unpaired" };
 
 /* ---------------------------------------------------------------- the status */
@@ -247,15 +249,17 @@ static esp_err_t device_dispatch(httpd_req_t *req)
     }
     if (!has_tail) {
         if (req->method == HTTP_DELETE) {
-            light_db_remove(id);
-            local_lights_reload();
+            const esp_err_t err     = light_db_remove(id);
+            const esp_err_t applied = local_lights_reload();
             /* A button that toggles it when the hub is out names it by its address,
              * which a light made later may be given again. */
             uint8_t ieee[ZBC_IEEE_LEN];
             zbc_light_ieee(id, ieee);
             button_db_forget_device(ieee);
             node_buttons_reload();
-            return send_ok(req, "200 OK");
+            return err != ESP_OK       ? send_error(req, "500 Internal Server Error", NOT_SAVED)
+                   : applied != ESP_OK ? send_error(req, "503 Service Unavailable", LIGHTS_NOT_APPLIED)
+                                       : send_ok(req, "200 OK");
         }
         if (req->method == HTTP_PATCH) {
             cJSON *json = read_json_body(req);
@@ -347,7 +351,7 @@ static cJSON *button_to_json(const zbc_button_t *b)
         cJSON_AddNullToObject(o, "fallback");
     }
     /* How the hub's rule editor will name it: the key of this node's control endpoint. */
-    cJSON_AddNumberToObject(o, "key", b->id <= NODE_MAX_KEYS ? b->id - 1 : -1);
+    cJSON_AddNumberToObject(o, "key", b->id - 1);
     return o;
 }
 
@@ -392,7 +396,7 @@ static const char *button_from_json(const cJSON *json, zbc_button_t *b, uint16_t
         memset(b->rule_count, 0, sizeof(b->rule_count));
         if (cJSON_IsNumber(fb)) {
             const uint16_t light = (uint16_t)fb->valueint;
-            if (!light_db_get(light, NULL)) {
+            if (fb->valueint < 1 || fb->valueint > UINT16_MAX || !light_db_get(light, NULL)) {
                 return "unknown light";
             }
             zbc_btn_rule_t r = { .cond = ZBC_COND_ALWAYS, .action = ZBC_ACT_TOGGLE, .ep = ZBC_LIGHT_EP };
@@ -446,8 +450,9 @@ static esp_err_t button_dispatch(httpd_req_t *req)
     if (uri_has_segment(req->uri, 3)) {
         return send_error(req, "404 Not Found", "no such route");
     }
-    const uint16_t id = (uint16_t)atoi(id_str);
-    zbc_button_t  *b  = malloc(sizeof(*b));
+    const int      asked = atoi(id_str);
+    const uint16_t id    = asked > 0 && asked <= UINT16_MAX ? (uint16_t)asked : 0;
+    zbc_button_t  *b     = malloc(sizeof(*b));
     if (!b) {
         return send_error(req, "500 Internal Server Error", "out of memory");
     }
@@ -455,9 +460,9 @@ static esp_err_t button_dispatch(httpd_req_t *req)
     if (!id || !button_db_get(id, b)) {
         ret = send_error(req, "404 Not Found", "unknown button");
     } else if (req->method == HTTP_DELETE) {
-        button_db_remove(id);
+        const esp_err_t err = button_db_remove(id);
         node_buttons_reload();
-        ret = send_ok(req, "200 OK");
+        ret = err == ESP_OK ? send_ok(req, "200 OK") : send_error(req, "500 Internal Server Error", NOT_SAVED);
     } else if (req->method == HTTP_PATCH) {
         cJSON *json = read_json_body(req);
         if (!json) {
@@ -485,8 +490,8 @@ static esp_err_t button_dispatch(httpd_req_t *req)
 
 static esp_err_t state_get(httpd_req_t *req)
 {
-    char rev[16];
-    snprintf(rev, sizeof(rev), "%lu", (unsigned long)zbc_state_rev());
+    char rev[STATE_REV_LEN];
+    snprintf(rev, sizeof(rev), "%lx-%lu", (unsigned long)boot_nonce(), (unsigned long)zbc_state_rev());
 
     const bool unchanged = rev_unchanged(req, rev);
     /* First: it reads the request's headers, gone once a chunk has been sent. */
@@ -605,6 +610,9 @@ static esp_err_t settings_post_(httpd_req_t *req)
  * the idle time runs out. */
 static esp_err_t node_close_post(httpd_req_t *req)
 {
+    if (!node_store_paired()) {
+        return send_error(req, "409 Conflict", "not paired with a hub yet, so Wi-Fi is the only way to reach it");
+    }
     return ok_then_restart(req, NODE_ASK_NONE);
 }
 
@@ -653,13 +661,25 @@ static esp_err_t restart_post(httpd_req_t *req)
  * lock lets in: a caller it turns away must not be able to hold Wi-Fi open - nor a
  * page of another site, which guarded() refuses too, and whose request would also
  * confirm a trial image (ota_extra_boot_good). */
-static esp_err_t touched(httpd_req_t *req)
+static void note_use(httpd_req_t *req)
 {
     const bool same_site = req->method == HTTP_GET || req->method == HTTP_HEAD || http_same_origin(req);
     if (same_site && (access_mode() != ACCESS_LOCKED || auth_http_presented_key(req, NULL, NULL))) {
         node_touch();
     }
+}
+
+static esp_err_t touched(httpd_req_t *req)
+{
+    note_use(req);
     return guarded(req);
+}
+
+/* For the firmware, which outlasts the setup hotspot: see guarded_key(). */
+static esp_err_t touched_key(httpd_req_t *req)
+{
+    note_use(req);
+    return guarded_key(req);
 }
 
 esp_err_t node_http_start(void)
@@ -675,13 +695,14 @@ esp_err_t node_http_start(void)
     ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "could not start the HTTP server");
 
 #define R(u, m, h) { .uri = (u), .method = (m), .handler = touched, .user_ctx = (void *)(h) }
+#define K(u, m, h) { .uri = (u), .method = (m), .handler = touched_key, .user_ctx = (void *)(h) }
     static const httpd_uri_t routes[] = {
         { .uri = "/",                  .method = HTTP_GET,  .handler = watched, .user_ctx = (void *)index_get },
         { .uri = "/api/auth",          .method = HTTP_GET,  .handler = watched, .user_ctx = (void *)auth_state_get },
         { .uri = "/api/auth/session",  .method = HTTP_POST, .handler = watched, .user_ctx = (void *)auth_session_post },
         /* Behind the lock, as on a hub: it restarts the node into its updater, which
          * asks for the same key before it takes the file. */
-        R("/update",              HTTP_POST,   ota_handle_handoff),
+        K("/update",              HTTP_POST,   ota_handle_handoff),
         R("/api/status",          HTTP_GET,    status_get),
         R("/api/state",           HTTP_GET,    state_get),
         R("/api/devices",         HTTP_GET,    devices_get),
@@ -706,10 +727,11 @@ esp_err_t node_http_start(void)
         R("/api/restart",         HTTP_POST,   restart_post),
         R("/api/node/close",      HTTP_POST,   node_close_post),
         R("/api/node/leave",      HTTP_POST,   node_leave_post),
-        R("/api/update/prepare",  HTTP_POST,   ota_handle_prepare),
-        R("/api/updater/*",       HTTP_POST,   updater_dispatch),
+        K("/api/update/prepare",  HTTP_POST,   ota_handle_prepare),
+        K("/api/updater/*",       HTTP_POST,   updater_dispatch),
     };
 #undef R
+#undef K
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         if (httpd_register_uri_handler(server, &routes[i]) != ESP_OK) {
             ESP_LOGE(TAG, "Could not register %s", routes[i].uri);
