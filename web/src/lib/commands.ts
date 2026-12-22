@@ -44,38 +44,33 @@ export function commandQueue(post: Post) {
     }
     waiting = waiting.filter((c) => !c.slider || (path !== undefined && c.path !== path));
   }
-  /* The older value goes and the new one queues at the end, not in its place: a
+  /* Newer than whatever a slider of the same path has left, so that goes. A
+   * slider's own next value queues at the end too, not in the old one's place: a
    * command given in between was meant to come first. */
-  function queueSlider(path: string, payload: unknown, failed: (err: any) => void) {
-    waiting = waiting.filter((c) => !c.slider || c.path !== path);
-    waiting.push({ path, payload, slider: true, done: () => {}, failed });
-    run();
+  function queue(path: string, payload: unknown, slider: boolean): Promise<unknown> {
+    dropSlider(path);
+    return new Promise((done, failed) => {
+      waiting.push({ path, payload, slider, done, failed });
+      run();
+    });
   }
 
   return {
-    /** A command of its own. It is newer than whatever a slider of the same path has left. */
-    send(path: string, payload: unknown): Promise<unknown> {
-      dropSlider(path);
-      return new Promise((done, failed) => {
-        waiting.push({ path, payload, slider: false, done, failed });
-        run();
-      });
-    },
+    /** A command of its own. */
+    send: (path: string, payload: unknown) => queue(path, payload, false),
     /** A slider's value: at most one every `every` ms, and always the one the finger stopped on. */
     slide(path: string, payload: unknown, every: number, failed: (err: any) => void) {
       const now = Date.now();
       const t = throttles.get(path) ?? { at: -Infinity };
       throttles.set(path, t);
       clearTimeout(t.timer);
-      t.timer = undefined;
       if (now - t.at > every) {
         t.at = now;
-        queueSlider(path, payload, failed);
+        queue(path, payload, true).catch(failed);
       } else {
         t.timer = setTimeout(() => {
           t.at = Date.now();
-          t.timer = undefined;
-          queueSlider(path, payload, () => {});
+          queue(path, payload, true).catch(() => {});
         }, every);
       }
     },

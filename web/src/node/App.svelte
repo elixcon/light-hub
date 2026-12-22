@@ -46,7 +46,9 @@
 	<main class="mx-auto max-w-[640px] px-4 pb-28 pt-4 md:max-w-[900px] md:pb-16 md:pt-20">
 		<PageHeader {chips} />
 		{#if route.name === "light"}
-			<LightView ieee={route.params.ieee} ep={Number(route.params.ep)} node />
+			{#key `${route.params.ieee}/${route.params.ep}`}
+				<LightView ieee={route.params.ieee} ep={Number(route.params.ep)} node />
+			{/key}
 		{:else if route.name === "remote-button"}
 			<NodeButton id={Number(route.params.id)} />
 		{:else if route.name === "settings" || route.name === "wifi"}

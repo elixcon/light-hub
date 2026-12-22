@@ -1535,7 +1535,6 @@ void thread_stream_accepted(void *ctx)
     s_target_node = req->node_id;
     s_wait_stalls = 0;
     s_xfer.phase  = XFER_NONE;
-    s_xfer.fail_reason[0] = '\0';        /* the last update's, not this one's */
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -1980,7 +1979,6 @@ void thread_ota_forget(void)
     portENTER_CRITICAL(&s_mux);
     s_target_node = 0;
     s_xfer.phase  = XFER_NONE;
-    s_xfer.fail_reason[0] = '\0';
     memset(s_wake, 0, sizeof(s_wake));
     portEXIT_CRITICAL(&s_mux);
 
@@ -2128,7 +2126,8 @@ cJSON *thread_ota_status_json(void)
 
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "state", state_name(&st, &xfer, now));
-    ota_stream_add_json(o, &st, xfer.fail_reason);
+    /* The reason outlives its phase in s_xfer: the last update's is not this one's. */
+    ota_stream_add_json(o, &st, xfer.phase == XFER_FAILED ? xfer.fail_reason : "");
 
     if (st.have) {
         cJSON *img = cJSON_AddObjectToObject(o, "image");

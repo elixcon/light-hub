@@ -80,13 +80,12 @@ typedef enum {
 
 extern const char *const ACCESS_NAMES[];
 access_mode_t access_mode(void);
-/* In by the hotspot alone, on a coordinator that has keys - see http_util.c. */
-bool setup_stranger(httpd_req_t *req);
 
 typedef esp_err_t (*route_fn_t)(httpd_req_t *req);
 
 /* Route handlers: the real handler rides in user_ctx. See http_util.c. */
 esp_err_t guarded(httpd_req_t *req);
+esp_err_t guarded_key(httpd_req_t *req);
 esp_err_t watched(httpd_req_t *req);
 
 void   reboot_task(void *arg);

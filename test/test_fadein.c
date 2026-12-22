@@ -34,19 +34,7 @@ static void expect(const char *what, bool fade, int reported_on, int level,
     }
 }
 
-/* A lamp in reach, whose report is from just now. */
-static void believe(const char *what, int reported_on, bool sent_off, int64_t sent_us,
-                    int64_t now_us, int want)
-{
-    const int got = zbc_believed_on(reported_on, (uint32_t)(now_us / S), true, sent_off, sent_us, now_us);
-    checks++;
-    if (got != want) {
-        failures++;
-        printf("\n  %-38s expected %d, got %d", what, want, got);
-    }
-}
-
-/* The same with the report's age and the lamp's reach given. */
+/* `said_us` is when the lamp reported, `there` whether it is in reach. */
 static void believe_old(const char *what, int reported_on, int64_t said_us, bool there, bool sent_off,
                         int64_t sent_us, int64_t now_us, int want)
 {
@@ -56,6 +44,13 @@ static void believe_old(const char *what, int reported_on, int64_t said_us, bool
         failures++;
         printf("\n  %-38s expected %d, got %d", what, want, got);
     }
+}
+
+/* A lamp in reach, whose report is from just now. */
+static void believe(const char *what, int reported_on, bool sent_off, int64_t sent_us,
+                    int64_t now_us, int want)
+{
+    believe_old(what, reported_on, now_us, true, sent_off, sent_us, now_us, want);
 }
 
 static void stale(const char *what, bool from_flash, int reported_on, int level, bool want)

@@ -4038,9 +4038,6 @@ static esp_err_t restore_post(httpd_req_t *req)
 {
     char    list[32];
     uint8_t keep;
-    if (setup_stranger(req)) {           /* the file can bring keys of its own */
-        return send_error(req, "401 Unauthorized", "this needs a key, as the coordinator has one");
-    }
     if (!query_list(req, "keep", list, sizeof(list)) || !config_backup_parse_secrets(list, &keep)) {
         return send_error(req, "400 Bad Request", "keep takes wifi and auth");
     }
@@ -5021,9 +5018,6 @@ static esp_err_t auth_dispatch(httpd_req_t *req)
     if (req->method != HTTP_GET) {
         ESP_LOGI(TAG, "<- %s", req->uri);
     }
-    if (setup_stranger(req)) {
-        return send_error(req, "401 Unauthorized", "this needs a key, as the coordinator has one");
-    }
     char what[8];
     if (!uri_segment(req->uri, 2, what, sizeof(what))) {
         return send_error(req, "404 Not Found", "no such auth route");
@@ -5239,6 +5233,8 @@ esp_err_t http_server_start(void)
 
 /* The real handler rides in user_ctx and guarded() calls it - see guarded(). */
 #define GUARDED(u, m, h) { .uri = (u), .method = (m), .handler = guarded, .user_ctx = (void *)(h) }
+/* The same for a route that deals in keys - see guarded_key(). */
+#define GUARDED_KEY(u, m, h) { .uri = (u), .method = (m), .handler = guarded_key, .user_ctx = (void *)(h) }
 
     static const httpd_uri_t routes[] = {
         /* The only three routes a locked caller can reach, besides WLED's below
@@ -5262,9 +5258,9 @@ esp_err_t http_server_start(void)
           .is_websocket = true, .ws_post_handshake_cb = wled_ws_opened },
 #endif
 
-        GUARDED("/api/auth/*",        HTTP_GET,    auth_dispatch),
-        GUARDED("/api/auth/*",        HTTP_POST,   auth_dispatch),
-        GUARDED("/api/auth/*",        HTTP_DELETE, auth_dispatch),
+        GUARDED_KEY("/api/auth/*",    HTTP_GET,    auth_dispatch),
+        GUARDED_KEY("/api/auth/*",    HTTP_POST,   auth_dispatch),
+        GUARDED_KEY("/api/auth/*",    HTTP_DELETE, auth_dispatch),
         GUARDED("/api/status",        HTTP_GET,    status_get),
         GUARDED("/api/state",         HTTP_GET,    state_get),
         GUARDED("/api/devices",       HTTP_GET,    devices_get),
@@ -5294,7 +5290,7 @@ esp_err_t http_server_start(void)
         GUARDED("/api/factory_reset", HTTP_POST,   factory_reset_post),
 #if CONFIG_ZBC_CONFIG_BACKUP
         GUARDED("/api/backup",        HTTP_GET,    backup_get),
-        GUARDED("/api/restore",       HTTP_POST,   restore_post),
+        GUARDED_KEY("/api/restore",   HTTP_POST,   restore_post),   /* a file can bring keys of its own */
 #endif
         GUARDED("/api/restart",       HTTP_POST,   restart_post),
         GUARDED("/api/matter",        HTTP_GET,    matter_get),

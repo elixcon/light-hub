@@ -174,6 +174,8 @@
 		</Card.Content>
 	</Card.Root>
 	{#if savedExpose() !== "off"}
-		<AdaptiveDayEditor groupId={g.id} />
+		{#key g.id}
+			<AdaptiveDayEditor groupId={g.id} />
+		{/key}
 	{/if}
 {/if}

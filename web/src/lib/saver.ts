@@ -6,27 +6,26 @@
  * an edit must not be lost to leaving the page inside the wait, so whoever owns
  * a saver calls flush() then. */
 export interface Saver {
-  /** Runs `save` after the wait, instead of one still waiting for the same `of`. */
-  put(of: string, save: () => unknown, delay?: number): void;
+  /** Runs `save` after the wait, instead of one still waiting. */
+  put(save: () => unknown, delay?: number): void;
   /** Runs what is waiting, now. */
   flush(): void;
 }
 
 export function saver(wait: number): Saver {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let waiting: { of: string; save: () => unknown } | null = null;
+  let waiting: (() => unknown) | null = null;
   const flush = () => {
     clearTimeout(timer);
-    const w = waiting;
+    const save = waiting;
     waiting = null;
-    w?.save();
+    save?.();
   };
   return {
     flush,
-    put(of, save, delay = wait) {
-      if (waiting && waiting.of !== of) flush();
+    put(save, delay = wait) {
       clearTimeout(timer);
-      waiting = { of, save };
+      waiting = save;
       timer = setTimeout(flush, delay);
     },
   };

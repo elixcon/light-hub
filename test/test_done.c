@@ -75,6 +75,7 @@ static void work_post(uint32_t bits) { posted += bits == ZBC_WORK_FADE; }
 static void esp_timer_stop(int t) { (void)t; timer_us = 0; }
 static void esp_timer_start_once(int t, int64_t us) { (void)t; timer_us = (int)us; }
 
+static bool     read_back[LAMPS];
 static uint16_t answers[64];
 static uint8_t  answer_ep[64];
 static int      n_answers;
@@ -92,7 +93,7 @@ static void check(bool ok, const char *what)
 
 static void write_onoff_transition(uint16_t addr, uint8_t ep, uint16_t ds, bool verify)
 {
-    (void)verify;
+    read_back[addr - 1] = verify;
     check(locked, "written under the stack lock");
     if (++in_a_row > most_in_a_row) most_in_a_row = in_a_row;
     written[addr - 1]++;
@@ -226,6 +227,21 @@ static void test_fade(void)
     deliver();
     rounds();
     check(all_hold(5), "an answer to the old time does not stand for the new");
+
+    /* One lamp joins, or comes back: only it is written, as persistently as after
+     * a change, but not read back. */
+    fresh(20);
+    lose[2] = 1;
+    esp_zigbee_lock_acquire(0);
+    fade_post(lamps[2].ieee, lamps[2].eps[0].ep);
+    esp_zigbee_lock_release();
+    check(posted == 1 && written[2] == 0, "a lamp that joins is left to the worker too");
+    rounds();
+    check(holds[2] == 20 && written[2] == 2 && !read_back[2], "and written again when that was lost");
+    check(written[0] == 0 && written[3] == 0, "the others are left alone");
+    zb_apply_onoff_transition();
+    rounds();
+    check(read_back[2], "a changed setting is read back");
 
     fresh(20);
     zb_apply_onoff_transition();

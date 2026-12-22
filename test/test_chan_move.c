@@ -73,7 +73,6 @@ static esp_err_t thread_mgr_migrate_channel(uint8_t ch, uint32_t delay_ms)
     return ESP_OK;
 }
 
-static void thread_tell(uint8_t channel, uint32_t delay_ms);
 #include "chan-move.inc"
 
 static int checks, failures;

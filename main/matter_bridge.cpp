@@ -157,7 +157,7 @@ typedef enum {
 
 typedef struct {
     uint8_t  kind;
-    bool     if_on;          /* the variants without OnOff leave a dark group dark */
+    bool     if_on;          /* the variants without OnOff leave a dark group dark, and so can a timed On */
     int8_t   dir;
     uint8_t  level;          /* MB_LEVEL: target. MB_MOVE: start, 0 when unknown */
     uint8_t  step;
@@ -172,8 +172,7 @@ typedef struct {
     uint16_t transition_ds;
     bool     timed;          /* the controller named the transition, as decoded */
     bool     for_time;       /* MB_ON: an OnWithTimedOff, see mb_timer_on */
-    bool     only_if_on;     /* MB_ON with `for_time`: nothing for a dark light */
-    bool     matter_on;      /* if_on: the light's Matter OnOff when the command arrived */
+    bool     matter_on;      /* if_on, for_time: the light's Matter OnOff when the command arrived */
     bool     switch_on;      /* MB_LEVEL: it switches the group on too - WithOnOff, or an On went with it */
     int64_t  at_us;          /* when it arrived */
 } mb_intent_t;
@@ -315,71 +314,76 @@ static bool mb_on_hold_due(mb_on_hold_t *h, int64_t now_us, mb_intent_t *out)
  * motion sensor or a staircase. CHIP's own handler counts the time down in the
  * attributes and ends by clearing OnOff, which nothing here listens to (see the
  * top of the file), so the lights would stay on: the bridge keeps the time
- * itself. Times in the command are tenths of a second. */
+ * itself, in the command's tenths of a second. */
 #define MB_TIME_FOREVER 0xFFFF
 /* The On waits (MB_ON_HOLD_US) and the lamps take a moment, so a light that is
  * dark this soon after the command has not been switched off by anybody. */
-#define MB_TIMER_SETTLE_US (3 * 1000 * 1000)
+#define MB_TIMER_SETTLE_DS 30
 
 typedef struct {
-    int64_t off_us;          /* when the light goes off, 0 no time is running */
-    int64_t since_us;        /* when it was last started or extended */
-    int64_t wait_us;         /* the OffWaitTime that came with it */
-    int64_t guard_us;        /* switched off early: until then a timed on is not taken */
+    uint32_t off_ds;         /* when the light goes off, 0 no time is running */
+    uint32_t since_ds;       /* when it was last started or extended */
+    uint32_t guard_ds;       /* switched off early: until then a timed on is not taken */
+    uint16_t wait_ds;        /* the OffWaitTime that came with it */
 } mb_timer_t;
+
+/* Since boot, good for 13 years. */
+static uint32_t mb_ds(int64_t now_us)
+{
+    return (uint32_t)(now_us / 100000);
+}
 
 /* Takes one; false when the light is to stay dark. As the On/Off cluster has it:
  * a second one while the time runs can only lengthen it, and a light switched off
  * by hand while it ran is left alone for OffWaitTime - whoever leaves the room and
  * switches off is not to be answered by the sensor at the door. */
-static bool mb_timer_on(mb_timer_t *t, bool only_if_on, uint16_t on_ds, uint16_t wait_ds, bool lit, int64_t now_us)
+static bool mb_timer_on(mb_timer_t *t, bool if_on, uint16_t on_ds, uint16_t wait_ds, bool lit, int64_t now_us)
 {
-    const int64_t wait_us = (int64_t)wait_ds * 100000;
-    if (!lit && only_if_on) {
+    const uint32_t now = mb_ds(now_us);
+    if (!lit && if_on) {
         return false;
     }
-    if (!lit && now_us < t->guard_us) {
-        if (now_us + wait_us < t->guard_us) {
-            t->guard_us = now_us + wait_us;
+    if (!lit && now < t->guard_ds) {
+        if (now + wait_ds < t->guard_ds) {
+            t->guard_ds = now + wait_ds;
         }
         return false;
     }
-    t->guard_us = 0;
+    t->guard_ds = 0;
     if (on_ds == MB_TIME_FOREVER || wait_ds == MB_TIME_FOREVER) {
-        t->off_us = 0;
+        t->off_ds = 0;
         return true;
     }
-    const int64_t off_us = now_us + (int64_t)on_ds * 100000;
-    if (on_ds > 0 && off_us > t->off_us) {
-        t->off_us = off_us;
+    if (on_ds > 0 && now + on_ds > t->off_ds) {
+        t->off_ds = now + on_ds;
     }
-    t->since_us = now_us;
-    t->wait_us  = wait_us;
+    t->since_ds = now;
+    t->wait_ds  = wait_ds;
     return true;
 }
 
 /* The light went off before its time was up. */
 static void mb_timer_cut(mb_timer_t *t, int64_t now_us)
 {
-    if (t->off_us) {
-        t->guard_us = now_us + t->wait_us;
+    if (t->off_ds) {
+        t->guard_ds = mb_ds(now_us) + t->wait_ds;
     }
-    t->off_us = 0;
+    t->off_ds = 0;
 }
 
 /* Whether a time is running that a light seen dark now has cut short. */
 static bool mb_timer_watch(const mb_timer_t *t, int64_t now_us)
 {
-    return t->off_us != 0 && now_us - t->since_us > MB_TIMER_SETTLE_US;
+    return t->off_ds != 0 && mb_ds(now_us) - t->since_ds > MB_TIMER_SETTLE_DS;
 }
 
 /* True once, when the time is up. */
 static bool mb_timer_due(mb_timer_t *t, int64_t now_us)
 {
-    if (t->off_us == 0 || now_us < t->off_us) {
+    if (t->off_ds == 0 || mb_ds(now_us) < t->off_ds) {
         return false;
     }
-    t->off_us = 0;
+    t->off_ds = 0;
     return true;
 }
 
@@ -1204,15 +1208,11 @@ static esp_err_t on_command(const ConcreteCommandPath &path, TLVReader &tlv, voi
             OnOff::Commands::OnWithTimedOff::DecodableType cmd;
             ok = chip::app::DataModel::Decode(tlv, cmd) == CHIP_NO_ERROR;
             if (ok) {
-                in.kind       = MB_ON;
-                in.for_time   = true;
-                in.only_if_on = cmd.onOffControl.Has(OnOff::OnOffControlBitmap::kAcceptOnlyWhenOn);
-                in.a          = cmd.onTime;
-                in.b          = cmd.offWaitTime;
-                /* As the controller sees it, before CHIP's handler moves it. */
-                esp_matter_attr_val_t v = esp_matter_invalid(nullptr);
-                in.matter_on = attribute::get_val(path.mEndpointId, OnOff::Id, OnOff::Attributes::OnOff::Id, &v) ==
-                                   ESP_OK && v.val.b;
+                in.kind     = MB_ON;
+                in.for_time = true;
+                in.if_on    = cmd.onOffControl.Has(OnOff::OnOffControlBitmap::kAcceptOnlyWhenOn);
+                in.a        = cmd.onTime;
+                in.b        = cmd.offWaitTime;
             }
             break;
         }
@@ -1270,12 +1270,6 @@ static esp_err_t on_command(const ConcreteCommandPath &path, TLVReader &tlv, voi
                 in.level = v.val.u8;
             }
         }
-        if (ok && in.if_on) {
-            /* Whether the controller sees the light lit - see mb_stays_dark. */
-            esp_matter_attr_val_t v = esp_matter_invalid(nullptr);
-            in.matter_on = attribute::get_val(path.mEndpointId, OnOff::Id, OnOff::Attributes::OnOff::Id, &v) ==
-                               ESP_OK && v.val.b;
-        }
     } else if (path.mClusterId == ModeSelect::Id && path.mCommandId == ModeSelect::Commands::ChangeToMode::Id) {
         ModeSelect::Commands::ChangeToMode::DecodableType cmd;
         const int want = chip::app::DataModel::Decode(tlv, cmd) == CHIP_NO_ERROR ? mb_al_intent_for_mode(cmd.newMode) : -1;
@@ -1285,6 +1279,13 @@ static esp_err_t on_command(const ConcreteCommandPath &path, TLVReader &tlv, voi
         ok = decode_color(path, tlv, in);
     } else {
         ok = false;
+    }
+    if (ok && (in.if_on || in.for_time)) {
+        /* Whether the controller sees the light lit, before CHIP's handler moves
+         * it - see mb_stays_dark. */
+        esp_matter_attr_val_t v = esp_matter_invalid(nullptr);
+        in.matter_on = attribute::get_val(path.mEndpointId, OnOff::Id, OnOff::Attributes::OnOff::Id, &v) == ESP_OK &&
+                       v.val.b;
     }
 
     /* Synchronous dispatch, so the handler can say who is asking. */
@@ -1418,8 +1419,10 @@ static void carry_out(const mb_intent_t &in)
         lighting_target_state(&t, &lit, nullptr);
         if (lit) {
             mb_timer_cut(&slot->timer, now);
+            err = lighting_target_set_onoff(&t, ZB_ONOFF_OFF, in.transition_ds);
+        } else {
+            err = turn_on(*slot, in);
         }
-        err = lit ? lighting_target_set_onoff(&t, ZB_ONOFF_OFF, in.transition_ds) : turn_on(*slot, in);
         break;
     }
     case MB_LEVEL:
@@ -1567,11 +1570,11 @@ static void run_intent(mb_intent_t in)
             const lighting_target_t t = slot_target(*slot);
             lighting_target_state(&t, &lit, nullptr);
         }
-        if (!mb_timer_on(&slot->timer, in.only_if_on, in.a, in.b, lit, esp_timer_get_time())) {
+        if (!mb_timer_on(&slot->timer, in.if_on, in.a, in.b, lit, esp_timer_get_time())) {
             ESP_LOGI(TAG, "\"%s\": a timed On left it dark", slot->name);
             return;
         }
-        in.matter_on = lit;              /* for turn_on */
+        in.matter_on = lit;              /* for turn_on and mb_stays_dark */
     }
     const bool  was_held = slot->on_hold.held;
     mb_intent_t out[2];
@@ -1606,28 +1609,16 @@ static TickType_t run_held_ons(int64_t now_us, TickType_t longest)
     return (TickType_t)((wait_us + tick_us - 1) / tick_us);
 }
 
-/* The lights whose time is up go off; one that was switched off before that, by
- * whatever it was, has its time ended (mb_timer_on). */
+/* The lights whose time is up go off. One that was switched off before that has
+ * its time ended by see_room_or_lamp. */
 static void run_timers(int64_t now_us)
 {
     for (auto &s : s_slots) {
-        if (!s.used || s.timer.off_us == 0) {
-            continue;
-        }
-        if (mb_timer_watch(&s.timer, now_us)) {
-            const lighting_target_t t   = slot_target(s);
-            bool                    lit = false;
-            if (lighting_target_state(&t, &lit, nullptr) && !lit) {
-                mb_timer_cut(&s.timer, now_us);
-                continue;
-            }
-        }
-        if (mb_timer_due(&s.timer, now_us)) {
+        if (s.used && mb_timer_due(&s.timer, now_us)) {
             mb_intent_t off   = {};
             off.kind          = MB_OFF;
             off.endpoint_id   = s.endpoint_id;
             off.transition_ds = settings_transition_ds();
-            off.at_us         = now_us;
             ESP_LOGI(TAG, "\"%s\": its time is up", s.name);
             carry_out(off);
         }
@@ -1691,7 +1682,7 @@ typedef struct {
     int8_t  occupied;
 } mb_seen_t;
 
-static void see_room_or_lamp(const mb_slot_t &s, mb_seen_t &g, int64_t now_us)
+static void see_room_or_lamp(mb_slot_t &s, mb_seen_t &g, int64_t now_us)
 {
     const lighting_target_t target = slot_target(s);
     g.pct   = ZBC_UNKNOWN;
@@ -1702,6 +1693,11 @@ static void see_room_or_lamp(const mb_slot_t &s, mb_seen_t &g, int64_t now_us)
      * known, nothing is written. */
     g.on_known = g.on || lighting_target_known_off(&target);
     g.held     = s.move.active || quiet_open(&s.quiet_until_us, now_us);
+    /* Known dark, that is: one out of reach for a moment has not been switched off,
+     * and without its time it would stay on for good. */
+    if (g.on_known && !g.on && mb_timer_watch(&s.timer, now_us)) {
+        mb_timer_cut(&s.timer, now_us);
+    }
     if (s.kind != MB_SLOT_ROOM) {
         return;
     }
@@ -1901,7 +1897,7 @@ static void sync_attributes(void)
     const int64_t t = esp_timer_get_time();
     static mb_seen_t g[MB_SLOTS];       /* bridge task only */
     for (size_t i = 0; i < MB_SLOTS; i++) {
-        const mb_slot_t &s = s_slots[i];
+        mb_slot_t &s = s_slots[i];
         g[i]           = mb_seen_t{};
         g[i].reachable = -1;
         g[i].mode      = -1;

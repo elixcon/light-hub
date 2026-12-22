@@ -355,6 +355,7 @@ static void hue_note_notify(uint16_t short_addr);
 static void ask_when_heard(uint16_t short_addr);
 static void write_onoff_transition(uint16_t short_addr, uint8_t ep, uint16_t ds, bool verify);
 static void fade_answered(uint16_t short_addr, uint8_t ep);
+static void fade_post(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep);
 
 /* One command to a lamp, in the form the ordering gate below stores and replays.
  * Every state-changing command this coordinator sends is one of these; the
@@ -1154,7 +1155,7 @@ static void simple_desc_result(const ezb_zdo_simple_desc_req_result_t *result, v
                             ZBC_REPORT_MIN_LEVEL_S);
         /* Interrogation runs again every time a device announces itself, so a
          * lamp that rejoins or is factory reset gets the fade time back. */
-        write_onoff_transition(saddr, desc->ep_id, settings_transition_ds(), false);
+        fade_post(ieee, desc->ep_id);
     }
     if (!have_color) {
         read_static_color_info(saddr, desc->ep_id);
@@ -1634,7 +1635,7 @@ typedef struct {
     uint8_t answered[ZBC_DONE_KINDS];    /* a bit per cluster, done_bit() */
     uint8_t refused[ZBC_DONE_KINDS];     /* of those, the ones answered with a no */
     uint8_t fade_left;                   /* how often the fade time may still be written, 0 done */
-    bool    fade_out;                    /* and whether the present one has been */
+    bool    fade_read;                   /* and whether it is read back, see write_onoff_transition */
 } zbc_done_t;
 
 /* As many endpoints as the devices can have. A Hue dimmer's button binding sits
@@ -6780,7 +6781,7 @@ static void channel_work(void)
      * and until Thread has been told, the move is not over. The same for a move
      * that was given up: Thread has gone ahead, and has to come back. */
     if (s_thread_to) {
-        const uint8_t want = s_move_given_up && now != m.to ? now : m.to;
+        const uint8_t want = s_move_given_up ? now : m.to;
         thread_tell(want, now == want ? 1000 : 8500);
         if (s_thread_to && now == want) {
             esp_timer_stop(s_channel_timer);
@@ -6800,10 +6801,21 @@ static void channel_work(void)
         esp_timer_start_once(s_refresh_timer, 5 * 1000000ULL);
         return;
     }
-    if (!s_move_given_up && esp_timer_get_time() - s_move_asked_us >= ZBC_CHANNEL_SELF_WAIT_US &&
-        s_move_tries >= ZBC_CHANNEL_SELF_TRIES) {
-        s_move_given_up = true;
-        thread_tell(now, 1000);
+    if (!s_move_given_up && esp_timer_get_time() - s_move_asked_us >= ZBC_CHANNEL_SELF_WAIT_US) {
+        if (s_move_tries >= ZBC_CHANNEL_SELF_TRIES) {
+            s_move_given_up = true;
+            thread_tell(now, 1000);
+        } else {
+            ESP_LOGW(TAG, "Still on channel %u, asking again to move to %u", now, m.to);
+            esp_zigbee_lock_acquire(portMAX_DELAY);
+            send_channel_change_locked(0x0000, m.to, s_move_update_id);
+            esp_zigbee_lock_release();
+            s_move_tries++;
+            s_move_asked_us = esp_timer_get_time();
+            if (m.state == ZB_MOVE_ANNOUNCED) {
+                move_set(ZB_MOVE_MOVING, m.from, m.to, m.boot);
+            }
+        }
     }
     if (s_move_given_up && !s_thread_to) {
         thread_mgr_follow(now, s_net.pan_id);
@@ -6811,17 +6823,6 @@ static void channel_work(void)
         ESP_LOGE(TAG, "Still on channel %u after asking %u times to move to %u", now,
                  s_move_tries, m.to);
         return;
-    }
-    if (!s_move_given_up && esp_timer_get_time() - s_move_asked_us >= ZBC_CHANNEL_SELF_WAIT_US) {
-        ESP_LOGW(TAG, "Still on channel %u, asking again to move to %u", now, m.to);
-        esp_zigbee_lock_acquire(portMAX_DELAY);
-        send_channel_change_locked(0x0000, m.to, s_move_update_id);
-        esp_zigbee_lock_release();
-        s_move_tries++;
-        s_move_asked_us = esp_timer_get_time();
-        if (m.state == ZB_MOVE_ANNOUNCED) {
-            move_set(ZB_MOVE_MOVING, m.from, m.to, m.boot);
-        }
     }
     esp_timer_stop(s_channel_timer);
     esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
@@ -8609,15 +8610,30 @@ esp_err_t zb_remove_device(const uint8_t ieee[ZBC_IEEE_LEN])
 #define ZBC_FADE_TRIES    3
 #define ZBC_FADE_AGAIN_US (5 * 1000000LL)
 
+/* The stack's lock is held. */
+static void fade_want(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep, bool read_back)
+{
+    const int i = done_row_make(ieee, ep);
+    if (i >= 0) {
+        s_done[i].fade_left = ZBC_FADE_TRIES;
+        s_done[i].fade_read = read_back;
+    }
+}
+
+/* The Zigbee task, for a lamp that has just joined or announced itself. */
+static void fade_post(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
+{
+    fade_want(ieee, ep, false);
+    work_post(ZBC_WORK_FADE);
+}
+
 /* The registry's lock is held, and the stack's. */
 static void fade_want_cb(const zbc_device_t *dev, void *ctx)
 {
     (void)ctx;
     for (int e = 0; e < dev->ep_count; e++) {
-        const int i = (dev->eps[e].features & ZBC_FEAT_LEVEL) ? done_row_make(dev->ieee, dev->eps[e].ep) : -1;
-        if (i >= 0) {
-            s_done[i].fade_left = ZBC_FADE_TRIES;
-            s_done[i].fade_out  = false;
+        if (dev->eps[e].features & ZBC_FEAT_LEVEL) {
+            fade_want(dev->ieee, dev->eps[e].ep, true);
         }
     }
 }
@@ -8635,7 +8651,7 @@ esp_err_t zb_apply_onoff_transition(void)
 }
 
 /* zb_work_task. A lamp that is out of reach keeps its tries, for the five-minute
- * scan to come back to; one that restarts is told at its announce anyway. */
+ * scan to come back to; one that restarts asks for it anew at its announce. */
 static void fade_work(void)
 {
     const uint16_t ds    = settings_transition_ds();
@@ -8652,8 +8668,7 @@ static void fade_work(void)
             d->fade_left = 0;            /* removed, or not on this network */
         } else if (d->fade_left > 0 && !reach_is_gone(addr)) {
             d->fade_left--;
-            d->fade_out = true;
-            write_onoff_transition(addr, d->ep, ds, true);
+            write_onoff_transition(addr, d->ep, ds, d->fade_read);
             sent   = true;
             again |= d->fade_left > 0;
         }
@@ -8669,14 +8684,14 @@ static void fade_work(void)
 }
 
 /* The Zigbee task: a lamp took the write or refused it. Either is an answer, but
- * not to a fade time that was changed since and has not been written yet. */
+ * not to a fade time that was changed since: with all its tries left, that one has
+ * not been written yet. */
 static void fade_answered(uint16_t short_addr, uint8_t ep)
 {
     uint8_t   ieee[ZBC_IEEE_LEN];
     const int i = ieee_of(short_addr, ieee) ? done_row(ieee, ep) : -1;
-    if (i >= 0 && s_done[i].fade_out) {
+    if (i >= 0 && s_done[i].fade_left < ZBC_FADE_TRIES) {
         s_done[i].fade_left = 0;
-        s_done[i].fade_out  = false;
     }
 }
 /* >>> end host-test region: fade <<< */

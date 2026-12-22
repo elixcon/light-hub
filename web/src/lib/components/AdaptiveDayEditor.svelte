@@ -5,6 +5,7 @@
 	 * adaptive.ts as it is edited; the coordinator's own figure for now is the
 	 * dot on it. Times here are this browser's, but for the sunrise and sunset
 	 * limits, which are read in the zone this page sends with the first one. */
+	import { onMount } from "svelte";
 	import * as Card from "$lib/components/ui/card";
 	import { Button } from "$lib/components/ui/button";
 	import { Input } from "$lib/components/ui/input";
@@ -21,6 +22,7 @@
 	import type { Point } from "$lib/curves.ts";
 	import type { RoomDay, Settings } from "$lib/types.ts";
 
+	/* One room's: GroupView makes it anew for another room. */
 	let { groupId }: { groupId: number } = $props();
 
 	/* The shape curves hold the four end values and the points between; the
@@ -65,16 +67,10 @@
 		boxNow = r.now ?? null;
 		loaded = true;
 	}
-	/* Which room the page is on, for an answer that comes when it no longer is. */
-	let shown = -1;
 	const daySaver = saver(400);
-	$effect(() => {
-		const id = groupId;
-		shown = id;
-		loaded = false;
-		api<RoomDay>(`/api/groups/${id}/day`).then((r) => { if (id === shown) apply(r); })
-			.catch((err: any) => toast(err.message));
-		return () => { shown = -1; daySaver.flush(); };
+	onMount(() => {
+		api<RoomDay>(`/api/groups/${groupId}/day`).then((r) => apply(r)).catch((err: any) => toast(err.message));
+		return () => daySaver.flush();
 	});
 
 	/* The clock moves on between answers. */
@@ -129,17 +125,17 @@
 			sunrise: win(rise), sunset: win(set),
 		};
 	}
-	/* The room and its day as they are at the edit, not when the wait is over: the
-	 * page may show another room by then. */
+	/* The room and its day as they are at the edit: the page may have been left by
+	 * the time the wait is over. */
 	function save(delay?: number) {
 		const at = ++edits, id = groupId, day = body(), needsZone = !zone && anyLimit;
-		daySaver.put(`${id}`, async () => {
+		daySaver.put(async () => {
 			try {
 				/* The limits are clock times in the coordinator's zone, which is
 				 * this browser's until it has one. */
 				if (needsZone) await post<Settings>("/api/settings", { time_zone: browser });
 				const r = await post<RoomDay>(`/api/groups/${id}/day`, day);
-				if (id === shown) apply(r, at === edits);
+				apply(r, at === edits);
 			} catch (err: any) { toast(err.message); }
 		}, delay);
 	}

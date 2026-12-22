@@ -2,7 +2,7 @@
 	/* Everything about one lamp on one page, with its response - the reason
 	 * this device exists - at the top. The test slider under the editor drives
 	 * the lamp and marks where on the curve and the path it is. */
-	import { untrack } from "svelte";
+	import { onDestroy } from "svelte";
 	import * as Card from "$lib/components/ui/card";
 	import { Button } from "$lib/components/ui/button";
 	import { Input } from "$lib/components/ui/input";
@@ -50,7 +50,8 @@
 	import { channelsOf, curvesFromJson, curvesFromMix, curvesToJson, type MixCurves as Curves,
 		type MixCurvesJson } from "$lib/mix.ts";
 
-	/* `node`: on a Light Node's own page, where curves and rooms are the hub's. */
+	/* One light's page: App.svelte makes it anew for another light.
+	 * `node`: on a Light Node's own page, where curves and rooms are the hub's. */
 	let { ieee, ep, node = false }: { ieee: string; ep: number; node?: boolean } = $props();
 
 	const found = $derived(findEp(ieee, ep));
@@ -79,7 +80,7 @@
 
 	/* ---- the curves ---- */
 	const c = $state({
-		loaded: "", level: null as Point[] | null, path: null as Stop[] | null,
+		level: null as Point[] | null, path: null as Stop[] | null,
 		peers: [] as { name: string; points: Point[] }[], sel: 0, tab: "level" as "level" | "chroma",
 	});
 	const tabs = $derived.by(() => {
@@ -90,32 +91,28 @@
 	});
 	$effect(() => { if (tabs.length && !tabs.some(([id]) => id === c.tab)) c.tab = tabs[0][0]; });
 
-	/* Which light the page is on, for an answer that comes when it no longer is.
-	 * Not the props themselves: they are read from the route, which by then may
-	 * name no light at all. */
-	let shown = "";
+	/* What runs on after the page has been left must not read `ieee` and `ep`: they
+	 * come from the route, which by then may name no light at all. */
+	let left = false;
+	let retry: ReturnType<typeof setTimeout> | undefined;
 	const curveSaver = saver(400), mixSaver = saver(400);
-	$effect(() => {
-		shown = `${ieee}/${ep}`;
-		return () => { shown = ""; curveSaver.flush(); mixSaver.flush(); };
-	});
+	onDestroy(() => { left = true; clearTimeout(retry); curveSaver.flush(); mixSaver.flush(); });
 
-	/* `loaded` names the light whose curves are here, and nothing is edited or
-	 * saved before that: a save writes both curves, so one made without having
-	 * read them would erase what the light has. */
-	const ready = $derived(c.loaded === `${ieee}/${ep}`);
+	/* The light's curves are here. Nothing is edited or saved before that: a save
+	 * writes both, so one made without having read them would erase what the light
+	 * has. */
+	let ready = $state(false);
 	const present = $derived(!!e);
-	async function load(id: string, ieee: string, ep: number, complain = true) {
+	async function load(ieee: string, ep: number, complain = true) {
 		try {
 			const cs = await api(`/api/devices/${ieee}/ep/${ep}/curves`);
-			if (shown !== id) return;
 			c.level = cs.level ? cs.level.points : null;
 			c.path = cs.chroma ? cs.chroma.stops : null;
-			c.loaded = id;
+			ready = true;
 		} catch (err: any) {
-			if (shown !== id) return;
+			if (left) return;
 			if (complain) toast(err.message);
-			setTimeout(() => { if (shown === id) load(id, ieee, ep, false); }, 3000);
+			retry = setTimeout(() => load(ieee, ep, false), 3000);
 			return;
 		}
 		/* The other lamps in this light's groups, so their ramps can be drawn behind
@@ -130,21 +127,19 @@
 		}
 		const pc: { name: string; points: Point[] }[] = [];
 		for (const m of peers.slice(0, 6)) {
+			if (left) return;
 			try {
 				const r = await api(`/api/devices/${m.ieee}/ep/${m.ep}/curves`);
 				pc.push({ name: m.name, points: r.level ? r.level.points : [[1, 1], [100, 100]] });
 			} catch { /* a peer we cannot read simply is not drawn */ }
 		}
-		if (shown === id) c.peers = pc;
+		c.peers = pc;
 	}
+	let asked = false;
 	$effect(() => {
-		const id = `${ieee}/${ep}`, at = [ieee, ep] as const;
-		if (!present || node) return;
-		untrack(() => {
-			if (c.loaded === id) return;
-			c.loaded = ""; c.level = null; c.path = null; c.peers = []; c.sel = 0;
-			load(id, ...at);
-		});
+		if (!present || node || asked) return;
+		asked = true;
+		load(ieee, ep);
 	});
 
 	const ensureLevel = () => (c.level ??= defaultLevel());
@@ -157,14 +152,13 @@
 	 * the light is the record of it. */
 	function saveCurves() {
 		if (!ready) return;
-		/* This light's, whichever the page shows when the wait is over. */
 		const at = { ieee, ep }, path = `/api/devices/${ieee}/ep/${ep}`;
 		const body = {
 			level: c.level ? { points: $state.snapshot(c.level) } : null,
 			chroma: c.path ? { stops: $state.snapshot(c.path) } : null,
 		};
 		const epoch = getOffEpoch();
-		curveSaver.put(path, async () => {
+		curveSaver.put(async () => {
 			try {
 				await post(`${path}/curves`, body);
 				const now = findEp(at.ieee, at.ep);
@@ -268,7 +262,7 @@
 		const id = d?.id;
 		if (id == null) return;
 		const body: Wiring = { mix: "custom", mix_curves: curvesToJson($state.snapshot(mix.curves)) };
-		mixSaver.put(`${id}`, () => saveWiring(body, undefined, id));
+		mixSaver.put(() => saveWiring(body, undefined, id));
 	}
 	/* Drawn curves start where the formula was, so choosing them changes nothing
 	 * until a point is moved. */

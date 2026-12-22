@@ -1906,6 +1906,7 @@ void release_unlisted()
     s_bound_node = kUndefinedNodeId;
 }
 
+/* From s_disc, which is there until its own event drops it. */
 void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
 {
     /* The pairing may have timed out during the read, and another begun: that one
@@ -1913,20 +1914,21 @@ void on_discovered(NodeId node, CHIP_ERROR err, int lamps, int remotes)
     portENTER_CRITICAL(&s_mux);
     const bool current = s_p.state == MCTL_PAIR_RUNNING && s_p.node == node;
     portEXIT_CRITICAL(&s_mux);
-    const uint8_t fabric = s_disc ? s_disc->lamp_fabric : s_lamp_fabric;
     if (node == s_bound_node) {
         s_bound_node = kUndefinedNodeId;
     }
     if (err != CHIP_NO_ERROR || (lamps == 0 && remotes == 0)) {
-        if (current && err != CHIP_NO_ERROR) {
-            fail("could not read the device's endpoints", err);
-        } else if (current) {
-            finish(MCTL_PAIR_FAILED, s_disc && s_disc->full ? "this box has no room for another Matter device"
-                                                            : "that device has no light or switch on it");
+        if (current) {
+            if (err != CHIP_NO_ERROR) {
+                fail("could not read the device's endpoints", err);
+            } else {
+                finish(MCTL_PAIR_FAILED, s_disc->full ? "this box has no room for another Matter device"
+                                                      : "that device has no light or switch on it");
+            }
         }
         /* Paired, and not listed here: it is told to forget us again rather than
          * left with a fabric in its table that nobody uses. */
-        mctl_release_node(node, fabric);
+        mctl_release_node(node, s_disc->lamp_fabric);
         return;
     }
     if (!current) {

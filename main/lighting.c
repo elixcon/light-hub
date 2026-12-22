@@ -664,29 +664,6 @@ static bool endpoint_is_dark(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep,
                               esp_timer_get_time());
 }
 
-/* See zbc_believed_on. A wired light's state is its own and never lags; it
- * goes through the same rule because its commands are recorded the same way.
- * `e` is one of `dev`'s endpoints. */
-static int endpoint_lit(const zbc_device_t *dev, const zbc_endpoint_t *e)
-{
-    bool    sent_off;
-    int64_t sent_us;
-    sent_belief(dev->ieee, e->ep, &sent_off, &sent_us);
-    const uint16_t matter = zbc_mlight_id_from_ieee(dev->ieee);
-    const bool     there  = matter ? !mctl_gone(matter) : dev->online;
-    return zbc_believed_on(e->on_off, e->on_off_s, there, sent_off, sent_us, esp_timer_get_time());
-}
-
-const zbc_endpoint_t *lighting_find_endpoint(const zbc_device_t *dev, uint8_t ep)
-{
-    for (int i = 0; i < dev->ep_count; i++) {
-        if (dev->eps[i].ep == ep) {
-            return &dev->eps[i];
-        }
-    }
-    return NULL;
-}
-
 /* Which of the three transports a light is behind. The one test, so a fourth
  * cannot be added in one place and forgotten in another. */
 typedef enum {
@@ -705,6 +682,29 @@ static light_kind_t light_kind(const uint8_t ieee[ZBC_IEEE_LEN], uint16_t *id)
     n = zbc_mlight_id_from_ieee(ieee);
     *id = n;
     return n ? LIGHT_MATTER : LIGHT_ZIGBEE;
+}
+
+/* See zbc_believed_on. A wired light's state is its own and never lags; it
+ * goes through the same rule because its commands are recorded the same way.
+ * `e` is one of `dev`'s endpoints. */
+static int endpoint_lit(const zbc_device_t *dev, const zbc_endpoint_t *e)
+{
+    bool    sent_off;
+    int64_t sent_us;
+    sent_belief(dev->ieee, e->ep, &sent_off, &sent_us);
+    uint16_t   id;
+    const bool there = light_kind(dev->ieee, &id) == LIGHT_MATTER ? !mctl_gone(id) : dev->online;
+    return zbc_believed_on(e->on_off, e->on_off_s, there, sent_off, sent_us, esp_timer_get_time());
+}
+
+const zbc_endpoint_t *lighting_find_endpoint(const zbc_device_t *dev, uint8_t ep)
+{
+    for (int i = 0; i < dev->ep_count; i++) {
+        if (dev->eps[i].ep == ep) {
+            return &dev->eps[i];
+        }
+    }
+    return NULL;
 }
 
 /* A Matter lamp's row as a Zigbee lamp of the same abilities would have it: the

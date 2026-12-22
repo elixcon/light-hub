@@ -403,7 +403,7 @@ const char *const ACCESS_NAMES[] = { "locked", "setup", "open", "failsafe" };
  * purpose: the person on its network is within Wi-Fi range of the board, the
  * captive-portal browsers phones open throw cookies away, and a lock on the one
  * page that gets the box onto a network would be a lock on the only way back.
- * Range is not permission for everything, though: see setup_stranger. */
+ * Range is not permission for everything, though: see guarded_key. */
 access_mode_t access_mode(void)
 {
     if (wifi_manager_mode() == WIFI_MGR_MODE_AP) {
@@ -421,10 +421,9 @@ access_mode_t access_mode(void)
 /* A caller let in by the hotspot alone, on a coordinator that has keys. The
  * hotspot also comes up by itself, when the network is missing after a power cut,
  * so what would outlast it is refused: a key made there opens the coordinator
- * later, on the household's network. The routes that hand one out, take one away
- * or replace the table ask this. Five presses on a button let the caller in, as
- * they do on a network. */
-bool setup_stranger(httpd_req_t *req)
+ * later, on the household's network. Five presses on a button let the caller in,
+ * as they do on a network. */
+static bool setup_stranger(httpd_req_t *req)
 {
     return access_mode() == ACCESS_SETUP && !auth_open() && auth_failsafe_left_s() == 0 &&
            auth_http_presented_key(req, NULL, NULL) == 0;
@@ -453,6 +452,16 @@ esp_err_t guarded(httpd_req_t *req)
     const esp_err_t err = ((route_fn_t)req->user_ctx)(req);
     heap_watch_request_end(req);
     return err;
+}
+
+/* guarded() for the routes that hand out a key, take one away or replace the
+ * table: being in range of the hotspot is not enough for them. */
+esp_err_t guarded_key(httpd_req_t *req)
+{
+    if (setup_stranger(req)) {
+        return send_error(req, "401 Unauthorized", "this needs a key, as the coordinator has one");
+    }
+    return guarded(req);
 }
 
 /* The three routes a locked caller reaches, measured like the guarded ones. */
