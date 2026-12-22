@@ -210,10 +210,14 @@ agreement or after `PENDING_TTL_MS`.
 
 The stack takes a router for a neighbour only while its Link Status broadcasts arrive, and Wi-Fi hides
 many. After four missed in a row it sends that lamp nothing until one gets through (56 s with every
-broadcast lost), and once, after an update, it sent nothing until the first had. `near_work` in `zb_coordinator.c` looks at the neighbour table every five seconds: one
-that has acknowledged a frame of ours at the MAC within 15 s (`radio_coex_acked_ago_us`) has its age
-set back, any other is asked something small first (`test_near`). It uses `ezb_nwk_set_neighbor_info`,
-a certification utility of the library: recheck it on an upgrade.
+broadcast lost), and once, after an update, it sent nothing until the first had. `near_work` in
+`zb_coordinator.c` looks at the neighbour table every five seconds: one that has acknowledged a frame
+of ours at the MAC within 15 s (`radio_coex_acked_ago_us`) has its age set back, any other is asked
+something small first (`test_near`). A neighbour without an outgoing cost is given one only in the
+first minute after a start: later it means that the lamp does not hear the hub, and the stack must
+route round. `neighbour_set_locked` uses `ezb_nwk_set_neighbor_info`, a certification utility of the
+library, which also fixes the link quality of every later frame from that device in the MAC filter;
+`mac_filter_remove_lqa`, in none of the library's headers, undoes that. Recheck both on an upgrade.
 
 ### Commands go through a per-endpoint gate
 

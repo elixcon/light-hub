@@ -11,6 +11,7 @@
 #include "near.inc"
 
 #define S 1000000LL
+#define UP (3600 * S)     /* long after the start */
 
 static int checks, failures;
 
@@ -84,18 +85,20 @@ int main(void)
     ago = acks_ago_us(rows, 0x9119, round + S);
     check(ago > 3 * S - 5000 && ago < 3 * S + 5000, "the clock going round changes nothing");
 
-    check(near_decide(0, 3, 0) == ZBC_NEAR_LEAVE && near_decide(1, 3, -1) == ZBC_NEAR_LEAVE,
+    check(near_decide(0, 3, 0, UP) == ZBC_NEAR_LEAVE && near_decide(1, 3, -1, UP) == ZBC_NEAR_LEAVE,
           "one Link Status missed is nothing");
-    check(near_decide(2, 3, S) == ZBC_NEAR_KEEP && near_decide(3, 3, ZBC_NEAR_FRESH_US) == ZBC_NEAR_KEEP,
+    check(near_decide(2, 3, S, UP) == ZBC_NEAR_KEEP && near_decide(3, 3, ZBC_NEAR_FRESH_US, UP) == ZBC_NEAR_KEEP,
           "one that acknowledges is kept");
-    check(near_decide(2, 3, -1) == ZBC_NEAR_ASK && near_decide(3, 7, ZBC_NEAR_FRESH_US + 1) == ZBC_NEAR_ASK,
+    check(near_decide(2, 3, -1, UP) == ZBC_NEAR_ASK && near_decide(3, 7, ZBC_NEAR_FRESH_US + 1, UP) == ZBC_NEAR_ASK,
           "one not heard from is asked");
-    check(near_decide(3, 0, -1) == ZBC_NEAR_LEAVE && near_decide(3, 0, 60 * S) == ZBC_NEAR_LEAVE,
+    check(near_decide(3, 0, -1, UP) == ZBC_NEAR_LEAVE && near_decide(3, 0, 60 * S, UP) == ZBC_NEAR_LEAVE,
           "one the stack has given up, and silent, is left to it");
-    check(near_decide(3, 0, S) == ZBC_NEAR_KEEP, "given up but acknowledging, it is taken back");
-    check(near_decide(0, 0, -1) == ZBC_NEAR_TRY && near_decide(2, 0, -1) == ZBC_NEAR_TRY,
+    check(near_decide(3, 0, S, UP) == ZBC_NEAR_KEEP, "given up but acknowledging, it is taken back");
+    check(near_decide(0, 0, -1, 0) == ZBC_NEAR_TRY && near_decide(2, 0, -1, 45 * S) == ZBC_NEAR_TRY,
           "one not heard of since the restart is tried");
-    check(near_decide(0, 0, S) == ZBC_NEAR_KEEP, "and kept once it acknowledges");
+    check(near_decide(0, 0, -1, UP) == ZBC_NEAR_LEAVE && near_decide(2, 0, 60 * S, UP) == ZBC_NEAR_LEAVE,
+          "later, one that says it does not hear us is not sent to directly");
+    check(near_decide(0, 0, S, UP) == ZBC_NEAR_KEEP, "and kept once it acknowledges");
 
     /* A lamp whose power goes: asked while it ages, then left alone, and never
      * kept. Looks every 5 s, a period every 15 s, given up after age 3. */
@@ -103,12 +106,21 @@ int main(void)
     for (int t = 0; t < 600; t += 5) {
         const int     periods = t / 15;
         const uint8_t age     = (uint8_t)(periods > 3 ? 3 : periods);
-        const zbc_near_t d    = near_decide(age, periods > 3 ? 0 : 3, t * S);
+        const zbc_near_t d    = near_decide(age, periods > 3 ? 0 : 3, t * S, UP);
         asked += d == ZBC_NEAR_ASK;
         kept += d == ZBC_NEAR_KEEP && periods > 1;
     }
     check(asked > 0 && asked <= 6, "a lamp without power is asked a few times");
     check(kept == 0, "and not kept");
+
+    /* The library's own steps (nwk_lqa_2_cost, esp-zigbee-lib 2.1.1). */
+    const struct { uint8_t lqi, cost; } lc[] = {
+        { 0, 7 }, { 16, 7 }, { 17, 6 }, { 32, 6 }, { 33, 5 }, { 64, 5 }, { 65, 4 }, { 96, 4 },
+        { 97, 3 }, { 128, 3 }, { 129, 2 }, { 192, 2 }, { 193, 1 }, { 255, 1 },
+    };
+    for (size_t i = 0; i < sizeof(lc) / sizeof(lc[0]); i++) {
+        check(near_lqi_cost(lc[i].lqi) == lc[i].cost, "link cost");
+    }
 
     if (failures) {
         printf("\n%d of %d checks failed\n", failures, checks);
