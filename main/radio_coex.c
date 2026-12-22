@@ -15,6 +15,7 @@
 #include "hal/ieee802154_ll.h"
 /* The driver's own, from its private include directory (main/CMakeLists.txt):
  * the phase names and the prototype __wrap_ieee802154_set_txrx_pti must match. */
+#include "esp_ieee802154_dev.h"
 #include "esp_ieee802154_util.h"
 
 #if CONFIG_IEEE802154_TXRX_STATISTIC
@@ -45,6 +46,97 @@ static volatile uint32_t s_tx_coex;
 static volatile uint32_t s_tx_cca_busy;
 static volatile uint32_t s_tx_other;
 static volatile uint32_t s_rx;
+
+/* >>> host-test region: acks <<< */
+/* When each short address last acknowledged a frame of ours itself, for
+ * radio_coex_acked_ago_us. The one longest ago gives way to a new one. */
+#define ACK_ROWS 32
+typedef struct {
+    uint32_t at;           /* esp_timer time in units of 1.024 ms, never 0 */
+    uint16_t addr;
+} ack_row_t;
+
+static IRAM_ATTR void acks_note(ack_row_t rows[ACK_ROWS], const uint8_t *frame, int64_t now_us)
+{
+    /* Ack requested, and a short destination: length, frame control (2),
+     * sequence, PAN (2), destination (2). */
+    if (frame[0] < 9 || !(frame[1] & 0x20) || ((frame[2] >> 2) & 3) != 2) {
+        return;
+    }
+    const uint16_t addr = (uint16_t)(frame[6] | frame[7] << 8);
+    const uint32_t now  = (uint32_t)(now_us >> 10) | 1u;
+    int            row  = 0;
+    for (int i = 0; i < ACK_ROWS; i++) {
+        if (rows[i].at && rows[i].addr == addr) {
+            row = i;
+            break;
+        }
+        if (!rows[i].at || (rows[row].at && now - rows[i].at > now - rows[row].at)) {
+            row = i;
+        }
+    }
+    rows[row].addr = addr;
+    rows[row].at   = now;
+}
+
+/* -1 when it never has, as far as the table knows. */
+static int64_t acks_ago_us(const ack_row_t rows[ACK_ROWS], uint16_t addr, int64_t now_us)
+{
+    for (int i = 0; i < ACK_ROWS; i++) {
+        if (rows[i].at && rows[i].addr == addr) {
+            const uint32_t gone = ((uint32_t)(now_us >> 10) | 1u) - rows[i].at;
+            return (int64_t)gone << 10;
+        }
+    }
+    return -1;
+}
+/* >>> end host-test region: acks <<< */
+
+/* Written by the radio ISR, under s_mux. */
+static ack_row_t s_acks[ACK_ROWS];
+
+/* >>> host-test region: listen-window <<< */
+/* The listening window after a send - see radio_coex.h. 25 ms holds a device's
+ * four tries, about 20 ms. Windows may take a fifth of the time, with half a
+ * second saved up for a burst: a room's worth of commands. A window that
+ * overlaps the last one is charged only for what it adds. */
+#define LISTEN_WINDOW_US  25000U
+#define LISTEN_SHARE      5U          /* one part in this many */
+#define LISTEN_CREDIT_US  500000U
+
+typedef struct {
+    int64_t  until_us;    /* the window's end; 0 or past while none is open */
+    int64_t  at_us;       /* when the credit was last worked out */
+    uint32_t credit_us;
+} listen_t;
+
+/* False when the share is used up: a window already open keeps its end. */
+static IRAM_ATTR bool listen_open(listen_t *w, int64_t now)
+{
+    const int64_t gone = now - w->at_us;
+    /* 32-bit from here on, for the radio ISR's sake. */
+    const uint32_t earned = gone >= (int64_t)LISTEN_CREDIT_US * LISTEN_SHARE
+                                ? LISTEN_CREDIT_US : (uint32_t)gone / LISTEN_SHARE;
+    w->at_us     = now;
+    w->credit_us = w->credit_us + earned > LISTEN_CREDIT_US ? LISTEN_CREDIT_US : w->credit_us + earned;
+
+    const uint32_t open = w->until_us > now ? (uint32_t)(w->until_us - now) : 0;
+    const uint32_t cost = LISTEN_WINDOW_US > open ? LISTEN_WINDOW_US - open : 0;
+    if (cost > w->credit_us) {
+        return false;
+    }
+    w->credit_us -= cost;
+    w->until_us   = now + LISTEN_WINDOW_US;
+    return true;
+}
+/* >>> end host-test region: listen-window <<< */
+
+/* Written by the radio ISR and the esp_timer task, under s_mux. */
+static listen_t            s_listen;
+static bool                s_listen_armed;
+static esp_timer_handle_t  s_listen_timer;
+static volatile uint32_t   s_listen_opened;
+static volatile uint32_t   s_listen_capped;
 
 /* Each counter is cleared right after it is read, so a count that lands in
  * between is lost - a window of two register accesses. The driver clears one
@@ -82,6 +174,61 @@ static void fold_cb(void *arg)
     portEXIT_CRITICAL(&s_mux);
 }
 
+void __wrap_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene);
+
+/* esp_timer task: a spinlock and the priority, nothing blocking. The window has
+ * been moved on when something was sent since. The driver is told only while it
+ * listens: in any other phase it sets the listening priority itself once it is
+ * back, and a send must not be put down to it. */
+static void listen_end_cb(void *arg)
+{
+    (void)arg;
+    portENTER_CRITICAL(&s_mux);
+    const int64_t left = s_listen.until_us - esp_timer_get_time();
+    if (left <= 0 || esp_timer_start_once(s_listen_timer, (uint64_t)left) != ESP_OK) {
+        s_listen.until_us = 0;
+        s_listen_armed    = false;
+        if (s_on && ieee802154_get_state() == IEEE802154_STATE_RX) {
+            __wrap_ieee802154_set_txrx_pti(IEEE802154_SCENE_RX);
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+}
+
+int64_t radio_coex_acked_ago_us(uint16_t short_addr)
+{
+    portENTER_CRITICAL(&s_mux);
+    const int64_t ago = acks_ago_us(s_acks, short_addr, esp_timer_get_time());
+    portEXIT_CRITICAL(&s_mux);
+    return ago;
+}
+
+/* Radio ISR, a frame of ours sent and acknowledged. The driver goes back to
+ * listening right after this, and __wrap_ieee802154_set_txrx_pti then finds the
+ * window open. Without a timer to end it there is no window: a listening
+ * priority left high cuts Wi-Fi off for good. */
+static IRAM_ATTR void listen_after(const uint8_t *frame)
+{
+    /* Frame control, bit 5: an ack was asked for, so it went to one device.
+     * Nobody answers a broadcast within milliseconds. */
+    if (!s_listen_timer || !(frame[1] & 0x20)) {
+        return;
+    }
+    portENTER_CRITICAL_ISR(&s_mux);
+    if (!listen_open(&s_listen, esp_timer_get_time())) {
+        s_listen_capped++;
+    } else {
+        s_listen_opened++;
+        if (!s_listen_armed) {
+            s_listen_armed = esp_timer_start_once(s_listen_timer, LISTEN_WINDOW_US) == ESP_OK;
+            if (!s_listen_armed) {
+                s_listen.until_us = 0;
+            }
+        }
+    }
+    portEXIT_CRITICAL_ISR(&s_mux);
+}
+
 void radio_coex_start(void)
 {
     /* What the counters hold from before is not ours to count. */
@@ -91,6 +238,13 @@ void radio_coex_start(void)
     s_on = true;
     portEXIT_CRITICAL(&s_mux);
 
+    if (!s_listen_timer) {
+        const esp_timer_create_args_t args = { .callback = listen_end_cb, .name = "radio_listen" };
+        if (esp_timer_create(&args, &s_listen_timer) != ESP_OK) {
+            ESP_LOGE(TAG, "Could not create the listening window's timer");
+            s_listen_timer = NULL;
+        }
+    }
     if (!s_timer) {
         const esp_timer_create_args_t args = { .callback = fold_cb, .name = "radio_coex" };
         if (esp_timer_create(&args, &s_timer) != ESP_OK) {
@@ -123,6 +277,9 @@ void radio_coex_get_stats(radio_coex_stats_t *out)
     out->tx_ack_coex = s_total[HW_TX_ACK];
     portEXIT_CRITICAL(&s_mux);
 
+    out->listen_opened = s_listen_opened;
+    out->listen_capped = s_listen_capped;
+
     out->tx_done     = s_tx_done;
     out->tx_no_ack   = s_tx_no_ack;
     out->tx_bad_ack  = s_tx_bad_ack;
@@ -148,6 +305,10 @@ IRAM_ATTR void __wrap_esp_ieee802154_transmit_done(const uint8_t *frame, const u
                                                    esp_ieee802154_frame_info_t *ack_frame_info)
 {
     s_tx_done++;
+    portENTER_CRITICAL_ISR(&s_mux);
+    acks_note(s_acks, frame, esp_timer_get_time());
+    portEXIT_CRITICAL_ISR(&s_mux);
+    listen_after(frame);
     __real_esp_ieee802154_transmit_done(frame, ack, ack_frame_info);
 }
 
@@ -165,12 +326,18 @@ IRAM_ATTR void __wrap_esp_ieee802154_transmit_failed(const uint8_t *frame, esp_i
 
 void __real_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene);
 
+/* >>> host-test region: radio-pti <<< */
 /* The send priority - see radio_coex.h. Called by the driver whenever it
- * changes phase, from the radio ISR as often as not. Only the send phase is
- * raised; every other phase is the driver's own, and the driver sets the
- * listening phase again once a send has finished, so nothing here puts it
- * back. A timed send (IEEE802154_SCENE_TX_AT) is left alone: Zigbee makes
- * none. */
+ * changes phase, from the radio ISR as often as not. The send phase is raised,
+ * and listening while a window after a send is open; every other phase is the
+ * driver's own, and the driver sets the listening phase again once a send has
+ * finished. A timed send (IEEE802154_SCENE_TX_AT) is left alone: Zigbee makes
+ * none.
+ *
+ * The acknowledgement of a frame taken in has a priority of its own, which the
+ * driver sets once, to middle, when it starts. It goes up and down with the
+ * window: a frame that came in only because listening bid high would otherwise
+ * lose the antenna before it is acknowledged, and be sent again. */
 IRAM_ATTR void __wrap_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene)
 {
     /* An energy scan sets the listening phase too, and at the listening level an
@@ -181,9 +348,18 @@ IRAM_ATTR void __wrap_ieee802154_set_txrx_pti(ieee802154_txrx_scene_t txrx_scene
         esp_coex_ieee802154_txrx_pti_set(IEEE802154_HIGH);
         return;
     }
+    if (txrx_scene == IEEE802154_SCENE_RX) {
+        const bool window = s_listen.until_us > esp_timer_get_time();
+        esp_coex_ieee802154_ack_pti_set(window ? IEEE802154_HIGH : IEEE802154_MIDDLE);
+        if (window) {
+            esp_coex_ieee802154_txrx_pti_set(IEEE802154_HIGH);
+            return;
+        }
+    }
     if (txrx_scene == IEEE802154_SCENE_TX || txrx_scene == IEEE802154_SCENE_TX_AT) {
         esp_coex_ieee802154_txrx_pti_set(IEEE802154_MIDDLE);
         return;
     }
     __real_ieee802154_set_txrx_pti(txrx_scene);
 }
+/* >>> end host-test region: radio-pti <<< */

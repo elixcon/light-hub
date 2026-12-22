@@ -206,6 +206,19 @@ device has been gone for less than `ZBC_UNREACH_OUTAGE_US`; after that it is one
 mirrors this in `web/src/lib/state.svelte.ts`: an optimistic `pending` value clears on exact
 agreement or after `PENDING_TTL_MS`.
 
+### A neighbour that acknowledges is there
+
+The stack takes a router for a neighbour only while its Link Status broadcasts arrive, and Wi-Fi hides
+many. After four missed in a row it sends that lamp nothing until one gets through (56 s with every
+broadcast lost), and once, after an update, it sent nothing until the first had. `near_work` in
+`zb_coordinator.c` looks at the neighbour table every five seconds: one that has acknowledged a frame
+of ours at the MAC within 15 s (`radio_coex_acked_ago_us`) has its age set back, any other is asked
+something small first (`test_near`). A neighbour without an outgoing cost is given one only in the
+first minute after a start: later it means that the lamp does not hear the hub, and the stack must
+route round. `neighbour_set_locked` uses `ezb_nwk_set_neighbor_info`, a certification utility of the
+library, which also fixes the link quality of every later frame from that device in the MAC filter;
+`mac_filter_remove_lqa`, in none of the library's headers, undoes that. Recheck both on an upgrade.
+
 ### Commands go through a per-endpoint gate
 
 Every state-changing Zigbee command is a `zbc_cmd_t` that passes through a gate with two channels
@@ -309,7 +322,13 @@ old divider.
 ### Shared radio
 
 Wi-Fi and Zigbee share one antenna. `esp_coex_wifi_i154_enable()` must be called (the updater
-calls it too). Leave the 802.15.4 coexistence priorities at their defaults, and keep
+calls it too). Leave the 802.15.4 coexistence priorities at their defaults outside `radio_coex.c`:
+listening raised for good cuts Wi-Fi off until a restart. That file raises them for a send, an energy
+scan, and 25 ms of listening after each acknowledged Zigbee send, when the answer is due, together
+with the acknowledgement of what comes in then: raised alone, listening takes in frames that Wi-Fi
+does not let the hub acknowledge, and the device repeats them. Those windows are capped at a fifth
+of the time (`listen_open`, host-tested by `test_listen`), and without a timer to end one it does not
+open. Keep
 `CONFIG_ESP_PHY_RF_CAL_FULL`, channels 1-13 and `CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP`.
 `docs/development.md` explains each one.
 

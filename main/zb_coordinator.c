@@ -13,9 +13,7 @@
 
 #include "esp_zigbee.h"
 #include "ezbee/aps.h"
-#if CONFIG_ZBC_WLED
-#include "ezbee/test_utils.h"   /* ezb_nwk_set_neighbor_info - see ent_keep_neighbour_locked */
-#endif
+#include "ezbee/test_utils.h"   /* ezb_nwk_set_neighbor_info - see neighbour_set_locked */
 #include "ezbee/zha.h"
 #include "ezbee/zcl/cluster/groups.h"
 #include "ezbee/zcl/cluster/ota_upgrade.h"
@@ -209,6 +207,8 @@ static struct {
     uint32_t cmd_retried_later; /* an undelivered command said again later - ZBC_LATER_TRIES */
     uint32_t went_quiet;        /* a lamp stopped answering; state marked unknown */
     uint32_t corrections;       /* a lamp was somewhere it was not asked to be */
+    uint32_t links_kept;        /* near_work: ages set back, and neighbours asked */
+    uint32_t links_asked;
     uint32_t gate_timeouts;     /* a confirmation never arrived at all */
     uint32_t slots_short;       /* more endpoints in flight than slots; see ZBC_COMMAND_SLOTS */
     uint32_t frames_heard;      /* frames devices sent of their own accord; see note_link */
@@ -248,6 +248,8 @@ static uint8_t formation_channel(void)
 static int64_t  s_permit_deadline_us;
 static esp_timer_handle_t s_retry_timer;
 static esp_timer_handle_t s_refresh_timer;
+static esp_timer_handle_t s_near_timer;
+static int64_t s_near_from_us;   /* when the network came up; set before the timer starts */
 static ezb_bdb_comm_mode_mask_t s_retry_mode;
 /* A formation the stack reported as failed, to be started again at once rather
  * than counted as another quiet wait - see retry_work. */
@@ -1264,7 +1266,7 @@ static void neighbour_table_result(const ezb_zdo_nwk_mgmt_lqi_req_result_t *resu
         /* Link quality: a lamp that answers only sometimes is usually a radio
          * fault, not a software one. */
         ESP_LOGI(TAG, "Neighbour 0x%04x lqa %u/255%s", n->nwk_addr, n->lqa,
-                 n->lqa < 100 ? " - weak, expect dropped commands" : "");
+                 n->lqa <= 64 ? " - weak, expect dropped commands" : "");
         /* Also on the device row, so the API can report it. */
         device_db_set_lqa(ieee, n->lqa);
         /* The same fact the announcement carries, for a device that joined
@@ -4054,6 +4056,7 @@ static void channel_work(void);
 static void survey_work(void);
 static void settle_work(void);
 static void grad_work(void);
+static void near_work(void);
 
 /* ------------------------------------------------ the worker task
  *
@@ -4077,6 +4080,10 @@ static void grad_work(void);
 #define ZBC_WORK_OTA_WAIT   (1u << 11)
 #define ZBC_WORK_OTA_NOTIFY (1u << 12)
 #define ZBC_WORK_GRAD       (1u << 13)
+#define ZBC_WORK_NEAR       (1u << 14)
+
+/* How often the neighbours are looked at - see near_work. */
+#define ZBC_NEAR_CHECK_US   (5 * 1000000ULL)
 
 static TaskHandle_t s_work_task;
 
@@ -4143,6 +4150,7 @@ static bool ota_q_pop(zbc_ota_req_t *out)
 static void channel_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_CHANNEL); }
 static void survey_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_SURVEY); }
 static void grad_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_GRAD); }
+static void near_timer_cb(void *arg) { (void)arg; work_post(ZBC_WORK_NEAR); }
 
 /* A device heard from with no endpoints on record: a remote whose interrogation
  * missed because it had gone back to sleep. Having just sent something, it is
@@ -4824,6 +4832,8 @@ static void zb_work_task(void *arg)
         if (bits & ZBC_WORK_OTA_WAIT)   { ota_wait_timeout_work(); }
         if (bits & ZBC_WORK_OTA_NOTIFY) { ota_auto_notify_work(); }
         if (bits & ZBC_WORK_RETRY)      { retry_work(); }
+        /* First: what follows is sent over the links it looks after. */
+        if (bits & ZBC_WORK_NEAR)       { near_work(); }
         if (bits & ZBC_WORK_SETTLE)     { settle_work(); }
         if (bits & ZBC_WORK_REFRESH)    { refresh_work(); }
         if (bits & ZBC_WORK_ANNOUNCE)   { announce_work(); }
@@ -6540,6 +6550,7 @@ static portMUX_TYPE       s_move_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t            s_move_update_id;
 static uint8_t            s_move_tries;
 static int64_t            s_move_asked_us;   /* the coordinator's last request to itself */
+static bool               s_move_tell_thread; /* OpenThread was too busy to be told of the move */
 static esp_timer_handle_t s_channel_timer;
 
 static bool survey_busy(void);
@@ -6669,7 +6680,7 @@ esp_err_t zb_move_channel(uint8_t channel)
     s_move_asked_us  = esp_timer_get_time();
     /* Keep Thread locked to Zigbee: schedule a Pending Dataset switch with a
      * matching ~8.5 s delay and open the radio mux transition window. */
-    thread_mgr_migrate_channel(channel, 8500);
+    s_move_tell_thread = thread_mgr_migrate_channel(channel, 8500) == ESP_ERR_TIMEOUT;
     move_set(ZB_MOVE_ANNOUNCED, from, channel, false);
     esp_timer_stop(s_channel_timer);
     esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
@@ -6687,10 +6698,21 @@ static void channel_work(void)
     if (m.state != ZB_MOVE_ANNOUNCED && m.state != ZB_MOVE_MOVING) {
         return;
     }
-
     esp_zigbee_lock_acquire(portMAX_DELAY);
     const uint8_t now = ezb_nwk_get_current_channel();
     esp_zigbee_lock_release();
+    /* Untold, Thread would stay where it is, and the radio with it: the mux
+     * lets Zigbee change channel only once Thread's move has opened the way. If
+     * the stack has changed already, the radio follows with Thread, so soon;
+     * and until Thread has been told, the move is not over. */
+    if (s_move_tell_thread) {
+        s_move_tell_thread = thread_mgr_migrate_channel(m.to, now == m.to ? 1000 : 8500) == ESP_ERR_TIMEOUT;
+        if (s_move_tell_thread && now == m.to) {
+            esp_timer_stop(s_channel_timer);
+            esp_timer_start_once(s_channel_timer, ZBC_CHANNEL_CHECK_US);
+            return;
+        }
+    }
     if (now == m.to) {
         s_net.channel  = m.to;
         s_collide_said = false;
@@ -7027,6 +7049,9 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
             }
             /* Paired devices are still out there; ask them where they stand. */
             esp_timer_start_once(s_refresh_timer, 5 * 1000000ULL);
+            s_near_from_us = esp_timer_get_time();
+            esp_timer_start_periodic(s_near_timer, ZBC_NEAR_CHECK_US);
+            work_post(ZBC_WORK_NEAR);
         }
         break;
     }
@@ -7046,6 +7071,8 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
              * interrogations and the colour re-reads all run off this timer, and
              * the devices paired in the first boot after forming need them most. */
             esp_timer_start_once(s_refresh_timer, 5 * 1000000ULL);
+            s_near_from_us = esp_timer_get_time();
+            esp_timer_start_periodic(s_near_timer, ZBC_NEAR_CHECK_US);
         } else {
             ESP_LOGW(TAG, "Failed to form network with status(0x%02x), retrying", status);
             s_formation_failed = true;
@@ -7699,6 +7726,164 @@ esp_err_t zb_level_stop(const uint8_t ieee[ZBC_IEEE_LEN], uint8_t ep)
     return err;
 }
 
+/* ------------------------------------------- neighbours that are still there
+ *
+ * The stack takes a router for a neighbour only while its Link Status arrives:
+ * a broadcast every 15 s, sent once, and Wi-Fi has the antenna for a good part
+ * of the time. After the fourth in a row that is missed it takes the link for
+ * broken, drops the route and holds every frame to that lamp until a route
+ * discovery succeeds or a Link Status gets through - 1.5 s at best, 20 s seen,
+ * with the lamp answering every read up to then. With its broadcasts thrown away
+ * on purpose for 80 s: 48 reads failed without this, none of 509 with it
+ * (2026-12-21).
+ *
+ * What the stack leaves out is that the lamp acknowledges our frames all the
+ * while. So a neighbour that is two behind and has acknowledged one lately has
+ * its age set back. One that has not been sent anything is asked something
+ * small, and its acknowledgement counts at the next look. A lamp without power
+ * acknowledges nothing and ages out as before.
+ *
+ * After a restart it can be the same the other way round: the stack has a lamp
+ * in its table, but no cost for the way to it, and sends it nothing until a Link
+ * Status has brought one - 32 s, seen once, after an update. Such a neighbour
+ * gets the cost of the way back for the time being, and is asked. Only in the
+ * first minute: later, no cost is what the lamp's own Link Status says when it
+ * does not hear us, and the stack is right to go round by another router. */
+/* >>> host-test region: near <<< */
+#define ZBC_NEAR_AGE      2                    /* Link Status periods missed */
+#define ZBC_NEAR_AGE_MAX  3                    /* where the stack's count stops */
+#define ZBC_NEAR_FRESH_US (15 * 1000000LL)     /* one period */
+#define ZBC_NEAR_START_US (60 * 1000000LL)     /* four periods from network-up */
+
+typedef enum { ZBC_NEAR_LEAVE, ZBC_NEAR_KEEP, ZBC_NEAR_ASK, ZBC_NEAR_TRY } zbc_near_t;
+
+/* The link cost a neighbour's LQI stands for, 1 (best) to 7, as Zigbee's
+ * incoming cost: what the stack works out itself (nwk_lqa_2_cost in
+ * esp-zigbee-lib 2.1.1, whose LQI scale is lower than 2.0's). */
+static uint8_t near_lqi_cost(uint8_t lqi)
+{
+    return lqi > 192 ? 1 : lqi > 128 ? 2 : lqi > 96 ? 3 : lqi > 64 ? 4 : lqi > 32 ? 5 : lqi > 16 ? 6 : 7;
+}
+
+/* `acked_us`: how long ago it acknowledged a frame of ours, -1 for never.
+ * `up_us`: how long the network has been up. `out_cost` is 0 while the stack
+ * does not use the link: at the oldest age it has given it up, and asking would
+ * only wait for the route discovery with everything else; before that the
+ * neighbour has not told of us, which only just after a start may mean that it
+ * has not had the time to. */
+static zbc_near_t near_decide(uint8_t age, uint8_t out_cost, int64_t acked_us, int64_t up_us)
+{
+    if (age < ZBC_NEAR_AGE && out_cost) {
+        return ZBC_NEAR_LEAVE;
+    }
+    if (acked_us >= 0 && acked_us <= ZBC_NEAR_FRESH_US) {
+        return ZBC_NEAR_KEEP;
+    }
+    if (!out_cost && age < ZBC_NEAR_AGE_MAX && up_us < ZBC_NEAR_START_US) {
+        return ZBC_NEAR_TRY;
+    }
+    return out_cost ? ZBC_NEAR_ASK : ZBC_NEAR_LEAVE;
+}
+/* >>> end host-test region: near <<< */
+
+/* The library's own, in none of its headers. */
+void mac_filter_remove_lqa(const ezb_extaddr_t *addr);
+
+/* Sets a neighbour's age, and its costs from what the stack last knew. The
+ * library's call does more than its name says: it enters the incoming cost in
+ * the MAC filter, a table of eight, and from then on every frame from that
+ * device is given that link quality and RSSI instead of its own, until a
+ * restart. So the entry is taken out again. ezb_nwk_set_neighbor_info is one of
+ * the library's certification utilities - pinned with the library, recheck both
+ * on an upgrade. Stack lock held. */
+static bool neighbour_set_locked(uint16_t short_addr, uint8_t age, uint8_t out_cost, uint8_t lqi)
+{
+    const uint8_t   in  = near_lqi_cost(lqi);
+    const ezb_err_t err = ezb_nwk_set_neighbor_info(short_addr, age, out_cost ? out_cost : in, in);
+    ezb_extaddr_t   ext;
+    if (ezb_address_extended_by_short(short_addr, &ext) == EZB_ERR_NONE) {
+        mac_filter_remove_lqa(&ext);
+    }
+    return err == EZB_ERR_NONE;
+}
+
+#if CONFIG_ZBC_WLED
+static bool ent_is_streaming(void);
+#else
+static inline bool ent_is_streaming(void) { return false; }
+#endif
+
+/* A read of its ZCL version, for the acknowledgement alone. Without a
+ * confirmation callback: how a lamp answers commands is not judged by this. */
+static void near_ask_locked(uint16_t short_addr, uint8_t ep)
+{
+    uint16_t                attr = 0x0000;
+    ezb_zcl_read_attr_cmd_t cmd  = {
+        .cmd_ctrl = {
+            .dst_addr   = { .addr_mode = EZB_ADDR_MODE_SHORT, .u.short_addr = short_addr },
+            .dst_ep     = ep,
+            .src_ep     = ZBC_GATEWAY_EP_ID,
+            .cluster_id = 0x0000,
+            .manuf_code = EZB_ZCL_STD_MANUF_CODE,
+        },
+        .payload = { .attr_number = 1, .attr_field = &attr },
+    };
+    if (ezb_zcl_read_attr_cmd_req(&cmd) == EZB_ERR_NONE) {
+        s_radio.links_asked++;
+    }
+}
+
+/* zb_work_task, every five seconds. */
+static void near_work(void)
+{
+    /* Collected first: the table is not changed while it is walked. */
+    static struct { uint16_t addr; uint8_t age, out, lqi; zbc_near_t what; } todo[CONFIG_ZBC_MAX_DEVICES];
+    int                     n  = 0;
+    ezb_nwk_info_iterator_t it = EZB_NWK_INFO_ITERATOR_INIT;
+    ezb_nwk_neighbor_info_t nb;
+
+    const int64_t up_us = esp_timer_get_time() - s_near_from_us;
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    while (n < CONFIG_ZBC_MAX_DEVICES && ezb_nwk_get_next_neighbor(&it, &nb) == EZB_ERR_NONE) {
+        if (nb.device_type != EZB_NWK_DEVICE_TYPE_ROUTER || nb.relationship == EZB_NWK_RELATIONSHIP_CHILD) {
+            continue;
+        }
+        const zbc_near_t what = near_decide(nb.age, nb.outgoing_cost, radio_coex_acked_ago_us(nb.short_addr), up_us);
+        if (what != ZBC_NEAR_LEAVE) {
+            todo[n].addr = nb.short_addr;
+            todo[n].age  = nb.age;
+            todo[n].out  = nb.outgoing_cost;
+            todo[n].lqi  = nb.lqi;
+            todo[n].what = what;
+            n++;
+        }
+    }
+    esp_zigbee_lock_release();
+
+    /* s_stack_started: stopped for the AP, perhaps, while the last one was paced. */
+    for (int i = 0; i < n && s_stack_started; i++) {
+        uint8_t      ieee[ZBC_IEEE_LEN];
+        zbc_device_t dev;
+        if (todo[i].what == ZBC_NEAR_KEEP) {
+            esp_zigbee_lock_acquire(portMAX_DELAY);
+            if (neighbour_set_locked(todo[i].addr, 0, todo[i].out, todo[i].lqi)) {
+                s_radio.links_kept++;
+            }
+            esp_zigbee_lock_release();
+        } else if (!ent_is_streaming() && !reach_is_gone(todo[i].addr) && device_db_ieee_by_short(todo[i].addr, ieee) &&
+                   device_db_get(ieee, &dev) && dev.ep_count > 0) {
+            /* Not into a stream: a lamp in one does not answer. */
+            esp_zigbee_lock_acquire(portMAX_DELAY);
+            if (todo[i].what == ZBC_NEAR_TRY) {
+                (void)neighbour_set_locked(todo[i].addr, todo[i].age, 0, todo[i].lqi);
+            }
+            near_ask_locked(todo[i].addr, dev.eps[0].ep);
+            esp_zigbee_lock_release();
+            vTaskDelay(pdMS_TO_TICKS(ZBC_REFRESH_PACE_MS));
+        }
+    }
+}
+
 #if CONFIG_ZBC_WLED
 
 /* ------------------------------------------------ Hue entertainment frames
@@ -7826,6 +8011,11 @@ static StaticSemaphore_t s_ent_lock_buf;
 /* The frame being sent; static so the stack can keep a pointer into it until it
  * has copied the frame, whatever it does. Only written under s_ent_lock. */
 static uint8_t           s_ent_buf[5 + ZBC_ENT_HDR_LEN + ZBC_ENT_LAMPS_MAX * ZBC_ENT_REC_LEN];
+
+static bool ent_is_streaming(void)
+{
+    return s_ent.active;
+}
 
 static void ent_lock(void)
 {
@@ -7989,13 +8179,6 @@ esp_err_t zb_ent_begin(const zb_ent_lamp_t *lamps, uint8_t n)
     return ESP_OK;
 }
 
-/* The link cost a neighbour's LQI stands for, 1 (best) to 7, as Zigbee's
- * incoming cost: what the stack would have worked out itself. */
-static uint8_t ent_lqi_cost(uint8_t lqi)
-{
-    return lqi >= 200 ? 1 : lqi >= 150 ? 2 : lqi >= 100 ? 3 : lqi >= 70 ? 5 : 7;
-}
-
 /* Keeps the first lamp a neighbour while it streams. A router stays one only
  * while its Link Status arrives (every 15 s); three periods without and the
  * stack takes the link for broken and starts a route discovery to the lamp,
@@ -8005,9 +8188,7 @@ static uint8_t ent_lqi_cost(uint8_t lqi)
  * WLED client on Wi-Fi, then the stall, once after 50 s, once after six
  * minutes). The lamp is plainly there: it acknowledges every frame at the MAC.
  * So its age is set back to 0, with the costs it had, every couple of seconds
- * while the stream runs. ezb_nwk_set_neighbor_info is one of the library's
- * certification utilities - pinned with the library, recheck on an upgrade.
- * Stack lock held. */
+ * while the stream runs. Stack lock held. */
 static void ent_keep_neighbour_locked(void)
 {
     ezb_nwk_info_iterator_t it = EZB_NWK_INFO_ITERATOR_INIT;
@@ -8017,8 +8198,7 @@ static void ent_keep_neighbour_locked(void)
             continue;
         }
         if (nb.age > 0 && nb.relationship != EZB_NWK_RELATIONSHIP_CHILD &&
-            ezb_nwk_set_neighbor_info(nb.short_addr, 0, nb.outgoing_cost ? nb.outgoing_cost : ent_lqi_cost(nb.lqi),
-                                      ent_lqi_cost(nb.lqi)) == EZB_ERR_NONE) {
+            neighbour_set_locked(nb.short_addr, 0, nb.outgoing_cost, nb.lqi)) {
             s_ent.kept_fresh++;
         }
         return;
@@ -8385,6 +8565,8 @@ void zb_get_radio_stats(zb_radio_stats_t *out)
     out->cmd_retried_later = s_radio.cmd_retried_later;
     out->went_quiet       = s_radio.went_quiet;
     out->corrections      = s_radio.corrections;
+    out->links_kept       = s_radio.links_kept;
+    out->links_asked      = s_radio.links_asked;
     out->gate_timeouts    = s_radio.gate_timeouts;
     out->slots_short      = s_radio.slots_short;
     out->frames_heard     = s_radio.frames_heard;
@@ -8551,6 +8733,7 @@ esp_err_t zb_coordinator_stop(void)
      * after boot with a neighbour scan pending. */
     esp_timer_stop(s_settle_timer);
     esp_timer_stop(s_refresh_timer);
+    esp_timer_stop(s_near_timer);
     esp_timer_stop(s_retry_timer);
     esp_timer_stop(s_announce_timer);
     esp_timer_stop(s_ota_recheck_timer);
@@ -8612,6 +8795,12 @@ esp_err_t zb_coordinator_start(void)
     };
     ESP_ERROR_CHECK(esp_timer_create(&ota_wait_args, &s_ota_wait_timer));
     zb_ota_set_callbacks(ota_data_ready_cb, ota_url_ready_cb);
+
+    const esp_timer_create_args_t near_args = {
+        .callback = near_timer_cb,
+        .name     = "zb_near",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&near_args, &s_near_timer));
 
     const esp_timer_create_args_t channel_args = {
         .callback = channel_timer_cb,

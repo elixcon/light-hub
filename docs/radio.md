@@ -105,6 +105,10 @@ cmd_retried_later  a command nothing had delivered was sent again a while later
                    had already been gone for five minutes
 went_quiet         a lamp stopped answering, so its state is unknown
 corrections        a lamp was somewhere it had not been asked to be
+links_kept         a neighbouring lamp's periodic broadcasts went missing, but it
+                   still acknowledged frames, so its link was kept. Without
+                   that the stack holds everything for the lamp for up to 20 s
+links_asked        reads sent to such a lamp to see whether it is there
 gate_timeouts      a delivery confirmation never arrived at all
 slots_short        more lamps were commanded at once than the coordinator has
                    slots for, so one went out unsequenced or lost its read-back
@@ -156,7 +160,22 @@ frames are Zigbee's. Thread's are in `thread.radio_mux` (`tx_ok_thread`, `tx_fai
 
 The coordinator's sends bid for the antenna one step above its listening. In testing that took
 `tx_coex` from over a third of sends to a few percent without slowing Wi-Fi. Listening stays at the
-lowest priority, because raising it starves Wi-Fi.
+lowest priority, because raising it for good starves Wi-Fi.
+
+The exception is a window of 25 ms after each acknowledged Zigbee send, when the device's answer is
+due and listening bids highest. Without it Wi-Fi often has the antenna just then, and the device
+repeats a lost answer only after 1.6 s. In testing, with 7 reads and 3 web requests a second, 27 % of
+answers came late without the window and 2 % with it. The windows may take at most a fifth of the
+time, so that Wi-Fi keeps working under constant Zigbee traffic. The page then takes a few tenths of
+a second longer for one request in twenty.
+
+- `listen_opened` counts these windows, and `listen_capped` the sends that got none because the fifth
+  was used up.
+
+The coordinator's own acknowledgements bid highest for the same 25 ms. Otherwise Wi-Fi cuts off about
+one in five (`tx_ack_coex`), and the device sends an answer again that had already arrived.
+
+The window does nothing for a frame the device sends unasked, such as a remote's press.
 
 All of these are counts, not rates. Sample twice and divide by the uptime in between. A rate that
 climbs after moving a lamp, changing the channel or changing a radio setting is the measurement
