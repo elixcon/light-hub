@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MATTER_OTA_MAGIC, matterVersionText, parseMatterOtaFile } from "../src/lib/threadota.ts";
+import { MATTER_OTA_MAGIC, matterVersionText, parseMatterOtaFile, servingFrom } from "../src/lib/threadota.ts";
+import type { StateUpdate, ThreadOtaStatus } from "../src/lib/types.ts";
 
 function buildOta(opts: {
   vid?: number;
@@ -96,4 +97,26 @@ test("matterVersionText formats numeric and string versions cleanly", () => {
   assert.equal(matterVersionText(42, null), "42");
   assert.equal(matterVersionText(null, "1.0.5"), "1.0.5");
   assert.equal(matterVersionText(null, null), "unknown");
+});
+
+test("servingFrom brings the last full status up to date with the short answer", () => {
+  const image = { vendor_id: 1, product_id: 2, software_version: 9, software_version_string: "1.9", size: 1000, release_notes_url: null };
+  const ready: ThreadOtaStatus = { state: "ready", source: "url", image, error: "old", target: "0A", transfer: null, check: null, queries: 1, refused: 0, last_query: null };
+  const u: StateUpdate = { busy: "update", name: "Wheel", node_id: "0A", to_version: 9, to_version_string: "1.9", offset: 512, size: 1000 };
+
+  const first = servingFrom(ready, u);
+  assert.equal(first.state, "serving");
+  assert.equal(first.error, null);
+  assert.equal(first.image, image);
+  assert.equal(first.transfer?.offset, 512);
+  assert.equal(first.transfer?.size, 1000);
+  assert.equal(ready.state, "ready");
+
+  /* What is known of this transfer stays; another device's does not. */
+  const known = { ...first, transfer: { ...first.transfer!, from_version: 7, status: 3 } };
+  const next = servingFrom(known, { ...u, offset: 600 });
+  assert.equal(next.transfer?.offset, 600);
+  assert.equal(next.transfer?.from_version, 7);
+  assert.equal(next.transfer?.status, null);
+  assert.equal(servingFrom(known, { ...u, node_id: "0B" }).transfer?.from_version, 0);
 });

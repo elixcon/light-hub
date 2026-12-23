@@ -426,6 +426,25 @@ bool lookup_node_vid_pid(uint64_t node_id, uint16_t *vid_out, uint16_t *pid_out,
     return false;
 }
 
+/* What the user calls the device, "" when it is not known. */
+void node_name(uint64_t node_id, char *out, size_t cap)
+{
+    zbc_mremote_t rem;
+    if (mremote_db_get_by_node(node_id, &rem)) {
+        strlcpy(out, rem.name, cap);
+        return;
+    }
+    uint16_t     ids[CONFIG_ZBC_MAX_MATTER_LIGHTS];
+    const size_t n = mlight_db_list_ids(ids, CONFIG_ZBC_MAX_MATTER_LIGHTS);
+    for (size_t i = 0; i < n; i++) {
+        zbc_mlight_t row;
+        if (mlight_db_get(ids[i], &row) && row.node_id == node_id) {
+            strlcpy(out, row.name, cap);
+            return;
+        }
+    }
+}
+
 esp_err_t refuse(esp_err_t err, const char *text, const char **why)
 {
     *why = text;
@@ -2216,6 +2235,37 @@ esp_err_t thread_ota_check(uint64_t node_id, const char **why)
     return ESP_OK;
 }
 
+cJSON *thread_ota_busy_json(void)
+{
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_mux);
+    const xfer_t xfer = s_xfer;
+    portEXIT_CRITICAL(&s_mux);
+
+    ota_stream_stats_t st;
+    ota_stream_get_stats(OTA_OWNER_THREAD, xfer.offset, &st);
+    if (xfer.phase != XFER_SENDING || st.src != OTA_SRC_URL ||
+        strcmp(state_name(&st, &xfer, now), "serving") != 0) {
+        return nullptr;
+    }
+
+    char name[ZBC_MREMOTE_NAME_LEN] = "";
+    static_assert(ZBC_MLIGHT_NAME_LEN == ZBC_MREMOTE_NAME_LEN);
+    node_name(xfer.node_id, name, sizeof(name));
+
+    char nid[17];
+    fmt_node_id(xfer.node_id, nid);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "busy", "update");
+    cJSON_AddStringToObject(o, "name", name);
+    cJSON_AddStringToObject(o, "node_id", nid);
+    cJSON_AddNumberToObject(o, "to_version", xfer.to_version);
+    cJSON_AddStringToObject(o, "to_version_string", xfer.to_version_str);
+    cJSON_AddNumberToObject(o, "offset", xfer.offset);
+    cJSON_AddNumberToObject(o, "size", xfer.size);
+    return o;
+}
+
 cJSON *thread_ota_status_json(void)
 {
     const int64_t now = esp_timer_get_time();
@@ -2451,6 +2501,7 @@ void thread_ota_note_node_removed(chip::NodeId) {}
 extern "C" {
 void *thread_ota_provider_delegate(void) { return nullptr; }
 cJSON *thread_ota_status_json(void) { return cJSON_CreateNull(); }
+cJSON *thread_ota_busy_json(void) { return nullptr; }
 void thread_ota_add_device_json(cJSON *device, uint64_t) { cJSON_AddNullToObject(device, "ota"); }
 } // extern "C"
 

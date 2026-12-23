@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { Button } from "$lib/components/ui/button";
-	import { app, data, refresh } from "$lib/state.svelte.ts";
-	import { restsForThreadUpdate } from "$lib/poll.ts";
+	import { app, refresh } from "$lib/state.svelte.ts";
+	import { removeThreadImage } from "$lib/threadota.svelte.ts";
 	import { auth, claim, closeFailsafe } from "$lib/auth.svelte.ts";
 	import { api, post } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
@@ -11,10 +11,8 @@
 	const w = $derived(app.status?.wifi);
 	const pairLeft = $derived(app.status?.zigbee.permit_join_remaining_s ?? 0);
 	const th = $derived(app.status?.thermal);
-	/* The page has stopped polling, unless a pairing keeps it at it. */
-	const to = $derived(app.status?.thread?.ota);
-	const resting = $derived(restsForThreadUpdate(to) && !app.pairing);
-	const updating = $derived(data.devices.find((d) => d.node_id && d.node_id === to?.transfer?.node_id)?.name ?? "A Thread device");
+	/* The page has stopped polling: see rest in state.svelte.ts. */
+	const up = $derived(app.update);
 
 	async function leaveHotspot() {
 		try { await post("/api/wifi/resume"); toast("Restarting onto your Wi-Fi — this hotspot is going away"); }
@@ -53,9 +51,13 @@
 	</div>
 {/if}
 
-{#if resting}
+{#if up}
 	<div class="banner" role="status">
-		<span class="grow"><b>{updating} is getting new firmware.</b> This page does not refresh by itself meanwhile, so that it does not disturb the update. Reload it to see how far the update is, and again when it is done.</span>
+		<span class="grow"><b>{up.name || "A Thread device"} is getting new firmware: {up.size ? Math.floor((100 * up.offset) / up.size) : 0}&nbsp;%.</b> This page does not refresh by itself meanwhile, so that it does not disturb the update. Press Refresh to see how far it is, and again when it is done.</span>
+		<span class="ml-auto flex gap-2">
+			<Button size="sm" variant="ghost" onclick={removeThreadImage}>Cancel update</Button>
+			<Button size="sm" onclick={refresh}>Refresh</Button>
+		</span>
 	</div>
 {/if}
 

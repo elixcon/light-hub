@@ -12,7 +12,8 @@ server (over TLS 1.2 or TLS 1.3, using HTTP `Range` requests when the server sup
 single sequential `200 OK` stream when a CDN ignores `Range`) through the shared RAM ring buffer
 and serves it to the device over Matter OTA Provider + BDX. Images of any size work without a flash
 staging partition, and you can close the browser tab as soon as a DCL update has started. A page
-that stays open stops refreshing by itself during the download: reload it to see how far it is.
+that stays open stops refreshing by itself during the download: press *Refresh* at the top to see
+how far it is.
 
 *Install from a file* takes a standard Matter `.ota` file (`0x1BEEF11E` header) from your computer
 instead: the browser validates its header locally, sends the header to `/api/thread/ota/stream`, and
@@ -43,11 +44,13 @@ excluded — they stay on their primary ecosystem for firmware updates.
    TLS 1.3 stream is held open so Wi-Fi and Matter PacketBuffers keep enough headroom), fetch task
    slot, and Bluetooth-pairing heap hold as Zigbee OTA (`ota_stream.c`): only one device update
    (Zigbee or Thread) runs at a time, and no Matter pairing can start while a download is active.
-   An open web page gets in the way of the download, so while a URL stream is serving over Thread
-   the page stops refreshing by itself and says so at the top. Reload it to see how far the update
-   is, and again when it is done. Switching a light or a room still works, and shows the result.
-   *Settings → Thread device firmware* shows the active or last transfer and lets you cancel one in
-   progress.
+   The open TLS stream leaves too little memory for a full answer to a web page. So while a URL
+   stream is serving over Thread, `/api/state` answers only how far the update is, and the page
+   stops refreshing by itself and says so at the top, with *Refresh* and *Cancel update*. Switching
+   a light or a room still works, but the page learns only after the update what the lights did. A
+   page opened or reloaded during the update shows nothing but the progress. The exception is Zigbee
+   pairing: while that is open, answers are full. *Settings → Thread device firmware* shows the
+   active or last transfer.
    A block that cannot be sent, usually for want of memory, is tried again every second for up to a
    minute.
 5. **Verification and confirmation.** When the device finishes BDX download, it verifies the image

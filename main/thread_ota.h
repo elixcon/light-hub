@@ -74,6 +74,10 @@ esp_err_t thread_ota_check(uint64_t node_id, const char **why);
 /* `thread.ota` in /api/status (and GET /api/thread/ota), and a local Thread
  * device's `ota` object in /api/devices. */
 cJSON *thread_ota_status_json(void);
+/* What /api/state answers instead of everything else while a device downloads an
+ * image that the coordinator fetches itself, NULL at any other time. The TLS stream
+ * leaves too little memory for a full answer. */
+cJSON *thread_ota_busy_json(void);
 void   thread_ota_add_device_json(cJSON *device, uint64_t node_id);
 
 #ifdef __cplusplus

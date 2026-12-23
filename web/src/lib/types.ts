@@ -700,8 +700,16 @@ export interface StateUnchanged {
   unchanged: true;
 }
 
-/* And what it answers while a Matter device is paired that may need Bluetooth,
- * when the coordinator has no memory to spare for the rest. */
-export interface StateBusy {
-  busy: "pairing";
+/* And what it answers when the coordinator has no memory to spare for the rest:
+ * while a Matter device is paired that may need Bluetooth, and while a Thread
+ * device downloads firmware that the coordinator fetches itself. */
+export interface StateUpdate {
+  busy: "update";
+  name: string;              /* "" when the device has none */
+  node_id: string;
+  to_version: number;
+  to_version_string: string;
+  offset: number;
+  size: number;
 }
+export type StateBusy = { busy: "pairing" } | StateUpdate;

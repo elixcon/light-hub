@@ -277,8 +277,9 @@ static void notify_data_ready(void)
 }
 
 /* Compact refill plan for kept-open HTTP 200 sequential streams: keeps at most
- * ~5 KiB in the ring (vs 16 KiB for Range fetches) so TLS 1.3 + CHIP PacketBuffer
- * pool + Wi-Fi RX stay comfortably above 20 KiB free heap. */
+ * ~5 KiB in the ring (vs 16 KiB for Range fetches), because the TLS stream stays
+ * open next to it. Little is left even so: one full answer to a web page has taken
+ * the last of the heap, which is why there is none meanwhile (thread_ota_busy_json). */
 static bool plan_refill_locked(uint32_t cursor_offset, bool force, uint32_t *start_pc, uint32_t *end_pc)
 {
     if (!s_seq200) {

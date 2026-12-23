@@ -49,7 +49,9 @@
 	<main class="mx-auto max-w-[640px] px-4 pb-28 pt-4 md:max-w-[900px] md:pb-16 md:pt-20">
 		<TopBar />
 		<Banners />
-		{#if route.name === "setup" || setupOnly}
+		{#if app.firstLoad && app.update}
+			<p class="text-muted-foreground mt-8 text-center text-sm">The coordinator has no memory to spare for the rest of this page until the update is done. Lights, buttons and remotes keep working.</p>
+		{:else if route.name === "setup" || setupOnly}
 			<SetupView />
 		{:else if route.name === "group"}
 			<GroupView id={Number(route.params.id)} />

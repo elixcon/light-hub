@@ -9,7 +9,7 @@
 		if (app.refused) return [{ text: "Refused", bad: true }];
 		if (app.unreachable) return [{ text: "Coordinator unreachable", bad: true }];
 		if (app.busy) return [{ text: "Pairing a Matter device", bad: false }];
-		if (!s) return [{ text: "Connecting…", bad: false }];
+		if (!s) return [{ text: app.update ? "Updating a Thread device" : "Connecting…", bad: false }];
 		const out: Chip[] = [];
 		const w = s.wifi, z = s.zigbee;
 		if (w.mode === "ap") out.push({ text: w.temporary_hotspot ? "Setup hotspot" : "Setup mode — no Wi-Fi yet", bad: true });

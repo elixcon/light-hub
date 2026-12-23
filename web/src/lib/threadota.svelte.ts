@@ -6,7 +6,6 @@ import { toast } from "./toast.svelte.ts";
 import { app, data, refresh, setStatusHook } from "./state.svelte.ts";
 import { post, del } from "./api.ts";
 import { createPushStream } from "./pushstream.ts";
-import { restsForThreadUpdate } from "./poll.ts";
 import { sleep } from "./utils.ts";
 import { WAKE_WAIT_MS, askedSince, bytesToBase64 } from "./zbota.ts";
 import { matterVersionText, parseMatterOtaFile } from "./threadota.ts";
@@ -237,7 +236,7 @@ export function threadTransferText(nodeId: string, sleepy = false): { fraction: 
     const pushNote = s.source === "push" ? " Keep this tab open until the download finishes." : "";
     if (s.state === "serving") {
       const errNote = s.error ? ` (retrying fetch: ${s.error})` : "";
-      const restNote = restsForThreadUpdate(s) ? " Reload the page to see how far it is." : "";
+      const restNote = app.update ? " Press Refresh at the top to see how far it is." : "";
       return { fraction: t.size ? t.offset / t.size : null, text: `Sending ${ver} over Thread… ${pct} %.${pushNote}${restNote}${errNote}`, done: false };
     }
     if (s.state === "stalled") {
