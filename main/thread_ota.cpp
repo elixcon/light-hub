@@ -247,6 +247,10 @@ constexpr size_t   kUpdateTokenLen    = 16;
 constexpr uint32_t kBusyDelayS        = 30;
 constexpr uint32_t kBdxWatchdogMs     = 5000;
 constexpr System::Clock::Timeout kBdxTimeout = System::Clock::Seconds16(5 * 60);
+/* A block there was no memory to send is tried again this often, well within the time
+ * the device waits for it. */
+constexpr uint32_t kBdxRetryMs        = 1000;
+constexpr uint8_t  kBdxRetryMax       = 60;
 
 enum xfer_phase_t : uint8_t {
     XFER_NONE = 0,
@@ -339,6 +343,8 @@ last_query_t s_last;
 uint32_t     s_queries;
 uint32_t     s_refused;
 uint32_t     s_wait_stalls;
+uint32_t     s_send_retries;    /* blocks that could not be sent at first, this update */
+uint32_t     s_send_error;      /* the last CHIP error of a send, 0 for none */
 node_info_t  s_info[kMaxNodes];
 tota_wake_t  s_wake[TOTA_WAKE_ROWS];
 check_t      s_check;
@@ -502,6 +508,7 @@ public:
         mBlockSize  = TOTA_BDX_MAX_BLOCK;
         mActive     = true;
         mWaiting    = false;
+        mRetries    = 0;
         strlcpy(mFileDes, file_des, sizeof(mFileDes));
         StartWatchdog();
         return CHIP_NO_ERROR;
@@ -602,8 +609,8 @@ public:
          * session going away. While we owe an answer (WillSendMessage), the library
          * leaves the exchange for us to release. */
         if (ec == mExchangeCtx) {
-            if (mWaiting) {
-                mExchangeCtx->Close();
+            if (ec->IsSendExpected()) {
+                ec->Close();
             }
             mExchangeCtx = nullptr;
         }
@@ -611,13 +618,14 @@ public:
 
 private:
     /* Lets go of the exchange, for the caller to close. Always before closing it:
-     * Close() calls OnExchangeClosing, which closes one that is still owed an answer
+     * Close() calls OnExchangeClosing, which closes one that still owes an answer
      * itself, and an exchange released twice aborts the chip. */
     Messaging::ExchangeContext * TakeExchange()
     {
         Messaging::ExchangeContext * ec = mExchangeCtx;
         mExchangeCtx = nullptr;
         mWaiting     = false;
+        mUnsent      = false;
         return ec;
     }
 
@@ -653,6 +661,80 @@ private:
     void StopWatchdog()
     {
         DeviceLayer::SystemLayer().CancelTimer(WatchdogCb, this);
+        DeviceLayer::SystemLayer().CancelTimer(RetryCb, this);
+    }
+
+    /* A send that failed, almost always for want of memory: a web page being answered
+     * can take the last of it for a moment. False when it is time to give up. */
+    bool RetryLater(CHIP_ERROR err)
+    {
+        const bool again = mExchangeCtx != nullptr && mRetries < kBdxRetryMax &&
+                           DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32(kBdxRetryMs),
+                                                                 RetryCb, this) == CHIP_NO_ERROR;
+        portENTER_CRITICAL(&s_mux);
+        s_send_error = err.AsInteger();
+        s_send_retries += again;
+        portEXIT_CRITICAL(&s_mux);
+        ESP_LOGW(TAG, "BDX send failed (try %u): %" CHIP_ERROR_FORMAT, mRetries + 1u, err.Format());
+        mRetries += again;
+        return again;
+    }
+
+    static void RetryCb(System::Layer *, void * appState)
+    {
+        auto * self = static_cast<ThreadBdxSender *>(appState);
+        if (self->mActive && self->mUnsent) {
+            self->ResendBlock();
+        } else if (self->mActive && self->mWaiting) {
+            self->TryServePendingBlock();
+        }
+    }
+
+    /* The library has made this block's message once and will not do it again: the
+     * failed send used it up. So it is made here, from what is still in mBlockBuf. */
+    void ResendBlock()
+    {
+        bdx::DataBlock msg;
+        msg.BlockCounter = mTransfer.GetNextBlockNum() - 1;
+        msg.Data         = mBlockBuf;
+        msg.DataLength   = mBlockLen;
+
+        const size_t len = msg.MessageSize();
+        Encoding::LittleEndian::PacketBufferWriter out(MessagePacketBuffer::New(len), len);
+        System::PacketBufferHandle buf;
+        if (!out.IsNull()) {
+            msg.WriteToBuffer(out);
+            buf = out.Finalize();
+        }
+        const auto type = mBlockEof ? bdx::MessageType::BlockEOF : bdx::MessageType::Block;
+        BlockSent(buf.IsNull() ? CHIP_ERROR_NO_MEMORY
+                               : SendExpectingAnswer(Protocols::BDX::Id, to_underlying(type), std::move(buf)));
+    }
+
+    CHIP_ERROR SendExpectingAnswer(Protocols::Id protocol, uint8_t type, System::PacketBufferHandle && buf)
+    {
+        VerifyOrReturnError(mExchangeCtx != nullptr, CHIP_ERROR_INCORRECT_STATE);
+        mExchangeCtx->SetResponseTimeout(kBdxTimeout);
+        return mExchangeCtx->SendMessage(protocol, type, std::move(buf),
+                                         Messaging::SendMessageFlags::kExpectResponse);
+    }
+
+    void BlockSent(CHIP_ERROR err)
+    {
+        mUnsent = err != CHIP_NO_ERROR;
+        if (!mUnsent) {
+            mRetries = 0;
+        } else if (!RetryLater(err)) {
+            SendFailed(err);
+        }
+    }
+
+    /* The device is told, if that still gets out: otherwise it waits for minutes. */
+    void SendFailed(CHIP_ERROR err)
+    {
+        char why[48];
+        snprintf(why, sizeof(why), "could not send to the device (0x%08" PRIx32 ")", (uint32_t)err.AsInteger());
+        AbortAndReset(true, why);
     }
 
     static void WatchdogCb(System::Layer *, void * appState)
@@ -724,13 +806,19 @@ private:
         blk.IsEof  = is_eof;
 
         CHIP_ERROR err = mTransfer.PrepareBlock(blk);
+        if (err == CHIP_ERROR_NO_MEMORY && RetryLater(err)) {
+            mWaiting = true;   /* still owed: it is read from the ring again */
+            return;
+        }
         if (err != CHIP_NO_ERROR) {
             ESP_LOGE(TAG, "BDX PrepareBlock failed: %" CHIP_ERROR_FORMAT, err.Format());
             AbortAndReset(true, "BDX PrepareBlock failed");
             return;
         }
 
-        mOffset += want;
+        mOffset  += want;
+        mBlockLen = want;
+        mBlockEof = is_eof;
         uint8_t log_pct = 0;
         portENTER_CRITICAL(&s_mux);
         if (s_xfer.phase == XFER_SENDING) {
@@ -763,19 +851,26 @@ private:
                     AbortAndReset(false, "BDX exchange closed");
                     return;
                 }
+                const auto & type = ev.msgTypeData;
                 CHIP_ERROR err;
-                if (ev.msgTypeData.HasMessageType(Protocols::SecureChannel::MsgType::StatusReport)) {
+                if (type.HasMessageType(Protocols::SecureChannel::MsgType::StatusReport)) {
                     err = SendStatusAndClose(ev);
                 } else {
-                    mExchangeCtx->SetResponseTimeout(kBdxTimeout);
-                    err = mExchangeCtx->SendMessage(ev.msgTypeData.ProtocolId,
-                                                    ev.msgTypeData.MessageType,
-                                                    std::move(ev.MsgData),
-                                                    Messaging::SendMessageFlags::kExpectResponse);
+                    err = SendExpectingAnswer(type.ProtocolId, type.MessageType, std::move(ev.MsgData));
+                    if (type.HasMessageType(bdx::MessageType::Block) ||
+                        type.HasMessageType(bdx::MessageType::BlockEOF)) {
+                        BlockSent(err);
+                        if (err != CHIP_NO_ERROR) {
+                            return;   /* tried again later, or given up on */
+                        }
+                    }
                 }
                 if (err != CHIP_NO_ERROR) {
+                    portENTER_CRITICAL(&s_mux);
+                    s_send_error = err.AsInteger();
+                    portEXIT_CRITICAL(&s_mux);
                     ESP_LOGW(TAG, "BDX SendMessage failed: %" CHIP_ERROR_FORMAT, err.Format());
-                    AbortAndReset(false, "failed to send BDX packet");
+                    SendFailed(err);
                     return;
                 }
                 break;
@@ -882,7 +977,11 @@ private:
     Messaging::ExchangeContext * mExchangeCtx = nullptr;
     ScopedNodeId                 mPeer;
     bool                         mActive      = false;
-    bool                         mWaiting     = false;
+    bool                         mWaiting     = false;     /* a block is owed that the ring did not have */
+    bool                         mUnsent      = false;     /* the block in mBlockBuf could not be sent yet */
+    bool                         mBlockEof    = false;
+    uint8_t                      mRetries     = 0;
+    uint16_t                     mBlockLen    = 0;
     uint32_t                     mTotalSize   = 0;
     uint32_t                     mOffset      = 0;
     uint16_t                     mBlockSize   = TOTA_BDX_MAX_BLOCK;
@@ -1558,8 +1657,10 @@ void thread_stream_accepted(void *ctx)
         s_hdr = *req->hdr;
     }
     s_target_node = req->node_id;
-    s_wait_stalls = 0;
-    s_xfer.phase  = XFER_NONE;
+    s_wait_stalls  = 0;
+    s_send_retries = 0;
+    s_send_error   = 0;
+    s_xfer.phase   = XFER_NONE;
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -2127,6 +2228,8 @@ cJSON *thread_ota_status_json(void)
     const uint32_t       queries    = s_queries;
     const uint32_t       refused    = s_refused;
     const uint32_t       stalls     = s_wait_stalls;
+    const uint32_t       retries    = s_send_retries;
+    const uint32_t       send_err   = s_send_error;
     const check_t        chk        = s_check;
     zbc_mota_dcl_ver_t   cand;
     if (chk.cand) {
@@ -2179,6 +2282,14 @@ cJSON *thread_ota_status_json(void)
     }
 
     cJSON_AddNumberToObject(o, "wait_stalls", stalls);
+    cJSON_AddNumberToObject(o, "send_retries", retries);
+    if (send_err) {
+        char hex[11];
+        snprintf(hex, sizeof(hex), "0x%08" PRIx32, send_err);
+        cJSON_AddStringToObject(o, "send_error", hex);
+    } else {
+        cJSON_AddNullToObject(o, "send_error");
+    }
 
     if (xfer.phase != XFER_NONE) {
         cJSON *t = cJSON_AddObjectToObject(o, "transfer");

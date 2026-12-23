@@ -394,6 +394,8 @@ export interface ThreadOtaStatus {
   fetches?: number;
   fetch_errors?: number;
   wait_stalls?: number;
+  send_retries?: number;
+  send_error?: string | null;
   transfer: {
     node_id: string;
     from_version: number;

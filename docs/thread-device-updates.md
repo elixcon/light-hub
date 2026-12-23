@@ -48,6 +48,8 @@ excluded — they stay on their primary ecosystem for firmware updates.
    is, and again when it is done. Switching a light or a room still works, and shows the result.
    *Settings → Thread device firmware* shows the active or last transfer and lets you cancel one in
    progress.
+   A block that cannot be sent, usually for want of memory, is tried again every second for up to a
+   minute.
 5. **Verification and confirmation.** When the device finishes BDX download, it verifies the image
    signature/digest itself, sends `ApplyUpdateRequest`, receives `Proceed`, reboots onto the new
    firmware, and confirms via `NotifyUpdateApplied` (or when its subscription reconnects and
@@ -81,8 +83,9 @@ remote wakes over the next ten minutes (throttled to at most once every 15 secon
   watchdog expires or the device is power-cycled.
 - `GET /api/status` and `GET /api/thread/ota` expose `thread.ota`: `state` (`idle`, `fetching`,
   `ready`, `serving`, `stalled`, `applying`, `finished`, `failed`), `source` (`"url"` or `"push"`),
-  `ring`, `buffered`, `fetches`, `fetch_errors`, `wait_stalls`, `image`, `target`, `transfer`
-  (`offset`, `size`, `block_size`), `check` (last CSA DCL lookup), and `last_query`.
+  `ring`, `buffered`, `fetches`, `fetch_errors`, `wait_stalls`, `send_retries`, `send_error` (the last
+  CHIP error of a send, `null` for none), `image`, `target`, `transfer` (`offset`, `size`,
+  `block_size`), `check` (last CSA DCL lookup), and `last_query`.
 - For URL streams, the coordinator verifies HTTPS certificates against the ESP-IDF root CA bundle
   (over TLS 1.2 or TLS 1.3), refuses HTTPS-to-HTTP redirects, checks `Content-Range` and `ETag`
   consistency across `Range` fetches (or `Content-Length` on sequential `200 OK` servers), and
