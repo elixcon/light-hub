@@ -1100,7 +1100,7 @@ static void strip_fx_setup(strip_fx_t *fx, const strip_model_t *m, int effect, u
         break;
     case ZBC_EFFECT_FIREPLACE:
         fx->period_ms = (uint32_t)(1000.0f / fx_by_speed(2.0f, 12.0f, speed) + 0.5f);
-        strip_anchor(m, 0.58f, 0.39f, fx->amber);
+        strip_anchor(m, 0.61f, 0.37f, fx->amber);
         break;
     case ZBC_EFFECT_SPARKLE:
         fx->period_ms = (uint32_t)(1000.0f / fx_by_speed(0.5f, 30.0f, speed) + 0.5f);
@@ -1272,11 +1272,12 @@ static void strip_fx_render(const strip_fx_t *fx, const strip_colors_t *from, co
             break;
         }
         case ZBC_EFFECT_FIREPLACE: {
-            /* Deeper, and darker turns redder: towards the embers. */
+            /* Deeper, and darker turns redder: towards the embers, from 15 % of
+             * the way at its brightest to 80 %. */
             const uint32_t own = fx_noise(0xF12EF12Eu + i * 0x9E3779B9u, 0, 1, t2);
             const uint32_t n   = (all + own) / 2u;
             b = 26214u + (n * 39322u >> 16);                            /* 40 to 100 % */
-            fx_toward(base, fx->amber, (65535u - n) * 4u / 5u, c);
+            fx_toward(base, fx->amber, 9830u + (65535u - n) * 13u / 20u, c);
             break;
         }
         case ZBC_EFFECT_SPARKLE: {

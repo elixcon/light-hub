@@ -287,7 +287,9 @@ static void test_flicker(void)
         frame(&fire, &warm, STRIP_DUTY_ONE, t, &g, buf);
         for (int i = 0; i < N; i++) {
             const uint8_t *px = &buf[i * 4];
-            const float    l  = px_luma(px, NULL, NULL);
+            float          px_x, px_y;
+            const float    l  = px_luma(px, &px_x, &px_y);
+            EXPECT(px_x > wx + 0.004f, "a fire pixel at %.3f is no warmer than the light's %.3f", px_x, wx);
             fmin = l / full < fmin ? l / full : fmin;
             fmax = l / full > fmax ? l / full : fmax;
             const double r = (double)px[0] / (px[0] + px[1] + px[3] + 1);
