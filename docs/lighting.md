@@ -234,10 +234,10 @@ to end one, and its speed, slow to fast.
 
 | Effect | What it does | Speed, slowest to fastest | Strip or ring | Hue lamp |
 |---|---|---|---|---|
-| Rainbow | the whole colour wheel along the strip or round the ring, turning | a turn in two minutes to a turn in 2 s | yes | yes, as *Prism* |
+| Rainbow | the colour wheel along the strip or round the ring, turning: all of it, or [a part at a time](wired-lights.md#rainbow) | a turn in two minutes to a turn in 2 s | yes | yes, as *Prism* |
 | Aurora | curtains of colour drifting along it, never below a quarter of the level | a minute to 3 s a stretch | yes | no |
 | Candle | each LED flickers gently, 70 to 100 % of the level | 1 to 8 flickers a second | yes | yes |
-| Fireplace | a deeper flicker, 40 to 100 %, turning redder as it dims | 2 to 12 a second | yes | yes |
+| Fireplace | a deeper flicker, 40 to 100 %, a little warmer than the light's colour and redder as it dims | 2 to 12 a second | yes | yes |
 | Sparkle | LEDs flash towards white and fade, over the light at half its level | a flash every 2 s to 30 a second, over the whole strip | yes | yes |
 | Opal, Glisten, Underwater, Cosmos, Sunbeam, Enchant | Philips' own | the lamp's | no | yes |
 

@@ -135,6 +135,8 @@ export interface Device {
   layout?: StripLayout;
   first_led?: number;
   white_kelvin?: number;
+  /* How much of the colour wheel its rainbow effect shows at once, 1-100 %. */
+  rainbow_pct?: number;
   calibration?: { red: number; green: number; blue: number };
   /* A wired light held off by the overheat protection: switching on is refused. */
   held?: boolean;

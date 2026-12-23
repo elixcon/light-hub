@@ -782,6 +782,7 @@ typedef struct {
     uint16_t first;                   /* a ring's first colour sits at this pixel */
     uint8_t  order;                   /* zbc_strip_order_t */
     uint8_t  flags;                   /* ZBC_STRIP_F_* */
+    uint8_t  rainbow;                 /* percent of the wheel a rainbow shows at once; 0: all of it */
 } strip_geom_t;
 
 static void strip_model_init(strip_model_t *m, bool rgbw, int white_k, const uint8_t gain[3])
@@ -1100,7 +1101,7 @@ static void strip_fx_setup(strip_fx_t *fx, const strip_model_t *m, int effect, u
         break;
     case ZBC_EFFECT_FIREPLACE:
         fx->period_ms = (uint32_t)(1000.0f / fx_by_speed(2.0f, 12.0f, speed) + 0.5f);
-        strip_anchor(m, 0.58f, 0.39f, fx->amber);
+        strip_anchor(m, 0.61f, 0.37f, fx->amber);
         break;
     case ZBC_EFFECT_SPARKLE:
         fx->period_ms = (uint32_t)(1000.0f / fx_by_speed(0.5f, 30.0f, speed) + 0.5f);
@@ -1216,10 +1217,19 @@ static void strip_fx_render(const strip_fx_t *fx, const strip_colors_t *from, co
         from = to;
     }
     /* What the whole frame shares. */
-    uint32_t phase = 0, t1 = 0, t2 = 0, all = 0, chance = 0;
+    uint32_t     phase = 0, span = 100, t1 = 0, t2 = 0, all = 0, chance = 0;
+    strip_geom_t lay   = *g;
     switch (fx->effect) {
     case ZBC_EFFECT_RAINBOW:
         phase = (uint32_t)((uint64_t)(t_ms % fx->period_ms) * STRIP_POS_END / fx->period_ms);
+        if (g->rainbow && g->rainbow < 100) {
+            span = g->rainbow;
+            /* The two ends of a part of the wheel do not meet: round a closed ring
+             * it goes both ways from the first LED, or there would be a seam. */
+            if (lay.flags & ZBC_STRIP_F_LOOP) {
+                lay.flags ^= ZBC_STRIP_F_LOOP | ZBC_STRIP_F_MIRROR;
+            }
+        }
         break;
     case ZBC_EFFECT_AURORA:
         t1 = fx_cycles(fx, t_ms, 1, 2);
@@ -1249,8 +1259,10 @@ static void strip_fx_render(const strip_fx_t *fx, const strip_colors_t *from, co
         memcpy(c, base, sizeof(c));
         switch (fx->effect) {
         case ZBC_EFFECT_RAINBOW:
-            /* The wheel turns along the strip, one turn a period. */
-            strip_light_at(&fx->table, &fx->table, STRIP_MIX_ONE, (pos + STRIP_POS_END - phase) % STRIP_POS_END, c);
+            /* The wheel turns along the strip, one turn a period: however much of
+             * it shows at once, every LED goes through all of it. */
+            strip_light_at(&fx->table, &fx->table, STRIP_MIX_ONE,
+                           (strip_pos(&lay, i) * span / 100u + STRIP_POS_END - phase) % STRIP_POS_END, c);
             break;
         case ZBC_EFFECT_AURORA: {
             /* Where along its colours a pixel is, and how bright: two noises,
@@ -1272,11 +1284,12 @@ static void strip_fx_render(const strip_fx_t *fx, const strip_colors_t *from, co
             break;
         }
         case ZBC_EFFECT_FIREPLACE: {
-            /* Deeper, and darker turns redder: towards the embers. */
+            /* Deeper, and darker turns redder: towards the embers, from 15 % of
+             * the way at its brightest to 80 %. */
             const uint32_t own = fx_noise(0xF12EF12Eu + i * 0x9E3779B9u, 0, 1, t2);
             const uint32_t n   = (all + own) / 2u;
             b = 26214u + (n * 39322u >> 16);                            /* 40 to 100 % */
-            fx_toward(base, fx->amber, (65535u - n) * 4u / 5u, c);
+            fx_toward(base, fx->amber, 9830u + (65535u - n) * 13u / 20u, c);
             break;
         }
         case ZBC_EFFECT_SPARKLE: {
@@ -1681,6 +1694,7 @@ static void strip_restyle_locked(strip_t *s, const zbc_light_t *c)
     s->geom.order  = c->strip_order;
     s->geom.flags  = c->strip_flags;
     s->geom.first  = zbc_strip_first_led(c->strip_turn, c->strip_pixels);
+    s->geom.rainbow = c->strip_rainbow;
     if (model) {
         strip_model_init(&s->model, rgbw, white_k, c->strip_gain);
         s->white_k = white_k;

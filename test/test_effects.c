@@ -196,6 +196,79 @@ static void test_rainbow(void)
     }
 }
 
+/* A pixel's hue, in degrees. */
+static float px_hue(const uint8_t *px)
+{
+    float x, y, h, sat;
+    px_luma(px, &x, &y);
+    zbc_xy_to_hs(x, y, &h, &sat);
+    return h;
+}
+
+/* From one hue to another, the shorter way: -180 to 180. */
+static float hue_step(float a, float b)
+{
+    const float d = b - a;
+    return d < -180 ? d + 360 : d > 180 ? d - 360 : d;
+}
+
+/* Part of the rainbow at a time, for LEDs so close that all of it blends to white. */
+static void test_rainbow_part(void)
+{
+    strip_fx_t     fx;
+    strip_colors_t white;
+    float          x, y;
+    uint8_t        buf[N * 4 + 1], whole[N * 4 + 1];
+    zbc_kelvin_to_xy(2700, &x, &y);
+    strip_colors_xy(&s_rgbw, x, y, &white);
+    strip_fx_setup(&fx, &s_rgbw, ZBC_EFFECT_RAINBOW, 128, NULL);
+
+    static const uint8_t LAYOUTS[] = { 0, ZBC_STRIP_F_LOOP, ZBC_STRIP_F_MIRROR };
+    for (size_t l = 0; l < sizeof(LAYOUTS); l++) {
+        const bool   round = LAYOUTS[l] != 0;
+        strip_geom_t g     = ring(LAYOUTS[l]);
+        g.first            = round ? 5 : 0;
+        /* A strip from before the setting has 0 there: the whole wheel, as 100 is. */
+        frame(&fx, &white, STRIP_DUTY_ONE, 777, &g, whole);
+        g.rainbow = 100;
+        frame(&fx, &white, STRIP_DUTY_ONE, 777, &g, buf);
+        EXPECT(memcmp(buf, whole, N * 4) == 0, "layout %d: 100 %% is not the whole rainbow", LAYOUTS[l]);
+
+        static const uint8_t PARTS[] = { 1, 10, 30, 50, 75 };
+        for (size_t p = 0; p < sizeof(PARTS); p++) {
+            const float part = 3.6f * PARTS[p];     /* degrees of the wheel */
+            g.rainbow        = PARTS[p];
+            for (uint32_t t = 0; t < fx.period_ms; t += fx.period_ms / 40) {
+                frame(&fx, &white, STRIP_DUTY_ONE, t, &g, buf);
+                /* No two neighbours further apart than the part's own steps - nor, round a
+                 * ring, the last LED and the first: no seam. */
+                const float most = part / (round ? N / 2 : N - 1) + 12.0f;
+                float       at = 0, lo = 0, hi = 0;
+                for (int i = 1; i < (round ? N + 1 : N); i++) {
+                    const float d = hue_step(px_hue(&buf[(i - 1) * 4]), px_hue(&buf[(i % N) * 4]));
+                    EXPECT(fabsf(d) < most, "layout %d, %d %%: LED %d is %.0f degrees from the one before", LAYOUTS[l],
+                           PARTS[p], i % N, d);
+                    at += d;
+                    lo = at < lo ? at : lo;
+                    hi = at > hi ? at : hi;
+                }
+                EXPECT(fabsf(hi - lo - part) < 14.0f, "layout %d, %d %%: %.0f degrees of the wheel show, not %.0f",
+                       LAYOUTS[l], PARTS[p], hi - lo, part);
+            }
+            /* Every LED still goes through all of it, once a period. */
+            float turned = 0, was = -1;
+            for (int s = 0; s <= 60; s++) {
+                frame(&fx, &white, STRIP_DUTY_ONE, (uint32_t)((uint64_t)fx.period_ms * s / 60), &g, buf);
+                const float h = px_hue(&buf[7 * 4]);
+                turned += was < 0 ? 0 : hue_step(was, h);
+                was = h;
+            }
+            EXPECT(fabsf(fabsf(turned) - 360.0f) < 5.0f, "layout %d, %d %%: an LED turns %.0f degrees a period",
+                   LAYOUTS[l], PARTS[p], turned);
+        }
+    }
+}
+
 static void test_aurora(void)
 {
     strip_fx_t     fx, own;
@@ -287,7 +360,9 @@ static void test_flicker(void)
         frame(&fire, &warm, STRIP_DUTY_ONE, t, &g, buf);
         for (int i = 0; i < N; i++) {
             const uint8_t *px = &buf[i * 4];
-            const float    l  = px_luma(px, NULL, NULL);
+            float          px_x, px_y;
+            const float    l  = px_luma(px, &px_x, &px_y);
+            EXPECT(px_x > wx + 0.004f, "a fire pixel at %.3f is no warmer than the light's %.3f", px_x, wx);
             fmin = l / full < fmin ? l / full : fmin;
             fmax = l / full > fmax ? l / full : fmax;
             const double r = (double)px[0] / (px[0] + px[1] + px[3] + 1);
@@ -432,6 +507,7 @@ int main(void)
     test_noise();
     test_speeds();
     test_rainbow();
+    test_rainbow_part();
     test_aurora();
     test_flicker();
     test_sparkle();

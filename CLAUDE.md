@@ -298,11 +298,13 @@ allows, never `min(r, g, b)`. Three gains per strip (`strip_gain`, set by eye ag
 `local_light_compare`) scale the red, green and blue columns. The floats run only when a colour
 changes, at 61 anchors (`STRIP_STEPS` 60, the lcm of 1-5, so every stop of every layout falls on
 one); frames are integer. Layouts are line, loop and mirrored (`ZBC_STRIP_F_LOOP`/`_MIRROR`), with
-the first colour at `strip_turn`, in 256ths of the ring. A strip's range is `cold_k`/`warm_k` and
-its white LED's kelvin `neutral_k`. `zbc_light_t` has no reserved bytes left: the next field needs
-`LIGHT_BLOB_VERSION` bumped, which today discards the table. The hub re-reads a node's colour
-capabilities and range at every announce (`simple_desc_result`, nodes only), and the node's
-endpoint digest covers the range, so a change on the node reaches the hub at its next start.
+the first colour at `strip_turn`, in 256ths of the ring. `strip_rainbow` is the percentage of the
+wheel the rainbow shows at once (0 is all); below 100 a loop is drawn mirrored, or it would have a
+seam. A strip's range is `cold_k`/`warm_k` and its white LED's kelvin `neutral_k`. `zbc_light_t` has
+no bytes left, padding included: the next field needs `LIGHT_BLOB_VERSION` bumped, which today
+discards the table. The hub re-reads a node's colour capabilities and range at every announce
+(`simple_desc_result`, nodes only), and the node's endpoint digest covers the range, so a change on
+the node reaches the hub at its next start.
 
 While a light shows a gradient, colour sent by policy (curves, Adaptive Lighting, Warm while off) is
 refused quietly (`gradient_holds`, `LIGHTING_ERR_GRADIENT`); a colour set by hand ends it. During an

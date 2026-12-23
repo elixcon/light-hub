@@ -93,7 +93,10 @@ typedef struct {
     /* A ring's first colour: where it sits, in 256ths of the way round from the
      * first LED, so it stays where it was when the number of LEDs changes. */
     uint8_t  strip_turn;
-    /* These were the last bytes reserved. A field added after them changes the
+    /* How much of the colour wheel the rainbow effect shows at once, in percent
+     * of it, 1-100; 0 is all of it, which is what a table from before has here. */
+    uint8_t  strip_rainbow;
+    /* That was the last byte there was. A field added after it changes the
      * size, which bumps LIGHT_BLOB_VERSION. */
 } zbc_light_t;
 
