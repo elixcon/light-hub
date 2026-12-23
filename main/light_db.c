@@ -35,7 +35,8 @@ _Static_assert(sizeof(zbc_light_t) == 100, "zbc_light_t is stored as it is: bump
 /* The strip's fields took what was reserved, and nothing before them moved. */
 _Static_assert(offsetof(zbc_light_t, curve) == 52 && offsetof(zbc_light_t, strip_order) == 91 &&
                offsetof(zbc_light_t, strip_pixels) == 92 && offsetof(zbc_light_t, strip_flags) == 94 &&
-               offsetof(zbc_light_t, strip_gain) == 95 && offsetof(zbc_light_t, strip_turn) == 98,
+               offsetof(zbc_light_t, strip_gain) == 95 && offsetof(zbc_light_t, strip_turn) == 98 &&
+               offsetof(zbc_light_t, strip_rainbow) == 99,
                "zbc_light_t is stored as it is: bump LIGHT_BLOB_VERSION");
 
 static void set_tunable_defaults(zbc_light_t *l)
@@ -235,6 +236,9 @@ static void ldb_load(void)
              * kelvin maths divide by what valid_light() keeps from zero. */
             zbc_light_t l = in[i];
             l.name[sizeof(l.name) - 1] = '\0';
+            if (l.strip_rainbow > 100) {
+                l.strip_rainbow = 0;    /* padding from v0.8.0 to v0.9.2: no reason to lose the light */
+            }
             if (!valid_light(&l)) {
                 ESP_LOGW(TAG, "Discarding stored wired light %u: out of range", l.id);
                 continue;
@@ -335,7 +339,7 @@ static bool valid_light(const zbc_light_t *in)
         return false;
     }
     if (in->strip_order >= ZBC_STRIP_ORDER_COUNT || in->strip_pixels > ZBC_STRIP_PIXELS_MAX ||
-        (in->strip_flags & ~ZBC_STRIP_F_KNOWN) ||
+        (in->strip_flags & ~ZBC_STRIP_F_KNOWN) || in->strip_rainbow > 100 ||
         (in->strip_flags & (ZBC_STRIP_F_LOOP | ZBC_STRIP_F_MIRROR)) == (ZBC_STRIP_F_LOOP | ZBC_STRIP_F_MIRROR)) {
         return false;
     }

@@ -236,6 +236,7 @@
 	/* Addressable LEDs on a data pin: they dim themselves. */
 	const strip = $derived(d?.kind === "strip");
 	const ring = $derived(strip && (d?.layout ?? "line") !== "line");
+	const ownStrip = $derived(strip && d?.id != null ? { id: d.id, rainbow: d.rainbow_pct ?? 100 } : null);
 	const val = (ev: Event) => (ev.currentTarget as HTMLInputElement | HTMLSelectElement).value;
 	const LAYOUTS: [StripLayout, string][] = [["line", "Strip, end to end"], ["loop", "Ring, closed loop"], ["mirrored", "Ring, mirrored"]];
 	const ORDERS: [StripOrder, string][] = [["grb", "GRB — WS2812B, SK6812"], ["rgb", "RGB — WS2811"], ["brg", "BRG"],
@@ -375,7 +376,7 @@
 					<div class="mt-4"><CtSlider kelvin={ctK} {minK} {maxK} label="Test colour temperature" onpick={setCt} onend={() => schedule(900)} /></div>
 				{/if}
 				{#if f.includes("effects")}
-					<EffectCard {ieee} {ep} {e} bare />
+					<EffectCard {ieee} {ep} {e} bare strip={ownStrip} />
 				{/if}
 			</Card.Content></Card.Root>
 		{/if}
@@ -482,7 +483,7 @@
 		<GradientCard {ieee} {ep} {e} />
 	{/if}
 	{#if !node && !remote && f.includes("effects") && e.effects?.length}
-		<EffectCard {ieee} {ep} {e} />
+		<EffectCard {ieee} {ep} {e} strip={ownStrip} />
 	{/if}
 
 	{#if wired}

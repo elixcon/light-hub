@@ -61,7 +61,7 @@ function pairingNow() {
 const wiredEp = () => ({ ep: 1, device_id: 0, features: ["onoff"], on: false, brightness_pct: null, kelvin: null, min_kelvin: null, max_kelvin: null, hue: null, sat: null, color_mode: null, curves: { level: false, chroma: false }, input_pct: null });
 const wired = (id, name, gpio) => refreshWired({ ieee: `0x025a42434c00${id.toString(16).padStart(4, "0")}`, short_addr: 0, name, manufacturer: "", model: "", online: false, last_seen_s_ago: 0, lqa: null,
   source: "gpio", id, kind: "onoff", gpio, gpio_warm: null, active_low: false, power_on: "off", pwm_hz: 4882, pwm_phase: null, cold_kelvin: 6500, warm_kelvin: 2700, gpio_neutral: null, neutral_kelvin: 4000, mix: "constant", mix_curves: { cold: null, neutral: null, warm: null }, pixels: 30, order: "grb", rgbw: false, reversed: false,
-  layout: "line", first_led: 0, white_kelvin: 4000, calibration: { red: 100, green: 100, blue: 100 }, endpoints: [wiredEp()] });
+  layout: "line", first_led: 0, rainbow_pct: 100, white_kelvin: 4000, calibration: { red: 100, green: 100, blue: 100 }, endpoints: [wiredEp()] });
 /* gradient.h's sets: what a strip of ours runs, and what a Hue lamp is offered. */
 const STRIP_EFFECTS = ["rainbow", "aurora", "candle", "fireplace", "sparkle"];
 const HUE_EFFECTS = ["rainbow", "candle", "fireplace", "sparkle", "opal", "glisten", "underwater", "cosmos", "sunbeam", "enchant"];
@@ -430,6 +430,7 @@ http.createServer(async (req, res) => {
       const next = { ...d, ...b };
       if (next.warm_kelvin >= next.cold_kelvin) return json(res, 400, { error: "the warm white has to be warmer - fewer kelvin - than the cold white" });
       if (b.first_led != null && (b.first_led < 0 || b.first_led >= next.pixels)) return json(res, 400, { error: "first_led must be one of the strip's LEDs, from 0" });
+      if (b.rainbow_pct != null && !(b.rainbow_pct >= 1 && b.rainbow_pct <= 100)) return json(res, 400, { error: "rainbow_pct must be 1-100" });
       if (b.calibration) b.calibration = { ...d.calibration, ...b.calibration };
       if ((next.kind === "cwww" || next.kind === "cwnwww") && next.gpio != null && next.gpio === next.gpio_warm) return json(res, 400, { error: "the cold and warm white need two different pins" });
       if (next.kind === "cwnwww" && (next.neutral_kelvin <= next.warm_kelvin || next.neutral_kelvin >= next.cold_kelvin)) return json(res, 400, { error: "the neutral white has to lie between the warm and the cold white" });

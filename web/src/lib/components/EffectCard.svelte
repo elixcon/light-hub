@@ -5,13 +5,16 @@
 	 * comes back in the poll, and the page's own choice is shown until then. */
 	import * as Card from "$lib/components/ui/card";
 	import { Button } from "$lib/components/ui/button";
-	import { sendThrottled, sendCommand, schedule } from "$lib/state.svelte.ts";
+	import { patch } from "$lib/api.ts";
+	import { sendThrottled, sendCommand, schedule, refresh } from "$lib/state.svelte.ts";
 	import { toast } from "$lib/toast.svelte.ts";
 	import { effectLabel, EFFECT_SPEED_DEFAULT } from "$lib/effects.ts";
 	import type { EffectName, Endpoint } from "$lib/types.ts";
 
-	/* `bare`: no card of its own, inside the node page's "Try it". */
-	let { ieee, ep, e, bare = false }: { ieee: string; ep: number; e: Endpoint; bare?: boolean } = $props();
+	/* `bare`: no card of its own, inside the node page's "Try it". `strip`: a strip
+	 * wired to this board, whose rainbow can show a part of the wheel at a time. */
+	let { ieee, ep, e, bare = false, strip = null }:
+		{ ieee: string; ep: number; e: Endpoint; bare?: boolean; strip?: { id: number; rainbow: number } | null } = $props();
 
 	const path = $derived(`/api/devices/${ieee}/ep/${ep}/effect`);
 	const offered = $derived(e.effects ?? []);
@@ -41,6 +44,19 @@
 		local.speed = v;
 		if (active !== "none") sendThrottled(path, { effect: active, speed: v }, 300);
 	}
+
+	/* A setting of the strip and stored with it, so sent once, when the slider is let go. */
+	let part = $state<number | null>(null);
+	const shownPart = $derived(part ?? strip?.rainbow ?? 100);
+	async function savePart(v: number) {
+		if (!strip) return;
+		part = v;
+		try {
+			await sendCommand(`/api/lights/${strip.id}`, { rainbow_pct: v }, patch);
+			await refresh();
+		} catch (err: any) { toast(err.message); }
+		if (part === v) part = null;
+	}
 </script>
 
 {#snippet body()}
@@ -55,6 +71,14 @@
 			oninput={(ev) => move(Number(ev.currentTarget.value))} onchange={settle} />
 		<div class="text-muted-foreground flex justify-between text-xs"><span>Slow</span><span>Speed</span><span>Fast</span></div>
 	</div>
+	{#if strip && active === "rainbow"}
+		<div>
+			<div class="mb-1 flex justify-between text-sm"><span>Rainbow shown at once</span><span class="text-muted-foreground tabular-nums">{shownPart} %</span></div>
+			<input type="range" min="1" max="100" step="1" value={shownPart} class="accent-curve w-full" aria-label="How much of the rainbow shows at once, per cent"
+				oninput={(ev) => (part = Number(ev.currentTarget.value))} onchange={(ev) => savePart(Number(ev.currentTarget.value))} />
+			<p class="text-muted-foreground text-xs">Lower it where the LEDs sit so close that their colours blend to white. All colours still come round.</p>
+		</div>
+	{/if}
 	{#if taken === "not_taken" && reported?.name === "none"}
 		<p class="text-destructive text-xs">This lamp was told to end its effect and still reports one.</p>
 	{:else if taken === "not_taken" && reported}

@@ -173,6 +173,22 @@ show a seam, so a ring has two shapes of its own:
 colours go round the other way* turns the direction. [Effects](lighting.md#effects) follow the
 shape: a rainbow goes round the ring.
 
+### Rainbow
+
+The rainbow effect shows the whole colour wheel along the strip. Where the LEDs sit close together,
+or behind a diffuser, those colours blend into something near white. While *Rainbow* runs, the
+light's page has a slider, *Rainbow shown at once*: at 30 % the strip shows a third of the wheel, so
+neighbouring LEDs are nearly the same colour and what they blend to is a colour too. The wheel keeps
+turning, and every LED still goes through all of it in the same time. At 1 % the whole strip is one
+colour that changes.
+
+A part of the wheel does not end in the colour it began with. So that a closed ring shows no seam,
+anything below 100 % goes round both ways from the first LED and meets opposite it, as on a mirrored
+ring.
+
+It is a setting of the strip, stored on the board the strip is wired to. For a strip on a
+[Light Node](light-node.md) it is on the node's own page, not on the hub's.
+
 ### Calibration
 
 LEDs differ from batch to batch, so an RGBW strip's red, green and blue can be matched to its white

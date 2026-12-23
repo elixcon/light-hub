@@ -104,6 +104,7 @@ void wired_light_to_json(cJSON *d, uint16_t light_id, const zbc_light_t *lp)
     cJSON_AddNumberToObject(d, "first_led",
                             zbc_strip_first_led(light.strip_turn,
                                                 light.strip_pixels ? light.strip_pixels : ZBC_STRIP_PIXELS_DEFAULT));
+    cJSON_AddNumberToObject(d, "rainbow_pct", light.strip_rainbow ? light.strip_rainbow : 100);
     /* An RGBW strip's white LED: stored where a three-white light keeps its
      * neutral white. */
     cJSON_AddNumberToObject(d, "white_kelvin", light.neutral_k);
@@ -534,6 +535,14 @@ static const char *light_from_json(const cJSON *json, zbc_light_t *out, uint16_t
             return "first_led must be one of the strip's LEDs, from 0";
         }
         out->strip_turn = zbc_strip_turn_of((uint16_t)first->valueint, n);
+    }
+    /* 100 is stored as 0, which is what a light from before this has. */
+    const cJSON *rainbow = cJSON_GetObjectItem(json, "rainbow_pct");
+    if (rainbow) {
+        if (!cJSON_IsNumber(rainbow) || rainbow->valueint < 1 || rainbow->valueint > 100) {
+            return "rainbow_pct must be 1-100";
+        }
+        out->strip_rainbow = rainbow->valueint == 100 ? 0 : (uint8_t)rainbow->valueint;
     }
     const cJSON *cal = cJSON_GetObjectItem(json, "calibration");
     if (cal) {
