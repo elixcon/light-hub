@@ -2,6 +2,7 @@
  * Thread device updates. Mirrors main/matter_ota_file.c byte-for-byte.
  *
  * Pure functions only, so `npm test` runs them without a browser. */
+import type { StateUpdate, ThreadOtaStatus } from "./types.ts";
 
 export const MATTER_OTA_MAGIC = 0x1beef11e;
 export const MATTER_OTA_FIXED_LEN = 16;
@@ -206,3 +207,17 @@ export function matterVersionText(ver: number | null | undefined, str?: string |
   if (ver != null) return String(ver >>> 0);
   return "unknown";
 }
+
+/* The last status the page got, brought up to date with the little the
+ * coordinator says while a device downloads. */
+export const servingFrom = (last: ThreadOtaStatus, u: StateUpdate): ThreadOtaStatus => ({
+  ...last,
+  state: "serving", source: "url", target: u.node_id, error: null,
+  transfer: {
+    from_version: 0, device_version: null, device_version_string: null,
+    block_size: 0, started_s_ago: 0,
+    ...(last.transfer?.node_id === u.node_id ? last.transfer : {}),
+    node_id: u.node_id, to_version: u.to_version, to_version_string: u.to_version_string,
+    offset: u.offset, size: u.size, progress_s_ago: 0, status: null,
+  },
+});

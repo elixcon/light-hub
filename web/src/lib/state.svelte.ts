@@ -5,8 +5,9 @@ import { SvelteMap } from "svelte/reactivity";
 import { api, post, ApiError } from "./api.ts";
 import { toast } from "./toast.svelte.ts";
 import { pollGap, BUSY_POLL } from "./poll.ts";
+import { servingFrom } from "./threadota.ts";
 import { commandQueue } from "./commands.ts";
-import type { Device, Endpoint, Group, ButtonDef, RemoteEvent, Status, StateResponse, StateBusy, StateUnchanged, AuthState } from "./types.ts";
+import type { Device, Endpoint, Group, ButtonDef, RemoteEvent, Status, StateResponse, StateBusy, StateUnchanged, StateUpdate, AuthState } from "./types.ts";
 
 export const app = $state({
   status: null as Status | null,
@@ -15,6 +16,7 @@ export const app = $state({
   unreachable: false,
   refused: "",               /* it answers, and will not let this page in: why */
   busy: false,               /* a Matter pairing has the memory: /api/state waits */
+  update: null as StateUpdate | null,   /* a Thread device's download has it: likewise */
   firstLoad: true,
   pairing: false,
   capturing: false,   /* the button editor is listening for a remote press */
@@ -191,8 +193,21 @@ export const setLevel = (ieee: string, ep: number, pct: number) =>
 export const setGroupLevel = (g: Group, pct: number) =>
   slideLevel(`/api/groups/${g.id}`, (what) => gkey(g.id, what), pct, groupInterval(g));
 
-const nextPoll = (s: Status) =>
-  pollGap({ pairing: app.pairing, capturing: app.capturing, pending: pending.size > 0, ota: s.zigbee?.ota, threadOta: s.thread?.ota });
+const scheduleNext = (s: Status) =>
+  schedule(pollGap({ pairing: app.pairing, capturing: app.capturing, pending: pending.size > 0, ota: s.zigbee?.ota }));
+
+/* A Thread device downloads firmware that the coordinator fetches itself, which
+ * takes the radio and most of the free memory for some minutes. No next poll:
+ * Banners.svelte shows how far it is and asks when told to. The page keeps what it
+ * has, optimistic values too, since nothing says meanwhile what the lamps did. */
+function rest(u: StateUpdate) {
+  clearTimeout(timer);
+  app.pairing = false;   /* with Zigbee pairing open the answer is the full one */
+  const s = app.status;
+  if (!s) return;
+  s.zigbee.permit_join_remaining_s = 0;
+  if (s.thread?.ota) s.thread.ota = servingFrom(s.thread.ota, u);
+}
 
 export async function refresh() {
   try {
@@ -202,11 +217,11 @@ export async function refresh() {
     const r = await api<StateResponse | StateUnchanged | StateBusy>(rev ? `/api/state?rev=${encodeURIComponent(rev)}` : "/api/state");
     app.unreachable = false;
     app.refused = "";
-    app.busy = "busy" in r;
-    if ("busy" in r) {
-      schedule(BUSY_POLL);
-      return;
-    }
+    const busy = "busy" in r ? r : null;
+    app.busy = busy?.busy === "pairing";
+    app.update = busy?.busy === "update" ? busy : null;
+    if (app.update) { rest(app.update); return; }
+    if ("busy" in r) { schedule(BUSY_POLL); return; }
     const { status, auth } = r;
     app.status = status;
     for (const fn of statusHooks) fn(status);
@@ -247,7 +262,7 @@ export async function refresh() {
       for (const [k, p] of pending) if (p.at < cutoff) pending.delete(k);
       app.pairing = status.zigbee.permit_join_remaining_s > 0;
       onAuth?.(auth);
-      schedule(nextPoll(status));
+      scheduleNext(status);
       return;
     }
     const { devices, groups, buttons, remotes } = r;
@@ -282,7 +297,7 @@ export async function refresh() {
      * that turns up on a later one is "just joined" until the page is reloaded. */
     if (app.firstLoad) for (const d of devices) seenIeee.add(d.ieee);
     app.firstLoad = false;
-    schedule(nextPoll(status));
+    scheduleNext(status);
   } catch (err: any) {
     if (isLocked()) return;   /* the lock screen has taken over, and polls on its own */
     app.refused = err instanceof ApiError && err.status === 403 ? err.message : "";

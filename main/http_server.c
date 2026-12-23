@@ -2562,6 +2562,14 @@ static esp_err_t state_get(httpd_req_t *req)
         httpd_resp_set_type(req, "application/json");
         return httpd_resp_send(req, BUSY, sizeof(BUSY) - 1);
     }
+    /* Nor while a Thread device downloads its firmware over TLS: the page is told how
+     * far that is. Except with Zigbee pairing open, which somebody is watching. */
+    zb_netinfo_t zb;
+    zb_get_netinfo(&zb);
+    cJSON *busy = zb.permit_join_remaining_s ? NULL : thread_ota_busy_json();
+    if (busy) {
+        return send_json(req, busy, "200 OK");
+    }
 
     char rev[STATE_REV_LEN];
     state_rev_string(rev, sizeof(rev));

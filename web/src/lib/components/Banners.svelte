@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Button } from "$lib/components/ui/button";
 	import { app, refresh } from "$lib/state.svelte.ts";
+	import { removeThreadImage } from "$lib/threadota.svelte.ts";
 	import { auth, claim, closeFailsafe } from "$lib/auth.svelte.ts";
 	import { api, post } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
@@ -10,6 +11,8 @@
 	const w = $derived(app.status?.wifi);
 	const pairLeft = $derived(app.status?.zigbee.permit_join_remaining_s ?? 0);
 	const th = $derived(app.status?.thermal);
+	/* The page has stopped polling: see rest in state.svelte.ts. */
+	const up = $derived(app.update);
 
 	async function leaveHotspot() {
 		try { await post("/api/wifi/resume"); toast("Restarting onto your Wi-Fi — this hotspot is going away"); }
@@ -45,6 +48,16 @@
 		<span class="grow"><b>Wired lights held off</b> — {th.state === "fault"
 			? "the overheat sensor reads as broken. Check it under Settings → Overheat protection."
 			: `the board is at ${th.temp_c?.toFixed(1) ?? "?"} °C, shutoff ${th.trip_c} °C. They can be switched on again below ${th.release_c} °C.`}</span>
+	</div>
+{/if}
+
+{#if up}
+	<div class="banner" role="status">
+		<span class="grow"><b>{up.name || "A Thread device"} is getting new firmware: {up.size ? Math.floor((100 * up.offset) / up.size) : 0}&nbsp;%.</b> This page does not refresh by itself meanwhile, so that it does not disturb the update. Press Refresh to see how far it is, and again when it is done.</span>
+		<span class="ml-auto flex gap-2">
+			<Button size="sm" variant="ghost" onclick={removeThreadImage}>Cancel update</Button>
+			<Button size="sm" onclick={refresh}>Refresh</Button>
+		</span>
 	</div>
 {/if}
 

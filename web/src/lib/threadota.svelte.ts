@@ -236,7 +236,8 @@ export function threadTransferText(nodeId: string, sleepy = false): { fraction: 
     const pushNote = s.source === "push" ? " Keep this tab open until the download finishes." : "";
     if (s.state === "serving") {
       const errNote = s.error ? ` (retrying fetch: ${s.error})` : "";
-      return { fraction: t.size ? t.offset / t.size : null, text: `Sending ${ver} over Thread… ${pct} %.${pushNote}${errNote}`, done: false };
+      const restNote = app.update ? " Press Refresh at the top to see how far it is." : "";
+      return { fraction: t.size ? t.offset / t.size : null, text: `Sending ${ver} over Thread… ${pct} %.${pushNote}${restNote}${errNote}`, done: false };
     }
     if (s.state === "stalled") {
       return { fraction: t.size ? t.offset / t.size : null, text: `Stalled at ${pct} % — the device has not asked for more in ${Math.floor(t.progress_s_ago / 60)} min.${pushNote}`, done: false };
