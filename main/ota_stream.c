@@ -35,6 +35,9 @@ static const char *TAG = "ota_stream";
  * the hub goes on meanwhile. A page being answered can have some of it for a
  * moment, so a fetch waits this long for it before it counts as failed. */
 #define FETCH_MIN_HEAP      44000u
+/* In one piece: TLS's buffer for a record coming in, 16.7 KB with its overhead. It is
+ * the largest a handshake takes. */
+#define FETCH_MIN_BLOCK     (CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN + 1024u)
 #define FETCH_HEAP_WAIT_MS  5000
 
 #define PAIRING_NOW "a Matter device is being paired right now; try again when that is done"
@@ -651,7 +654,7 @@ static const char *fetch_memory(bool check_gen, uint32_t gen)
     for (int waited = 0;; waited += 500) {
         const size_t have    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-        if (have >= FETCH_MIN_HEAP && largest >= 20000u) {
+        if (have >= FETCH_MIN_HEAP && largest >= FETCH_MIN_BLOCK) {
             return NULL;
         }
         if (waited >= FETCH_HEAP_WAIT_MS) {
@@ -984,6 +987,7 @@ static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
 
         const char *fail_why = NULL;
         bool        dropped  = false;
+        bool        no_mem   = false;
         uint32_t    pc       = start_pc;
         for (; pc < end_pc; pc++) {
             const uint16_t exp = zota_ring_expected_len(total_size, pc);
@@ -992,6 +996,7 @@ static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
             }
             uint8_t *data = malloc(exp);
             if (!data) {
+                no_mem   = true;
                 fail_why = "out of memory buffering firmware";
                 break;
             }
@@ -1011,7 +1016,9 @@ static const char *fetch_range(uint32_t gen, uint32_t start_pc, uint32_t end_pc,
             }
         }
 
-        if (fail_why || !keep || sc->pos >= sc->total) {
+        /* Out of memory for one piece is no reason to close a stream that is fine:
+         * opening it again takes 36 KB, and reads the file from its start. */
+        if ((fail_why && !no_mem) || !keep || sc->pos >= sc->total) {
             stream_conn_close(sc);
         }
         if (dropped && reused && pc == start_pc) {
