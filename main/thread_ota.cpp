@@ -515,21 +515,14 @@ public:
                 bdx::TransferSession::OutputEvent ev;
                 mTransfer.PollOutput(ev, System::SystemClock().GetMonotonicTimestamp());
                 if (ev.EventType == bdx::TransferSession::OutputEventType::kMsgToSend) {
-                    (void)mExchangeCtx->SendMessage(ev.msgTypeData.ProtocolId,
-                                                    ev.msgTypeData.MessageType,
-                                                    std::move(ev.MsgData));
-                    mExchangeCtx = nullptr;
+                    (void)SendStatusAndClose(ev);
                 }
             }
         }
         mTransfer.Reset();
-        if (mExchangeCtx != nullptr) {
-            mExchangeCtx->Close();
-            mExchangeCtx = nullptr;
-        }
-        mActive  = false;
-        mWaiting = false;
-        mPeer    = ScopedNodeId();
+        CloseExchange();
+        mActive = false;
+        mPeer   = ScopedNodeId();
         free(mBlockBuf);
         mBlockBuf = nullptr;
         if (fail_reason) {
@@ -571,9 +564,7 @@ public:
         if (mExchangeCtx != nullptr && mExchangeCtx != ec) {
             /* Same admitted node opened a fresh BDX exchange (e.g. retry after timeout). */
             ESP_LOGW(TAG, "Node 0x%016" PRIx64 " restarted BDX on a new exchange", peer.GetNodeId());
-            mExchangeCtx->Close();
-            mExchangeCtx = nullptr;
-            mWaiting     = false;
+            CloseExchange();
             mTransfer.Reset();
             BitFlags<bdx::TransferControlFlags> flags;
             flags.Set(bdx::TransferControlFlags::kReceiverDrive);
@@ -597,18 +588,21 @@ public:
 
     void OnResponseTimeout(Messaging::ExchangeContext * ec) override
     {
-        ESP_LOGW(TAG, "BDX exchange timed out");
-        if (ec == mExchangeCtx) {
-            mExchangeCtx = nullptr;
+        if (ec != mExchangeCtx) {
+            return;   /* one already let go of, not the running transfer's */
         }
+        ESP_LOGW(TAG, "BDX exchange timed out");
+        (void)TakeExchange();   /* the library closes it after this */
         AbortAndReset(false, "Thread BDX transfer timed out");
     }
 
     void OnExchangeClosing(Messaging::ExchangeContext * ec) override
     {
+        /* Not for a close of our own, which takes the exchange first: this is its
+         * session going away. While we owe an answer (WillSendMessage), the library
+         * leaves the exchange for us to release. */
         if (ec == mExchangeCtx) {
             if (mWaiting) {
-                /* We still held WillSendMessage() ownership: release cleanly. */
                 mExchangeCtx->Close();
             }
             mExchangeCtx = nullptr;
@@ -616,6 +610,40 @@ public:
     }
 
 private:
+    /* Lets go of the exchange, for the caller to close. Always before closing it:
+     * Close() calls OnExchangeClosing, which closes one that is still owed an answer
+     * itself, and an exchange released twice aborts the chip. */
+    Messaging::ExchangeContext * TakeExchange()
+    {
+        Messaging::ExchangeContext * ec = mExchangeCtx;
+        mExchangeCtx = nullptr;
+        mWaiting     = false;
+        return ec;
+    }
+
+    void CloseExchange()
+    {
+        Messaging::ExchangeContext * ec = TakeExchange();
+        if (ec != nullptr) {
+            ec->Close();
+        }
+    }
+
+    /* A status report ends the exchange. Sending it closes that, except when the send
+     * fails or the device's next message was still awaited. */
+    CHIP_ERROR SendStatusAndClose(bdx::TransferSession::OutputEvent & ev)
+    {
+        Messaging::ExchangeContext * ec = TakeExchange();
+        VerifyOrReturnError(ec != nullptr, CHIP_ERROR_INCORRECT_STATE);
+        const bool awaited = ec->IsResponseExpected();
+        CHIP_ERROR err     = ec->SendMessage(ev.msgTypeData.ProtocolId, ev.msgTypeData.MessageType,
+                                             std::move(ev.MsgData));
+        if (err != CHIP_NO_ERROR || awaited) {
+            ec->Close();
+        }
+        return err;
+    }
+
     void StartWatchdog()
     {
         DeviceLayer::SystemLayer().StartTimer(System::Clock::Milliseconds32(kBdxWatchdogMs),
@@ -735,23 +763,20 @@ private:
                     AbortAndReset(false, "BDX exchange closed");
                     return;
                 }
-                Messaging::SendFlags flags;
-                const bool is_status = ev.msgTypeData.HasMessageType(
-                    Protocols::SecureChannel::MsgType::StatusReport);
-                if (!is_status) {
-                    flags.Set(Messaging::SendMessageFlags::kExpectResponse);
+                CHIP_ERROR err;
+                if (ev.msgTypeData.HasMessageType(Protocols::SecureChannel::MsgType::StatusReport)) {
+                    err = SendStatusAndClose(ev);
+                } else {
                     mExchangeCtx->SetResponseTimeout(kBdxTimeout);
+                    err = mExchangeCtx->SendMessage(ev.msgTypeData.ProtocolId,
+                                                    ev.msgTypeData.MessageType,
+                                                    std::move(ev.MsgData),
+                                                    Messaging::SendMessageFlags::kExpectResponse);
                 }
-                CHIP_ERROR err = mExchangeCtx->SendMessage(ev.msgTypeData.ProtocolId,
-                                                           ev.msgTypeData.MessageType,
-                                                           std::move(ev.MsgData), flags);
                 if (err != CHIP_NO_ERROR) {
                     ESP_LOGW(TAG, "BDX SendMessage failed: %" CHIP_ERROR_FORMAT, err.Format());
                     AbortAndReset(false, "failed to send BDX packet");
                     return;
-                }
-                if (is_status) {
-                    mExchangeCtx = nullptr;
                 }
                 break;
             }
