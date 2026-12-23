@@ -191,8 +191,13 @@ export const setLevel = (ieee: string, ep: number, pct: number) =>
 export const setGroupLevel = (g: Group, pct: number) =>
   slideLevel(`/api/groups/${g.id}`, (what) => gkey(g.id, what), pct, groupInterval(g));
 
-const nextPoll = (s: Status) =>
-  pollGap({ pairing: app.pairing, capturing: app.capturing, pending: pending.size > 0, ota: s.zigbee?.ota, threadOta: s.thread?.ota });
+/* No next poll at all while a Thread device downloads firmware. What somebody does
+ * on the page still asks once afterwards, and until the lamps agree. */
+function scheduleNext(s: Status) {
+  const gap = pollGap({ pairing: app.pairing, capturing: app.capturing, pending: pending.size > 0, ota: s.zigbee?.ota, threadOta: s.thread?.ota });
+  if (gap === null) clearTimeout(timer);
+  else schedule(gap);
+}
 
 export async function refresh() {
   try {
@@ -247,7 +252,7 @@ export async function refresh() {
       for (const [k, p] of pending) if (p.at < cutoff) pending.delete(k);
       app.pairing = status.zigbee.permit_join_remaining_s > 0;
       onAuth?.(auth);
-      schedule(nextPoll(status));
+      scheduleNext(status);
       return;
     }
     const { devices, groups, buttons, remotes } = r;
@@ -282,7 +287,7 @@ export async function refresh() {
      * that turns up on a later one is "just joined" until the page is reloaded. */
     if (app.firstLoad) for (const d of devices) seenIeee.add(d.ieee);
     app.firstLoad = false;
-    schedule(nextPoll(status));
+    scheduleNext(status);
   } catch (err: any) {
     if (isLocked()) return;   /* the lock screen has taken over, and polls on its own */
     app.refused = err instanceof ApiError && err.status === 403 ? err.message : "";

@@ -11,7 +11,8 @@ When you press *Install*, the coordinator streams the `.ota` file directly from 
 server (over TLS 1.2 or TLS 1.3, using HTTP `Range` requests when the server supports them or a
 single sequential `200 OK` stream when a CDN ignores `Range`) through the shared RAM ring buffer
 and serves it to the device over Matter OTA Provider + BDX. Images of any size work without a flash
-staging partition, and you can close the browser tab as soon as a DCL update has started.
+staging partition, and you can close the browser tab as soon as a DCL update has started. A page
+that stays open stops refreshing by itself during the download: reload it to see how far it is.
 
 *Install from a file* takes a standard Matter `.ota` file (`0x1BEEF11E` header) from your computer
 instead: the browser validates its header locally, sends the header to `/api/thread/ota/stream`, and
@@ -42,9 +43,11 @@ excluded — they stay on their primary ecosystem for firmware updates.
    TLS 1.3 stream is held open so Wi-Fi and Matter PacketBuffers keep enough headroom), fetch task
    slot, and Bluetooth-pairing heap hold as Zigbee OTA (`ota_stream.c`): only one device update
    (Zigbee or Thread) runs at a time, and no Matter pairing can start while a download is active.
-   While a URL stream is serving over Thread, the web UI slows its poll interval from 2 s to 10 s to
-   save shared-antenna airtime; closing the page is still the fastest. *Settings → Thread device
-   firmware* shows the active or last transfer and lets you cancel one in progress.
+   An open web page gets in the way of the download, so while a URL stream is serving over Thread
+   the page stops refreshing by itself and says so at the top. Reload it to see how far the update
+   is, and again when it is done. Switching a light or a room still works, and shows the result.
+   *Settings → Thread device firmware* shows the active or last transfer and lets you cancel one in
+   progress.
 5. **Verification and confirmation.** When the device finishes BDX download, it verifies the image
    signature/digest itself, sends `ApplyUpdateRequest`, receives `Proceed`, reboots onto the new
    firmware, and confirms via `NotifyUpdateApplied` (or when its subscription reconnects and

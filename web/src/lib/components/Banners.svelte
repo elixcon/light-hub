@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Button } from "$lib/components/ui/button";
-	import { app, refresh } from "$lib/state.svelte.ts";
+	import { app, data, refresh } from "$lib/state.svelte.ts";
+	import { restsForThreadUpdate } from "$lib/poll.ts";
 	import { auth, claim, closeFailsafe } from "$lib/auth.svelte.ts";
 	import { api, post } from "$lib/api.ts";
 	import { toast } from "$lib/toast.svelte.ts";
@@ -10,6 +11,10 @@
 	const w = $derived(app.status?.wifi);
 	const pairLeft = $derived(app.status?.zigbee.permit_join_remaining_s ?? 0);
 	const th = $derived(app.status?.thermal);
+	/* The page has stopped polling, unless a pairing keeps it at it. */
+	const to = $derived(app.status?.thread?.ota);
+	const resting = $derived(restsForThreadUpdate(to) && !app.pairing);
+	const updating = $derived(data.devices.find((d) => d.node_id && d.node_id === to?.transfer?.node_id)?.name ?? "A Thread device");
 
 	async function leaveHotspot() {
 		try { await post("/api/wifi/resume"); toast("Restarting onto your Wi-Fi — this hotspot is going away"); }
@@ -45,6 +50,12 @@
 		<span class="grow"><b>Wired lights held off</b> — {th.state === "fault"
 			? "the overheat sensor reads as broken. Check it under Settings → Overheat protection."
 			: `the board is at ${th.temp_c?.toFixed(1) ?? "?"} °C, shutoff ${th.trip_c} °C. They can be switched on again below ${th.release_c} °C.`}</span>
+	</div>
+{/if}
+
+{#if resting}
+	<div class="banner" role="status">
+		<span class="grow"><b>{updating} is getting new firmware.</b> This page does not refresh by itself meanwhile, so that it does not disturb the update. Reload it to see how far the update is, and again when it is done.</span>
 	</div>
 {/if}
 
